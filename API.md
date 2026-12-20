@@ -6,10 +6,17 @@
 
 ---
 
-## 1. Conventions
+## 1. Conventions (Stripe-aligned)
 
-- All timestamps RFC 3339 UTC.
-- All IDs are UUIDv7 (time-ordered, index-friendly).
+- **API versioning**: path-versioned (`/v1/*`, `/admin/v1/*`). Breaking changes ship under a new version prefix; additive changes don't.
+- **Idempotency**: all `POST` mutations accept `Idempotency-Key` (client-supplied, ≤255 chars). Keys are scoped to the caller, retained 24h; replays return the stored response with `Idempotent-Replayed: true`.
+- **Pagination**: list endpoints use cursor pagination — `?limit=` (default 25, max 100) + `?starting_after=<id>`; responses are `{ "object": "list", "data": [...], "has_more": bool }`.
+- **Object envelope**: every response object carries `"object": "<type>"` (e.g. `"approval"`, `"audit_event"`) for forward-compatible client parsing.
+- **Timestamps**: RFC 3339 UTC everywhere.
+- **IDs**: UUIDv7 (time-ordered, index-friendly).
+- **Request IDs**: every response carries `Request-Id`; errors echo it in `error.request_id`.
+- **Rate limits**: responses include `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (seconds until window reset). `429` responses include `Retry-After`.
+- **Metadata**: mutable resources accept `metadata` — a string→string map (≤50 keys, values ≤500 chars) for caller bookkeeping. Never used for authz.
 - Secret references use the form `backend/path/to/secret` — e.g. `aws-sm/prod/db/password`, `vault/secret/data/app/api-key`. **Values are never accepted or returned by any endpoint.**
 - Errors follow a uniform envelope:
 

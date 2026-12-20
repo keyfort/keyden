@@ -6,13 +6,13 @@
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::HeaderValue,
+    http::{HeaderValue, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::get,
     Json, Router,
 };
-use keyden_core::{audit::AuditEvent, audit_log::AuditLog, identity, policy};
+use keyden_core::{audit::AuditEvent, audit_log::AuditLog, identity, policy, token::TokenIssuer};
 use keyden_types::Principal;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -72,6 +72,7 @@ struct AppState {
     config: Config,
     policies: Vec<policy::PolicyFile>,
     audit: Mutex<AuditLog>,
+    tokens: TokenIssuer,
 }
 
 // ---------- mTLS connection plumbing ----------
@@ -294,6 +295,10 @@ async fn main() -> anyhow::Result<()> {
         config.policy_dir.display()
     );
 
+    let tokens = TokenIssuer::from_env().map_err(|e| anyhow::anyhow!("token issuer init: {e}"))?;
+    if tokens.is_ephemeral() {
+        tracing::warn!("no KEYDEN_SIGNING_KEY — ephemeral signing key (tokens die on restart)");
+    }
     let audit = AuditLog::open(&config.audit_log).map_err(|e| {
         anyhow::anyhow!("cannot open audit log {}: {e}", config.audit_log.display())
     })?;
@@ -303,6 +308,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         policies,
         audit: Mutex::new(audit),
+        tokens,
     });
 
     let app = Router::new()
@@ -311,6 +317,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/metrics", get(metrics))
         .route("/v1/policy/status", get(policy_status))
         .route("/v1/whoami", get(whoami))
+        .route("/v1/token", axum::routing::post(issue_token))
+        .route("/.well-known/jwks.json", get(jwks))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_id_middleware,
@@ -458,6 +466,36 @@ async fn whoami(
         "type": format!("{:?}", principal.principal_type),
         "attributes": principal.attributes,
     }))
+}
+
+/// POST /v1/token — issue a short-lived JWT for the authenticated
+/// principal (mTLS peer, or dev principal in plaintext mode).
+async fn issue_token(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(principal): axum::extract::Extension<Principal>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.tokens.issue(&principal) {
+        Ok(token) => {
+            let mut event = AuditEvent::new("token.issue");
+            event.principal_id = Some(principal.id.clone());
+            event.principal_type = Some(format!("{:?}", principal.principal_type));
+            let _ = state.audit.lock().await.append(event);
+            Ok(Json(json!({
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": 900,
+            })))
+        }
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"code": "INTERNAL", "message": e.to_string()}})),
+        )),
+    }
+}
+
+/// GET /.well-known/jwks.json — public keys for token verification.
+async fn jwks(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(state.tokens.jwks())
 }
 
 async fn metrics() -> &'static str {

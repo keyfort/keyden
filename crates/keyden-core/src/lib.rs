@@ -2,3 +2,4 @@ pub mod audit;
 pub mod audit_log;
 pub mod identity;
 pub mod policy;
+pub mod token;
