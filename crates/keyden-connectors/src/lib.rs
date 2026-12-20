@@ -121,7 +121,7 @@ impl Connector for StaticConnector {
     ) -> Result<SecretValue, ConnectorError> {
         let key = Self::env_key(r);
         match std::env::var(&key) {
-            Ok(v) if !v.is_empty() => Ok(SecretValue::new(v)),
+            Ok(v) if !v.is_empty() => Ok(SecretValue::new_str(v)),
             _ => Err(ConnectorError::NotFound(format!(
                 "{}/{} (set {} to provide a dev value)",
                 r.backend, r.path, key

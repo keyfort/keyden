@@ -4,7 +4,7 @@
 //! [`SecretValue`], which wraps `secrecy::SecretString`. It cannot be
 //! Debug-printed, logged, or accidentally serialized.
 
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,11 +34,14 @@ pub struct Principal {
 /// A parsed secret reference of the form `backend/path/to/secret`.
 ///
 /// Examples: `aws-sm/prod/db/password`, `vault/secret/data/app/api-key`,
-/// `static/dev/test`.
+/// `static/dev/test`. An optional `#version` suffix pins a backend
+/// version (`aws-sm/prod/db/password#AWSPREVIOUS`) — `#` is not a legal
+/// character in AWS SM names, so it can't collide with the path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SecretRef {
     pub backend: String,
     pub path: String,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,47 +54,84 @@ pub enum RefError {
 
 impl SecretRef {
     pub fn parse(s: &str) -> Result<Self, RefError> {
-        let (backend, path) = s
+        let (backend, rest) = s
             .split_once('/')
             .ok_or_else(|| RefError::InvalidFormat(s.to_string()))?;
+        let (path, version) = match rest.split_once('#') {
+            Some((p, v)) if !v.is_empty() => (p, Some(v.to_string())),
+            Some(_) => return Err(RefError::EmptyComponent),
+            None => (rest, None),
+        };
         if backend.is_empty() || path.is_empty() {
             return Err(RefError::EmptyComponent);
         }
         Ok(Self {
             backend: backend.to_string(),
             path: path.to_string(),
+            version,
         })
     }
 
     /// Full reference string `backend/path` — used for policy matching
-    /// and audit logs.
+    /// and audit logs. Version suffix is excluded: policy governs the
+    /// secret, not the version.
     #[must_use]
     pub fn as_full(&self) -> String {
         format!("{}/{}", self.backend, self.path)
+    }
+
+    /// Full reference including `#version` when pinned — for audit logs.
+    #[must_use]
+    pub fn as_full_with_version(&self) -> String {
+        match &self.version {
+            Some(v) => format!("{}/{}#{}", self.backend, self.path, v),
+            None => self.as_full(),
+        }
     }
 }
 
 impl fmt::Display for SecretRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.backend, self.path)
+        match &self.version {
+            Some(v) => write!(f, "{}/{}#{}", self.backend, self.path, v),
+            None => write!(f, "{}/{}", self.backend, self.path),
+        }
     }
 }
 
 /// Secret material. The inner value cannot be Debug-formatted or
-/// serialized — enforced by `secrecy` at compile time.
+/// serialized — enforced by `secrecy` at compile time. Stored as raw
+/// bytes so binary secrets (keys, tokens, certs) round-trip losslessly.
 #[derive(Clone)]
-pub struct SecretValue(SecretString);
+pub struct SecretValue(SecretSlice<u8>);
 
 impl SecretValue {
-    pub fn new(s: impl Into<String>) -> Self {
-        Self(SecretString::from(s.into()))
+    /// From raw bytes — the correct constructor for binary secrets.
+    pub fn new_bytes(b: impl Into<Vec<u8>>) -> Self {
+        Self(secrecy::SecretBox::new(b.into().into_boxed_slice()))
     }
 
-    /// Access the plaintext. Call sites must be audited — this is the
-    /// only place secret bytes leave the type system.
+    /// From a UTF-8 string.
+    pub fn new_str(s: impl Into<String>) -> Self {
+        Self::new_bytes(s.into().into_bytes())
+    }
+
+    /// Backwards-compatible alias for `new_str`.
+    pub fn new(s: impl Into<String>) -> Self {
+        Self::new_str(s)
+    }
+
+    /// Access the plaintext bytes. Call sites must be audited — this is
+    /// the only place secret bytes leave the type system.
     #[must_use]
-    pub fn expose(&self) -> &str {
+    pub fn expose(&self) -> &[u8] {
         self.0.expose_secret()
+    }
+
+    /// UTF-8 view when the secret is text. Returns `None` for binary.
+    #[must_use]
+    pub fn expose_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.expose()).ok()
     }
 }
 

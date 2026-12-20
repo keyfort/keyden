@@ -12,6 +12,9 @@ keyden-types = { path = "../keyden-types" }
 async-trait.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+tokio.workspace = true
+tracing.workspace = true
 thiserror.workspace = true
 
 [lints]
@@ -20,7 +23,7 @@ workspace = true
 [features]
 default = []
 static = []
-aws-sm = ["dep:aws-config", "dep:aws-sdk-secretsmanager"]
+aws-sm = ["dep:aws-config", "dep:aws-sdk-secretsmanager", "dep:aws-smithy-runtime-api"]
 aws-sm-rds = []
 gcp-sm = []
 hashicorp-vault = []

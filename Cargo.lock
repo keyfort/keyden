@@ -1441,6 +1441,7 @@ name = "keyden-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "keyden-connectors",
  "keyden-core",
@@ -1464,8 +1465,11 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-secretsmanager",
+ "aws-smithy-runtime-api",
  "keyden-types",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

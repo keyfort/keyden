@@ -200,7 +200,17 @@ async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
     let conn = keyden_connectors::StaticConnector;
     let value = conn.fetch(&ctx, &r).await?;
     // Print value to stdout — this is the explicit human/CI path.
-    println!("{}", value.expose());
+    match value.expose_str() {
+        Some(s) => println!("{s}"),
+        None => {
+            // Binary secret — print base64 so it survives the terminal.
+            use base64::Engine;
+            println!(
+                "{}",
+                base64::engine::general_purpose::STANDARD.encode(value.expose())
+            );
+        }
+    }
     Ok(())
 }
 
