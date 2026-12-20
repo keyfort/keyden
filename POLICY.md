@@ -114,6 +114,7 @@ rules:
 | `access.ttl` | duration (e.g. `1h`, `30m`) | optional — max grant TTL for approval rules |
 | `access.approvers` | list of roles/users | required for `require_approval` |
 | `access.min_approvals` | int | optional, default 1 — must be ≤ len(approvers) |
+| `access.upstreams` | list of host/`host:port` globs | optional — egress allowlist for `proxy` delivery; empty/absent = any host. The *first* matching rule governs, same as delivery |
 | `when.time` | `"HH:MM-HH:MM"` daily window OR cron expression | optional |
 | `when.source_cidr` | list of CIDRs | optional |
 | `when.env` | environment name | optional — matches `principal.attributes.env` |

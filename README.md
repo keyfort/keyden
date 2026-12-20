@@ -18,17 +18,30 @@ admin (including us) can ever reconstruct them.
 
 ## Status
 
-Pre-alpha, sprint 1. Currently implemented:
+Pre-alpha, sprint 8. Currently implemented:
 
-- `keyden` CLI: `whoami`, `get` (static backend), `policy lint`, `policy test`
-- `keyden-server`: `/healthz`, `/readyz`, `/metrics`, `/v1/policy/status`
+- `keyden` CLI: `whoami`, `get`, `list`, `request`, `approvals`,
+  `approve`, `deny` (broker-backed via `--url`/`KEYDEN_URL` with bearer
+  JWT or mTLS client certs, or offline `static/`), `ca init/issue`,
+  `audit verify`, `policy lint`, `policy test`
+- `keyden-server`: `/healthz`, `/readyz`, `/metrics`, `/v1/whoami`,
+  `/v1/token` + JWKS, `/v1/inject`, `/v1/list`, `/v1/proxy`,
+  `/v1/approvals` (+`/use`), `/admin/v1/approvals`, `/v1/policy/status`
+- Auth: mTLS workload identity (primary) + bearer JWT fallback;
+  per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →
-  allow → default-deny), glob matching
-- Audit primitives: hash-chained event log with tamper-evidence verification
-- `static/` connector for dev and tests
+  allow → default-deny), glob matching, delivery/env/time/cidr clauses,
+  `access.upstreams` egress allowlists for proxy
+- Approval workflow: M-of-N approver quorum, self-approval denied,
+  24h pending expiry, grant = short-lived secret+delivery-scoped JWT
+  (≤ rule `ttl`, ≤1h hard cap)
+- Audit primitives: hash-chained JSONL event log with tamper-evidence
+  verification
+- Connectors: `static/` (dev), `aws-sm/`, `vault/` (feature-gated)
 
-Coming in sprints 2–12: AWS/GCP/Azure/Vault connectors, `/v1/token`,
-`/v1/inject`, `/v1/proxy`, approvals, webhooks, Helm chart.
+Coming in sprints 9–12: webhooks, approval notifications, GCP SM
+connector, remaining admin plane (`/admin/v1/explain`, revoke,
+break-glass), Helm chart.
 
 ## Quick start
 
@@ -46,6 +59,10 @@ cargo build --release
 export KEYDEN_STATIC_DEV_TEST=hunter2
 ./target/release/keyden get static/dev/test
 
+# Against a running broker (bearer token or mTLS client certs)
+KEYDEN_URL=http://127.0.0.1:8400 KEYDEN_TOKEN=brk_at_... \
+  ./target/release/keyden get aws-sm/prod/api-key
+
 # Run the server
 KEYDEN_POLICY_DIR=policies ./target/release/keyden-server
 curl localhost:8400/healthz
@@ -55,12 +72,13 @@ curl localhost:8400/healthz
 
 ```
 crates/
-  broker-types/       # shared types — SecretValue can't be printed/serialized
-  broker-core/        # policy engine + audit chain
-  broker-connectors/  # secret backend connectors (trait + static)
-  broker-cli/         # `keyden` CLI
-  broker/             # `keyden-server` daemon
-  broker-sdk/         # Rust SDK
+  keyden-types/        # shared types — SecretValue can't be printed/serialized
+  keyden-core/         # policy engine, token issuer/verifier, audit chain
+  keyden-pki/          # dev CA + SPIFFE identity
+  keyden-connectors/   # secret backend connectors (trait + static/aws-sm/vault)
+  keyden-cli/          # `keyden` CLI
+  keyden-server/       # `keyden-server` daemon
+  keyden-sdk/          # Rust SDK
 docs/
   adr/                # architecture decision records
   rfc/                # spec-change proposals

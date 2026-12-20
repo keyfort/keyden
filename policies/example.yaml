@@ -13,6 +13,9 @@ rules:
         - "static/*"
       operations: ["read", "list"]
       delivery: ["inject", "proxy"]
+      # Egress allowlist for proxy calls — empty/absent means any host.
+      # `host` or `host:port` glob patterns both match.
+      upstreams: ["127.0.0.1:18999", "api.example.com", "*.example.com"]
 
   - name: agent-prod-needs-approval
     effect: require_approval
@@ -28,6 +31,26 @@ rules:
       approvers:
         - "role:team-lead"
       min_approvals: 1
+
+  # Demo: agents need an approved, time-boxed grant for this secret.
+  # Approver is matched by exact SPIFFE principal id (see POLICY.md §4).
+  - name: agent-approval-demo
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+    access:
+      secrets:
+        - "static/approval-demo"
+      operations: ["read"]
+      delivery: ["inject", "proxy"]
+      ttl: 30m
+      approvers:
+        - "spiffe://keyden.dev/ns/prod/sa/approver"
+      min_approvals: 1
+
+  # Egress control: `upstreams` on the governing allow rule restricts which
+  # hosts proxy requests may reach. Empty/absent = any host. See POLICY.md.
 
   # No catch-all deny needed — the engine default-denies unmatched requests.
   # Explicit denies are for carving exceptions out of allow rules.

@@ -97,6 +97,10 @@ pub struct Access {
     pub approvers: Vec<String>,
     #[serde(default)]
     pub min_approvals: Option<u32>,
+    /// Egress allowlist for `delivery: proxy` — glob patterns matched
+    /// against the upstream `host` (or `host:port`). Empty = any host.
+    #[serde(default)]
+    pub upstreams: Vec<String>,
 }
 
 // ---------- Evaluation context ----------
@@ -287,6 +291,23 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                     }
                 }
             }
+            if let Some(ttl) = &rule.access.ttl {
+                if parse_duration_secs(ttl).is_none() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has invalid access.ttl '{}' \
+                         — expected durations like '30m', '1h', '1h30m'",
+                        p.name, rule.name, ttl
+                    ));
+                }
+            }
+            for up in &rule.access.upstreams {
+                if up.is_empty() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has an empty upstream pattern",
+                        p.name, rule.name
+                    ));
+                }
+            }
             if !rule.access.delivery.is_empty() {
                 for d in &rule.access.delivery {
                     if !["inject", "proxy", "any"].contains(&d.as_str()) {
@@ -373,6 +394,86 @@ pub fn evaluate(
 
     // 4. Default deny.
     Decision::deny("no matching allow rule")
+}
+
+/// The first rule of `effect` matching this request, if any — used
+/// to read rule metadata (approvers, ttl, upstreams) that `Decision`
+/// doesn't carry.
+pub fn matching_rule<'a>(
+    policies: &'a [PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
+    effect: Effect,
+) -> Option<&'a Rule> {
+    find_match(
+        policies, principal, secret_ref, operation, delivery, eval, effect,
+    )
+    .map(|(_, rule)| rule)
+}
+
+/// Upstream host allowlist declared by the rule that governs this
+/// request for the given effect. `None` = no rule of that effect
+/// matched (the decision already denies); `Some(&[])` = the matched
+/// rule imposes no upstream restriction.
+pub fn governing_upstreams<'a>(
+    policies: &'a [PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
+    effect: Effect,
+) -> Option<&'a [String]> {
+    find_match(
+        policies, principal, secret_ref, operation, delivery, eval, effect,
+    )
+    .map(|(_, rule)| rule.access.upstreams.as_slice())
+}
+
+/// Does `host` (or `host:port`) satisfy a rule's upstream allowlist?
+/// Empty allowlist = unrestricted. Matching tries both the bare host
+/// and `host:port` so policies can pin ports when they need to.
+pub fn upstream_allowed(allowlist: &[String], host: &str, port: u16) -> bool {
+    if allowlist.is_empty() {
+        return true;
+    }
+    let host_port = format!("{host}:{port}");
+    allowlist
+        .iter()
+        .any(|pat| wildcard_match(pat, host) || wildcard_match(pat, &host_port))
+}
+
+/// Parse a duration spec like `"90s"`, `"30m"`, `"1h"`, `"1h30m"`,
+/// `"2d"` into seconds. Returns `None` on malformed input — lint
+/// rejects those at load time.
+pub fn parse_duration_secs(spec: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut digits = String::new();
+    let mut seen = false;
+    for c in spec.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let n: u64 = digits.parse().ok()?;
+        digits.clear();
+        let mult = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => return None,
+        };
+        total = total.checked_add(n.checked_mul(mult)?)?;
+        seen = true;
+    }
+    if !digits.is_empty() || !seen {
+        return None;
+    }
+    Some(total)
 }
 
 fn find_match<'a>(
@@ -840,5 +941,74 @@ rules:
         }));
         assert_eq!(parse_time_window("9am-5pm"), None);
         assert_eq!(parse_time_window("25:00-26:00"), None);
+    }
+
+    #[test]
+    fn duration_parsing() {
+        assert_eq!(parse_duration_secs("90s"), Some(90));
+        assert_eq!(parse_duration_secs("30m"), Some(1800));
+        assert_eq!(parse_duration_secs("1h"), Some(3600));
+        assert_eq!(parse_duration_secs("1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs("2d"), Some(172_800));
+        assert_eq!(parse_duration_secs("1h30"), None); // trailing digits
+        assert_eq!(parse_duration_secs(""), None);
+        assert_eq!(parse_duration_secs("1x"), None);
+        assert_eq!(parse_duration_secs("h"), None);
+    }
+
+    #[test]
+    fn upstream_allowlist_matching() {
+        let list = vec!["api.example.com".to_string(), "*.internal".to_string()];
+        assert!(upstream_allowed(&list, "api.example.com", 443));
+        assert!(upstream_allowed(&list, "db.internal", 5432));
+        assert!(!upstream_allowed(&list, "evil.com", 443));
+        // Empty allowlist = unrestricted.
+        assert!(upstream_allowed(&[], "anything.example", 1));
+        // host:port patterns work too.
+        let ported = vec!["api.example.com:8443".to_string()];
+        assert!(upstream_allowed(&ported, "api.example.com", 8443));
+        assert!(!upstream_allowed(&ported, "api.example.com", 443));
+    }
+
+    #[test]
+    fn governing_upstreams_follows_matched_rule() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: proxy-allow
+    effect: allow
+    access:
+      secrets: ["aws-sm/prod/*"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["api.example.com"]
+"#,
+        );
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/key").unwrap();
+        let ups = governing_upstreams(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext::now(),
+            Effect::Allow,
+        )
+        .unwrap();
+        assert_eq!(ups, &["api.example.com".to_string()]);
+        // Inject delivery doesn't match this rule → no allow rule.
+        assert!(governing_upstreams(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Inject),
+            &EvalContext::now(),
+            Effect::Allow,
+        )
+        .is_none());
     }
 }

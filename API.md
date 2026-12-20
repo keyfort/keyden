@@ -165,8 +165,9 @@ Response `200`:
 
 ```
 POST /v1/approvals                # request a grant
-POST /v1/approvals/{id}/use       # use an approved grant (works for inject AND proxy)
-GET  /v1/approvals/{id}           # check status
+GET  /v1/approvals                # list your own approval requests (?status= filter)
+GET  /v1/approvals/{id}           # check status (requester or listed approver)
+POST /v1/approvals/{id}/use       # exchange an approved request for its grant token
 ```
 
 **Request** `POST /v1/approvals`:

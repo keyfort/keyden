@@ -1,0 +1,468 @@
+//! Approval workflow — pending access grants with M-of-N quorum.
+//!
+//! Semantics follow POLICY.md §4/§5a: approvers are matched by
+//! principal id or `role:<name>` against principal attributes; the
+//! same approver cannot count twice; self-approval is denied unless
+//! the approver holds `break_glass`; pending requests auto-expire
+//! after [`PENDING_TTL`]. State persists to a JSON file (atomic
+//! writes) — the same trust domain as the audit log.
+
+use keyden_types::Principal;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Pending approvals auto-deny after 24h (POLICY.md §5a).
+pub const PENDING_TTL: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApprovalError {
+    #[error("approval not found: {0}")]
+    NotFound(String),
+    #[error("approval is not pending (status: {0})")]
+    NotPending(String),
+    #[error("principal '{0}' is not an authorized approver")]
+    NotApprover(String),
+    #[error("self-approval denied — approver must differ from requester")]
+    SelfApproval,
+    #[error("approver '{0}' has already decided")]
+    DuplicateDecision(String),
+    #[error("storage error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("corrupt approvals file: {0}")]
+    Corrupt(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl ApprovalStatus {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub approver_id: String,
+    pub decision: String, // "approved" | "denied"
+    pub note: Option<String>,
+    /// True when a break-glass principal self-approved (POLICY.md §5a).
+    pub break_glass: bool,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    #[serde(rename = "object")]
+    pub object: String,
+    /// `backend/path` the grant covers.
+    pub secret_ref: String,
+    pub requester: Principal,
+    pub justification: String,
+    /// Delivery modes the grant may be used with (`inject`/`proxy`).
+    pub delivery_modes: Vec<String>,
+    /// Approver patterns from the matched policy rule.
+    pub approvers: Vec<String>,
+    pub min_approvals: u32,
+    /// Requested grant TTL in seconds (already capped by rule+hard max).
+    pub grant_ttl_secs: u64,
+    pub status: ApprovalStatus,
+    pub decisions: Vec<ApprovalDecision>,
+    /// Minted on approval — a scoped JWT. Stored so `GET` can return
+    /// it; the file lives in the same trust domain as the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_token: Option<String>,
+    /// Unix seconds.
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<u64>,
+}
+
+/// Current unix time in seconds — shared by store and API layers.
+#[must_use]
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Approval {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        requester: Principal,
+        secret_ref: String,
+        justification: String,
+        delivery_modes: Vec<String>,
+        approvers: Vec<String>,
+        min_approvals: u32,
+        grant_ttl_secs: u64,
+    ) -> Self {
+        let now = unix_now();
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            object: "approval".to_string(),
+            secret_ref,
+            requester,
+            justification,
+            delivery_modes,
+            approvers,
+            min_approvals,
+            grant_ttl_secs,
+            status: ApprovalStatus::Pending,
+            decisions: Vec::new(),
+            grant_token: None,
+            created_at: now,
+            expires_at: now + PENDING_TTL.as_secs(),
+            decided_at: None,
+        }
+    }
+
+    /// Lazily expire: pending past `expires_at` reports `Expired`.
+    /// Callers persist the transition via the store.
+    #[must_use]
+    pub fn effective_status(&self, now: u64) -> ApprovalStatus {
+        match self.status {
+            ApprovalStatus::Pending if now >= self.expires_at => ApprovalStatus::Expired,
+            s => s,
+        }
+    }
+
+    /// Count of distinct approvers who voted "approved".
+    #[must_use]
+    pub fn approved_count(&self) -> usize {
+        let mut ids: Vec<&str> = self
+            .decisions
+            .iter()
+            .filter(|d| d.decision == "approved")
+            .map(|d| d.approver_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    }
+
+    /// Record an approve/deny decision. Returns `Ok(true)` when the
+    /// quorum was reached and the approval should be finalized
+    /// (grant minted by the caller, which owns the signing key).
+    /// Any single "denied" vote rejects the request immediately.
+    pub fn record_decision(
+        &mut self,
+        approver: &Principal,
+        approve: bool,
+        note: Option<String>,
+        now: u64,
+    ) -> Result<bool, ApprovalError> {
+        let status = self.effective_status(now);
+        if status != ApprovalStatus::Pending {
+            return Err(ApprovalError::NotPending(status.as_str().to_string()));
+        }
+        if !self.approvers.iter().any(|a| approver_matches(a, approver)) {
+            return Err(ApprovalError::NotApprover(approver.id.clone()));
+        }
+        let self_approval = approver.id == self.requester.id;
+        let break_glass = self_approval
+            && approver
+                .attributes
+                .get("break_glass")
+                .map(|v| v == "true")
+                .unwrap_or(false);
+        if self_approval && !break_glass {
+            return Err(ApprovalError::SelfApproval);
+        }
+        if self.decisions.iter().any(|d| d.approver_id == approver.id) {
+            return Err(ApprovalError::DuplicateDecision(approver.id.clone()));
+        }
+
+        self.decisions.push(ApprovalDecision {
+            approver_id: approver.id.clone(),
+            decision: if approve { "approved" } else { "denied" }.to_string(),
+            note,
+            break_glass,
+            at: now,
+        });
+
+        if !approve {
+            self.status = ApprovalStatus::Denied;
+            self.decided_at = Some(now);
+            return Ok(false);
+        }
+        if self.approved_count() as u32 >= self.min_approvals {
+            self.status = ApprovalStatus::Approved;
+            self.decided_at = Some(now);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// Does an approver pattern match this principal? Patterns are either
+/// an exact principal id or `role:<name>` matched against the
+/// principal's `role` attribute (comma-separated `roles` also works).
+#[must_use]
+pub fn approver_matches(pattern: &str, principal: &Principal) -> bool {
+    if pattern == principal.id {
+        return true;
+    }
+    if let Some(role) = pattern.strip_prefix("role:") {
+        if principal.attributes.get("role").map(String::as_str) == Some(role) {
+            return true;
+        }
+        return principal
+            .attributes
+            .get("roles")
+            .map(|roles| roles.split(',').any(|r| r.trim() == role))
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Persistent store: one JSON document, rewritten atomically on
+/// every mutation. Approval volume is low — full-file writes are
+/// simpler and safer than a partial-update format.
+pub struct ApprovalStore {
+    path: PathBuf,
+    approvals: Vec<Approval>,
+}
+
+impl std::fmt::Debug for ApprovalStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalStore")
+            .field("path", &self.path)
+            .field("approvals", &self.approvals.len())
+            .finish()
+    }
+}
+
+impl ApprovalStore {
+    /// Load existing approvals; a missing file starts empty.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, ApprovalError> {
+        let path = path.into();
+        let approvals = match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
+            _ => Vec::new(),
+        };
+        Ok(Self { path, approvals })
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Approval> {
+        self.approvals.iter().find(|a| a.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Approval> {
+        self.approvals.iter_mut().find(|a| a.id == id)
+    }
+
+    /// All approvals, newest first. `status` filters on the *effective*
+    /// status (pending past expiry reports as expired).
+    pub fn list(&self, status: Option<ApprovalStatus>) -> Vec<&Approval> {
+        let now = unix_now();
+        let mut v: Vec<&Approval> = self
+            .approvals
+            .iter()
+            .filter(|a| status.is_none_or(|s| a.effective_status(now) == s))
+            .collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        v
+    }
+
+    pub fn insert(&mut self, approval: Approval) -> Result<(), ApprovalError> {
+        self.approvals.push(approval);
+        self.save()
+    }
+
+    /// Persist current state atomically: write temp file in the same
+    /// directory, then rename. Restrictive perms (0600) — grant tokens
+    /// live in this file.
+    pub fn save(&self) -> Result<(), ApprovalError> {
+        let tmp = self.path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(&self.approvals)?;
+        std::fs::write(&tmp, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    /// Mark a pending approval expired if its window passed.
+    /// Returns true when a transition was persisted.
+    pub fn expire_if_needed(&mut self, id: &str) -> Result<bool, ApprovalError> {
+        let now = unix_now();
+        let changed = match self.get_mut(id) {
+            Some(a) if a.effective_status(now) == ApprovalStatus::Expired => {
+                a.status = ApprovalStatus::Expired;
+                a.decided_at = Some(now);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyden_types::PrincipalType;
+
+    fn principal(id: &str, attrs: &[(&str, &str)]) -> Principal {
+        Principal {
+            id: id.into(),
+            principal_type: PrincipalType::Agent,
+            attributes: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn pending() -> Approval {
+        Approval::new(
+            principal("agent:x", &[]),
+            "aws-sm/prod/key".into(),
+            "incident 42".into(),
+            vec!["proxy".into()],
+            vec!["role:oncall".into(), "role:lead".into()],
+            1,
+            1800,
+        )
+    }
+
+    #[test]
+    fn approver_pattern_matching() {
+        let p = principal("spiffe://x", &[("role", "oncall")]);
+        assert!(approver_matches("role:oncall", &p));
+        assert!(!approver_matches("role:lead", &p));
+        assert!(approver_matches("spiffe://x", &p));
+        let multi = principal("y", &[("roles", "dev, oncall ,ops")]);
+        assert!(approver_matches("role:oncall", &multi));
+        assert!(!approver_matches("role:lead", &multi));
+    }
+
+    #[test]
+    fn quorum_requires_distinct_approvers() {
+        // min_approvals=2 so the first vote stays pending.
+        let mut a = Approval::new(
+            principal("agent:x", &[]),
+            "r".into(),
+            "j".into(),
+            vec![],
+            vec!["role:oncall".into(), "role:lead".into()],
+            2,
+            60,
+        );
+        let now = unix_now();
+        let oncall = principal("human:oncall", &[("role", "oncall")]);
+        // Same approver twice doesn't count toward quorum.
+        assert!(!a.record_decision(&oncall, true, None, now).unwrap());
+        assert!(matches!(
+            a.record_decision(&oncall, true, None, now),
+            Err(ApprovalError::DuplicateDecision(_))
+        ));
+        assert_eq!(a.status, ApprovalStatus::Pending);
+        assert_eq!(a.approved_count(), 1);
+    }
+
+    #[test]
+    fn m_of_n_quorum() {
+        let mut a = Approval::new(
+            principal("agent:x", &[]),
+            "r".into(),
+            "j".into(),
+            vec![],
+            vec!["role:a".into(), "role:b".into()],
+            2,
+            60,
+        );
+        let now = unix_now();
+        let a1 = principal("h1", &[("role", "a")]);
+        let a2 = principal("h2", &[("role", "b")]);
+        assert!(!a.record_decision(&a1, true, None, now).unwrap());
+        assert_eq!(a.status, ApprovalStatus::Pending);
+        assert!(a.record_decision(&a2, true, None, now).unwrap());
+        assert_eq!(a.status, ApprovalStatus::Approved);
+    }
+
+    #[test]
+    fn deny_rejects_immediately() {
+        let mut a = pending();
+        let lead = principal("h", &[("role", "lead")]);
+        assert!(!a
+            .record_decision(&lead, false, Some("no".into()), unix_now())
+            .unwrap());
+        assert_eq!(a.status, ApprovalStatus::Denied);
+    }
+
+    #[test]
+    fn self_approval_denied_unless_break_glass() {
+        // Requester is also a listed approver — self-approval must be
+        // rejected unless they hold break_glass.
+        let mut a2 = Approval::new(
+            principal("agent:x", &[("role", "oncall")]),
+            "r".into(),
+            "j".into(),
+            vec![],
+            vec!["role:oncall".into()],
+            1,
+            60,
+        );
+        let now = unix_now();
+        let requester = principal("agent:x", &[("role", "oncall")]);
+        assert!(matches!(
+            a2.record_decision(&requester, true, None, now),
+            Err(ApprovalError::SelfApproval)
+        ));
+        // With break_glass attribute → allowed and flagged.
+        let bg = principal("agent:x", &[("role", "oncall"), ("break_glass", "true")]);
+        assert!(a2.record_decision(&bg, true, None, now).unwrap());
+        assert_eq!(a2.status, ApprovalStatus::Approved);
+        assert!(a2.decisions[0].break_glass);
+    }
+
+    #[test]
+    fn pending_expires() {
+        let mut a = pending();
+        let past = a.expires_at + 1;
+        assert_eq!(a.effective_status(past), ApprovalStatus::Expired);
+        assert!(matches!(
+            a.record_decision(&principal("h", &[("role", "lead")]), true, None, past),
+            Err(ApprovalError::NotPending(_))
+        ));
+    }
+
+    #[test]
+    fn store_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("keyden-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("approvals.json");
+        let mut store = ApprovalStore::load(&path).unwrap();
+        store.insert(pending()).unwrap();
+        drop(store);
+        let store = ApprovalStore::load(&path).unwrap();
+        assert_eq!(store.list(None).len(), 1);
+        assert_eq!(store.list(Some(ApprovalStatus::Pending)).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
