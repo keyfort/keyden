@@ -17,9 +17,13 @@ sha2.workspace = true
 hex.workspace = true
 walkdir.workspace = true
 time.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
+keyden-pki = { path = "../keyden-pki" }
+rcgen.workspace = true
+rustls-pemfile.workspace = true
 
 [lints]
 workspace = true

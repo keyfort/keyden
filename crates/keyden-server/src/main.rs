@@ -1,31 +1,41 @@
 //! keyden-server — the broker daemon.
 //!
-//! Phase A: config, loud policy loading, audit log, graceful shutdown,
-//! request IDs. Data plane (`/v1/token`, `/v1/inject`, `/v1/proxy`)
-//! lands in sprints 2–8 per ARCHITECTURE.md §10.
+//! Phase A + sprint 2: config, mTLS workload identity (ADR-0008),
+//! audit log, graceful shutdown, request IDs. Data plane
+//! (`/v1/inject`, `/v1/proxy`) lands in sprints 5–8.
 
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::HeaderValue,
     middleware::{self, Next},
     response::Response,
     routing::get,
     Json, Router,
 };
-use keyden_core::{audit::AuditEvent, audit_log::AuditLog, policy};
+use keyden_core::{audit::AuditEvent, audit_log::AuditLog, identity, policy};
+use keyden_types::Principal;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio_rustls::rustls::{self, pki_types::PrivateKeyDer, ServerConfig};
+use tokio_rustls::TlsAcceptor;
 
-/// Validated server configuration. Every field has a safe default;
-/// invalid values fail at startup, not at request time.
+/// Validated server configuration. TLS is required for production;
+/// plaintext is allowed only for local dev (logs a loud warning).
 #[derive(Debug, Clone)]
 struct Config {
     bind: SocketAddr,
     policy_dir: PathBuf,
     audit_log: PathBuf,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_client_ca: Option<PathBuf>,
 }
 
 impl Config {
@@ -42,15 +52,19 @@ impl Config {
         let bind: SocketAddr = format!("{host}:{port}")
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid KEYDEN_BIND/PORT: {e}"))?;
+        let path = |k: &str| std::env::var(k).ok().map(PathBuf::from);
         Ok(Self {
             bind,
-            policy_dir: std::env::var("KEYDEN_POLICY_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("policies")),
-            audit_log: std::env::var("KEYDEN_AUDIT_LOG")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("audit.jsonl")),
+            policy_dir: path("KEYDEN_POLICY_DIR").unwrap_or_else(|| PathBuf::from("policies")),
+            audit_log: path("KEYDEN_AUDIT_LOG").unwrap_or_else(|| PathBuf::from("audit.jsonl")),
+            tls_cert: path("KEYDEN_TLS_CERT"),
+            tls_key: path("KEYDEN_TLS_KEY"),
+            tls_client_ca: path("KEYDEN_TLS_CLIENT_CA"),
         })
+    }
+
+    fn tls_enabled(&self) -> bool {
+        self.tls_cert.is_some() || self.tls_key.is_some() || self.tls_client_ca.is_some()
     }
 }
 
@@ -59,6 +73,188 @@ struct AppState {
     policies: Vec<policy::PolicyFile>,
     audit: Mutex<AuditLog>,
 }
+
+// ---------- mTLS connection plumbing ----------
+
+/// Per-connection info carried into request extensions via `Connected`.
+#[derive(Debug, Clone)]
+struct MtlsConnectInfo {
+    addr: SocketAddr,
+    principal: Option<Principal>,
+}
+
+/// A TLS stream tagged with the authenticated peer principal.
+struct MtlsConn {
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    principal: Option<Principal>,
+}
+
+impl AsyncRead for MtlsConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().tls).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MtlsConn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tls).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().tls).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().tls).poll_shutdown(cx)
+    }
+}
+
+/// `Connected` is implemented on the *info* type axum extracts — it reads
+/// the peer principal back out of the accepted connection.
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, MtlsListener>>
+    for MtlsConnectInfo
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, MtlsListener>) -> Self {
+        Self {
+            addr: *stream.remote_addr(),
+            principal: stream.io().principal.clone(),
+        }
+    }
+}
+
+/// Listener that performs the TLS handshake per connection and resolves
+/// the client certificate to a [`Principal`] before handing the stream
+/// to axum.
+struct MtlsListener {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl MtlsListener {
+    async fn bind(tcp: TcpListener, config: ServerConfig) -> Self {
+        Self {
+            tcp,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        }
+    }
+}
+
+impl axum::serve::Listener for MtlsListener {
+    type Io = MtlsConn;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = match self.tcp.accept().await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("tcp accept error: {e}");
+                    continue;
+                }
+            };
+            let acceptor = self.acceptor.clone();
+            match acceptor.accept(stream).await {
+                Ok(tls) => {
+                    // Extract peer identity from the verified client cert.
+                    let principal = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .and_then(|der| identity::principal_from_cert_der(der.as_ref()));
+                    if principal.is_none() {
+                        tracing::warn!("mtls peer {addr} presented no usable identity");
+                    }
+                    return (MtlsConn { tls, principal }, addr);
+                }
+                Err(e) => {
+                    // Handshake failures (no cert, wrong CA, expired) are
+                    // rejected at the TLS layer — never reach HTTP.
+                    tracing::debug!("mtls handshake rejected from {addr}: {e}");
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+// ---------- TLS config ----------
+
+fn load_tls(config: &Config) -> anyhow::Result<ServerConfig> {
+    let cert_path = config
+        .tls_cert
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("KEYDEN_TLS_CERT required for mTLS"))?;
+    let key_path = config
+        .tls_key
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("KEYDEN_TLS_KEY required for mTLS"))?;
+    let ca_path = config
+        .tls_client_ca
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("KEYDEN_TLS_CLIENT_CA required for mTLS"))?;
+
+    let cert_pem = std::fs::read(cert_path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", cert_path.display()))?;
+    let key_pem =
+        std::fs::read(key_path).map_err(|e| anyhow::anyhow!("read {}: {e}", key_path.display()))?;
+    let ca_pem =
+        std::fs::read(ca_path).map_err(|e| anyhow::anyhow!("read {}: {e}", ca_path.display()))?;
+
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("parse server cert: {e}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates in {}", cert_path.display());
+    }
+    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+        .map_err(|e| anyhow::anyhow!("parse server key: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("no private key in {}", key_path.display()))?;
+    let key =
+        PrivateKeyDer::try_from(key).map_err(|e| anyhow::anyhow!("unsupported key format: {e}"))?;
+
+    // Client cert verification: trust only the configured CA.
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in rustls_pemfile::certs(&mut ca_pem.as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("parse client CA: {e}"))?
+    {
+        roots
+            .add(ca)
+            .map_err(|e| anyhow::anyhow!("invalid CA cert: {e}"))?;
+    }
+    if roots.is_empty() {
+        anyhow::bail!("no CA certificates in {}", ca_path.display());
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
+    .map_err(|e| anyhow::anyhow!("client cert verifier: {e}"))?;
+
+    Ok(
+        ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow::anyhow!("tls config: {e}"))?,
+    )
+}
+
+// ---------- App ----------
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -70,8 +266,6 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
 
-    // Load policies at startup — fail closed AND loud: unreadable or
-    // invalid policy means we do not start, and we say exactly why.
     let policies = policy::load_policies(&config.policy_dir).map_err(|e| {
         anyhow::anyhow!(
             "cannot load policies from {}: {e}",
@@ -116,17 +310,35 @@ async fn main() -> anyhow::Result<()> {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/policy/status", get(policy_status))
+        .route("/v1/whoami", get(whoami))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_id_middleware,
         ))
         .with_state(state);
 
+    let listener = TcpListener::bind(config.bind).await?;
     tracing::info!("keyden-server listening on {}", config.bind);
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    axum::serve(listener, app)
+
+    if config.tls_enabled() {
+        let tls = load_tls(&config)?;
+        let mtls = MtlsListener::bind(listener, tls).await;
+        tracing::info!("mTLS enabled — client certs required");
+        axum::serve(
+            mtls,
+            app.into_make_service_with_connect_info::<MtlsConnectInfo>(),
+        )
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    } else {
+        tracing::warn!(
+            "TLS not configured — PLAINTEXT DEV MODE. \
+             Set KEYDEN_TLS_CERT/KEY/CLIENT_CA for mTLS (ADR-0008)."
+        );
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
     tracing::info!("shutdown complete");
     Ok(())
 }
@@ -153,7 +365,8 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
-/// Attach a request ID to every request, audit it, and echo it back.
+/// Attach a request ID, resolve peer identity (mTLS cert → Principal,
+/// plaintext → dev principal), audit, and echo the ID back.
 async fn request_id_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
@@ -167,14 +380,30 @@ async fn request_id_middleware(
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     req.extensions_mut().insert(request_id.clone());
 
+    // Identity: mTLS peer principal, else dev-mode principal (plaintext).
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<MtlsConnectInfo>>()
+        .map(|c| (c.0.addr, c.0.principal.clone()));
+    let principal = peer
+        .as_ref()
+        .and_then(|(_, p)| p.clone())
+        .unwrap_or_else(dev_principal);
+    req.extensions_mut().insert(principal.clone());
+
     let mut event = AuditEvent::new("http.request");
     event.request_id = Some(request_id.clone());
+    event.principal_id = Some(principal.id.clone());
+    event.principal_type = Some(format!("{:?}", principal.principal_type));
     event
         .extra
         .insert("method".into(), req.method().to_string());
     event
         .extra
         .insert("path".into(), req.uri().path().to_string());
+    if let Some((addr, _)) = peer {
+        event.extra.insert("remote".into(), addr.to_string());
+    }
     let _ = state.audit.lock().await.append(event);
 
     let mut resp = next.run(req).await;
@@ -182,6 +411,30 @@ async fn request_id_middleware(
         resp.headers_mut().insert("x-request-id", v);
     }
     resp
+}
+
+/// Dev-mode principal for plaintext local development — mirrors the CLI.
+fn dev_principal() -> Principal {
+    use keyden_types::PrincipalType;
+    use std::collections::BTreeMap;
+    let mut attributes = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if let Some(rest) = k.strip_prefix("KEYDEN_ATTR_") {
+            attributes.insert(rest.to_lowercase(), v);
+        }
+    }
+    Principal {
+        id: std::env::var("KEYDEN_PRINCIPAL_ID").unwrap_or_else(|_| "dev".into()),
+        principal_type: match std::env::var("KEYDEN_PRINCIPAL_TYPE")
+            .unwrap_or_else(|_| "workload".into())
+            .as_str()
+        {
+            "agent" => PrincipalType::Agent,
+            "human" => PrincipalType::Human,
+            _ => PrincipalType::Workload,
+        },
+        attributes,
+    }
 }
 
 async fn healthz() -> &'static str {
@@ -193,6 +446,17 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "status": "ready",
         "policies": state.policies.len(),
         "audit_log": state.config.audit_log.display().to_string(),
+        "mtls": state.config.tls_enabled(),
+    }))
+}
+
+async fn whoami(
+    axum::extract::Extension(principal): axum::extract::Extension<Principal>,
+) -> Json<serde_json::Value> {
+    Json(json!({
+        "id": principal.id,
+        "type": format!("{:?}", principal.principal_type),
+        "attributes": principal.attributes,
     }))
 }
 

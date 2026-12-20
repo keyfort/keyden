@@ -105,6 +105,32 @@ pub fn principal_from_cert_sans(
     })
 }
 
+/// Extract a [`Principal`] directly from a DER-encoded client certificate
+/// (e.g. rustls `CertificateDer`). Parses SANs: URI SANs are checked for
+/// SPIFFE IDs; DNS SANs and CN are fallbacks.
+pub fn principal_from_cert_der(der: &[u8]) -> Option<Principal> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let san = cert.subject_alternative_name().ok().flatten();
+    let mut uri_sans = Vec::new();
+    let mut dns_sans = Vec::new();
+    if let Some(san) = san {
+        for name in san.value.general_names.iter() {
+            match name {
+                x509_parser::extensions::GeneralName::URI(s) => uri_sans.push(s.to_string()),
+                x509_parser::extensions::GeneralName::DNSName(s) => dns_sans.push(s.to_string()),
+                _ => {}
+            }
+        }
+    }
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .map(str::to_string);
+    principal_from_cert_sans(&uri_sans, &dns_sans, cn.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +176,34 @@ mod tests {
         let sans = vec!["spiffe://keyden.dev/ns/prod/agents/research-bot".to_string()];
         let p = principal_from_cert_sans(&sans, &[], None).unwrap();
         assert_eq!(p.principal_type, PrincipalType::Agent);
+    }
+
+    #[test]
+    fn principal_from_real_cert_der() {
+        // End-to-end: pki issues a cert with a SPIFFE URI SAN, we extract
+        // the Principal from its DER encoding.
+        let ca = keyden_pki::DevCa::generate().unwrap();
+        let leaf = ca
+            .issue(
+                "agent-1",
+                vec![
+                    rcgen::SanType::DnsName(rcgen::Ia5String::try_from("agent-1").unwrap()),
+                    rcgen::SanType::URI(
+                        rcgen::Ia5String::try_from("spiffe://keyden.dev/ns/ml/sa/trainer").unwrap(),
+                    ),
+                ],
+            )
+            .unwrap();
+        let ders: Vec<_> = rustls_pemfile::certs(&mut leaf.cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let p = principal_from_cert_der(&ders[0]).unwrap();
+        assert_eq!(p.id, "spiffe://keyden.dev/ns/ml/sa/trainer");
+        assert_eq!(p.principal_type, PrincipalType::Workload);
+        assert_eq!(
+            p.attributes.get("namespace").map(String::as_str),
+            Some("ml")
+        );
     }
 
     #[test]
