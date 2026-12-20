@@ -25,14 +25,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
-walkdir = "2"
-rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+walkdir = "3"
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 [workspace.lints.rust]
 unsafe_code = "warn"
