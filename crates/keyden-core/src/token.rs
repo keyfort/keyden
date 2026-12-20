@@ -73,7 +73,7 @@ impl TokenIssuer {
                 let doc = ed25519_dalek::pkcs8::EncodePrivateKey::to_pkcs8_der(&signing)
                     .map_err(|e| TokenError::Key(e.to_string()))?;
                 let mut issuer = Self::from_pkcs8_der(doc.as_bytes(), true)?;
-                issuer.kid = format!("dev-{}", &issuer.kid);
+                issuer.kid = format!("dev-{}", issuer.kid);
                 Ok(issuer)
             }
         }
