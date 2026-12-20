@@ -3,6 +3,7 @@ name = "keyden-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Keyden core — policy engine, audit chain, delivery logic"
 
 [dependencies]
@@ -15,3 +16,6 @@ sha2.workspace = true
 hex.workspace = true
 walkdir.workspace = true
 time.workspace = true
+
+[lints]
+workspace = true

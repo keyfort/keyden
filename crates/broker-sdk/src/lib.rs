@@ -23,6 +23,15 @@ pub struct Client {
     token: String,
 }
 
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("base_url", &self.base_url)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 impl Client {
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Result<Self, SdkError> {
         let http = reqwest::Client::builder()

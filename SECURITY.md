@@ -4,8 +4,10 @@ Keyden handles credentials. Treat every bug as potentially critical.
 
 ## Reporting a vulnerability
 
-Email the maintainers privately. Do not open a public issue or discuss the
-vulnerability publicly until it is fixed.
+Use GitHub's **private vulnerability reporting**: repo → Security tab →
+"Report a vulnerability". Do not open a public issue or discuss the
+vulnerability publicly until it is fixed. Expect an acknowledgment within
+72 hours.
 
 ## Scope
 

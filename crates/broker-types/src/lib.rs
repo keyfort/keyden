@@ -65,6 +65,7 @@ impl SecretRef {
 
     /// Full reference string `backend/path` — used for policy matching
     /// and audit logs.
+    #[must_use]
     pub fn as_full(&self) -> String {
         format!("{}/{}", self.backend, self.path)
     }
@@ -88,6 +89,7 @@ impl SecretValue {
 
     /// Access the plaintext. Call sites must be audited — this is the
     /// only place secret bytes leave the type system.
+    #[must_use]
     pub fn expose(&self) -> &str {
         self.0.expose_secret()
     }
@@ -118,6 +120,7 @@ pub enum Operation {
 }
 
 impl Operation {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             Operation::Read => "read",
@@ -127,6 +130,7 @@ impl Operation {
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "read" => Some(Operation::Read),

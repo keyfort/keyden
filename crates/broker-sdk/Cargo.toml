@@ -3,6 +3,7 @@ name = "keyden-sdk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Rust SDK for Keyden"
 
 [dependencies]
@@ -12,3 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

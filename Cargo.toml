@@ -6,7 +6,7 @@ members = ["crates/*"]
 edition = "2021"
 license = "Apache-2.0"
 version = "0.1.0"
-repository = ""
+repository = "https://github.com/keyfort/keyden"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -18,7 +18,6 @@ clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"
 anyhow = "1"
 secrecy = { version = "0.10", features = ["serde"] }
-zeroize = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -28,7 +27,16 @@ async-trait = "0.1"
 sha2 = "0.10"
 hex = "0.4"
 walkdir = "2"
-jsonschema = { version = "0.30", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [profile.release]
 lto = "thin"

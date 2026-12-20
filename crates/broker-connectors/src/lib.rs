@@ -59,6 +59,14 @@ pub struct ConnectorRegistry {
     connectors: Vec<Box<dyn Connector>>,
 }
 
+impl std::fmt::Debug for ConnectorRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorRegistry")
+            .field("connectors", &self.connectors.len())
+            .finish()
+    }
+}
+
 impl ConnectorRegistry {
     pub fn new(connectors: Vec<Box<dyn Connector>>) -> Self {
         Self { connectors }
@@ -77,6 +85,7 @@ impl ConnectorRegistry {
 /// `static/` backend: reads `KEYDEN_STATIC_<SANITIZED_PATH>` env vars.
 /// Exists so the CLI and tests work before real backends land.
 /// NEVER for production secrets.
+#[derive(Debug)]
 pub struct StaticConnector;
 
 impl StaticConnector {

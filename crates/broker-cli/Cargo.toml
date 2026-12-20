@@ -3,6 +3,7 @@ name = "keyden-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Keyden CLI — human and CI interface to the broker"
 
 [[bin]]
@@ -23,3 +24,6 @@ tokio.workspace = true
 secrecy.workspace = true
 time.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

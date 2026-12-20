@@ -1,5 +1,9 @@
 # Keyden
 
+[![CI](https://github.com/keyfort/keyden/actions/workflows/ci.yml/badge.svg)](https://github.com/keyfort/keyden/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
+
 **Credential governance for the agentic workforce.**
 
 Keyden is an open-source credential broker: workloads and AI agents get scoped,
@@ -72,3 +76,7 @@ policies/             # example policies
 
 See [`ARCHITECTURE.md` §11](ARCHITECTURE.md) for the ADR list and §12 for open
 design questions.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

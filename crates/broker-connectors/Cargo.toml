@@ -3,9 +3,13 @@ name = "keyden-connectors"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Secret backend connectors for Keyden"
 
 [dependencies]
 keyden-types = { path = "../broker-types" }
 async-trait.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true
