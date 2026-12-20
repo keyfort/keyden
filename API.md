@@ -1,0 +1,355 @@
+# API Specification: Broker v1
+
+**Status**: v0.1 — pre-implementation
+**Transports**: REST (`/v1/*` data plane, `/admin/v1/*` control plane), CLI. gRPC deferred — see §2 note.
+**Auth**: TLS + short-lived access token (≤15 min TTL) for all data-plane calls; OIDC bearer for control-plane/admin calls. mTLS optional from Phase 1.5.
+
+---
+
+## 1. Conventions
+
+- All timestamps RFC 3339 UTC.
+- All IDs are UUIDv7 (time-ordered, index-friendly).
+- Secret references use the form `backend/path/to/secret` — e.g. `aws-sm/prod/db/password`, `vault/secret/data/app/api-key`. **Values are never accepted or returned by any endpoint.**
+- Errors follow a uniform envelope:
+
+```json
+{
+  "error": {
+    "code": "PERMISSION_DENIED | NOT_FOUND | BACKEND_ERROR | TOKEN_EXPIRED | APPROVAL_REQUIRED | VALIDATION",
+    "message": "human-readable, never contains secret material",
+    "request_id": "uuid",
+    "details": {}
+  }
+}
+```
+
+## 2. Data Plane (workload-facing)
+
+> **Transport note (revised)**: v1 exposes the data plane over **REST only** (`/v1/*`). gRPC is deferred until a measured performance need exists — proxy mode is naturally HTTP, and a single transport halves the spec surface for contributors. See ADR-0003 revision.
+
+### 2.1 IssueToken
+
+Exchange workload credentials for a broker access token.
+
+```
+POST /v1/token
+```
+
+Request body — one of the credential types:
+
+```json
+{
+  "credentials": {
+    "k8s": { "token": "eyJ...", "namespace": "default" },
+    "aws": { "signed_request": "...", "region": "us-east-1" },
+    "gcp": { "id_token": "eyJ..." },
+    "azure": { "access_token": "eyJ..." },
+    "oidc": { "jwt": "eyJ...", "issuer": "https://..." },
+    "spiffe": { "svid": "..." },
+    "static": { "token": "brk_..." }
+  }
+}
+```
+
+Response `200`:
+
+```json
+{
+  "access_token": "brk_at_...",
+  "token_type": "Bearer",
+  "expires_at": 1734720000,
+  "principal": {
+    "id": "agent:deploy-bot",
+    "type": "AGENT",
+    "attributes": { "env": "prod", "team": "platform", "agent_id": "deploy-bot" }
+  }
+}
+```
+
+**Token format**: broker-issued JWT (RS256/ES256), `kid` header for key rotation, claims: `sub` (principal id), `principal_type`, `attributes`, `iat`, `exp` (≤15 min), `jti`. Broker publishes `GET /.well-known/jwks.json` for verification — required so multiple broker instances / SDKs can verify tokens without shared state.
+
+**Refresh**: tokens are short-lived by design; callers re-run `IssueToken` with fresh workload credentials. No refresh-token flow in v1 (workload identity is the refresh mechanism).
+
+### 2.2 Inject
+
+Fetch a secret and return it to the caller (Mode A). The caller decides what to do with it — set env before `exec`, write a file, use in-process.
+
+```
+POST /v1/inject
+Idempotency-Key: <uuid>            # required on all mutating/fetch calls
+```
+
+Request:
+
+```json
+{
+  "secret_ref": "aws-sm/prod/db/password",
+  "format": "json"                // "json" | "raw" | "env" (KEY=VALUE lines)
+}
+```
+
+Response `200`:
+
+```json
+{
+  "ref": "aws-sm/prod/db/password",
+  "version": "aws-sm-version-id-or-etag",
+  "fetched_at": "2026-12-20T10:00:00Z",
+  "value": { "password": "...", "username": "..." }
+}
+```
+
+**Design correction**: there is no "inject into process env" RPC — a broker cannot mutate another process's environment. Injection happens caller-side: the CLI does it (`broker run -- cmd` sets env then execs), the SDK returns the value, sidecars write tmpfs files. The broker's job ends at authenticated, authorized, audited delivery over mTLS/TLS.
+
+**Security notes**:
+- `value` returned only over TLS, never logged, never cached broker-side.
+- `format: "env"` exists for CLI convenience (`broker run` parses it).
+- Response carries `Cache-Control: no-store` and `X-Broker-Secret: ephemeral`.
+
+### 2.3 Proxy
+
+Broker attaches the credential and forwards upstream (Mode B — preferred for agents and services).
+
+```
+POST /v1/proxy
+Idempotency-Key: <uuid>
+```
+
+Request:
+
+```json
+{
+  "secret_ref": "aws-sm/prod/api/key",
+  "upstream": {
+    "scheme": "https",
+    "host": "api.stripe.com",
+    "port": 443,
+    "path": "/v1/charges",
+    "credential": {
+      "type": "header",
+      "name": "Authorization",
+      "template": "Bearer {secret}"
+    }
+  },
+  "method": "POST",
+  "headers": { "Content-Type": "application/json" },
+  "body": "<base64 or raw depending on content-type>"
+}
+```
+
+`credential.type` variants: `header` (template with `{secret}` placeholder), `query` (`?api_key={secret}`), `basic` (`{username}:{password}` split — for JSON secrets with both fields).
+
+Response `200`:
+
+```json
+{
+  "status_code": 200,
+  "headers": { "content-type": "application/json" },
+  "body": "..."
+}
+```
+
+**v1 scope**: HTTP/HTTPS upstreams, request/response bodies ≤ 1MB, upstream timeout 30s (configurable per-policy). Streaming, websocket, and DB-protocol proxying are Phase 2 — the `upstream` object is versioned to allow extension without breaking v1 clients.
+
+### 2.4 GetMetadata
+
+### 2.5 Approvals
+
+```
+POST /v1/approvals                # request a grant
+POST /v1/approvals/{id}/use       # use an approved grant (works for inject AND proxy)
+GET  /v1/approvals/{id}           # check status
+```
+
+**Request** `POST /v1/approvals`:
+
+```json
+{
+  "secret_ref": "aws-sm/prod/support-api-key",
+  "justification": "Investigating customer ticket #4471",
+  "ttl_seconds": 7200,
+  "scopes": ["read"],
+  "delivery_modes": ["proxy", "inject"]
+}
+```
+
+Response `202`:
+
+```json
+{
+  "approval_id": "01J...",
+  "status": "pending",
+  "expires_at": "2026-12-20T10:15:00Z",
+  "poll_url": "/v1/approvals/01J..."
+}
+```
+
+**Use** `POST /v1/approvals/{id}/use` — returns a short-lived **grant token** (≤ grant TTL, ≤ 1h hard cap) that the caller then uses on `/v1/inject` or `/v1/proxy` exactly like a normal access token but scoped to that one secret_ref. This fixes the earlier design flaw where approval was bound to inject only.
+
+```json
+{ "grant_token": "brk_gr_...", "expires_at": "...", "secret_ref": "..." }
+```
+
+**Decision** (admin plane, see §3): `POST /admin/v1/approvals/{id}/decision` with `{ "decision": "approved" | "denied", "note": "..." }`.
+
+**Notification**: when an approval is decided, the broker emits a webhook event (see §5) to registered endpoints — this is how the agent learns its grant was approved without polling.
+
+### 2.6 Revoke / Kill Switch
+
+```
+POST /admin/v1/revoke
+Idempotency-Key: <uuid>
+```
+
+```json
+{
+  "target": { "type": "principal" | "approval" | "secret_ref", "value": "agent:deploy-bot" },
+  "reason": "credential exposure incident INC-1234"
+}
+```
+
+Revoking a `principal` invalidates all its outstanding tokens and grants immediately (token denylist checked on each request — see §6).
+
+## 3. Control Plane (admin-facing, REST only)
+
+Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutations.
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/admin/v1/policies` | GET/POST | List/load policy files from git |
+| `/admin/v1/policies/{id}/reload` | POST | Hot-reload a policy |
+| `/admin/v1/policies/{id}/lint` | POST | Validate a policy without loading (CI use) |
+| `/admin/v1/explain` | POST | Dry-run: "would principal X be allowed secret Y?" — returns matched rules |
+| `/admin/v1/approvals` | GET | List pending approvals (cursor-paginated) |
+| `/admin/v1/approvals/{id}/decision` | POST | Approve/deny (idempotency-key required) |
+| `/admin/v1/agents` | GET | List registered agent principals + attributes (cursor-paginated) |
+| `/admin/v1/audit` | GET | Query audit events (filterable, cursor-paginated) |
+| `/admin/v1/audit/verify` | GET | Verify hash-chain integrity |
+| `/admin/v1/connectors` | GET | Connector health/status |
+| `/admin/v1/principals/{id}/disable` | POST | Disable a workload/agent identity |
+| `/admin/v1/webhooks` | GET/POST/DELETE | Manage webhook endpoints |
+| `/admin/v1/breakglass` | POST | Time-boxed emergency access (see §9) |
+
+**Pagination**: all list endpoints use cursor pagination — `?limit=50&cursor=<opaque>` → response includes `next_cursor`. Never offset pagination (unstable under concurrent writes).
+
+**`/admin/v1/explain` is mandatory, not optional.** Every policy engine eventually needs "why was this denied?" — building it in v1 costs little and prevents a support nightmare. Request: `{principal_id, secret_ref, operation, delivery_mode}` → response lists every rule evaluated, which matched, and the final decision with reason.
+
+## 4. Webhooks
+
+Async events are pushed to registered HTTPS endpoints (Stripe-style):
+
+| Event | When |
+|---|---|
+| `approval.requested` | New approval enters queue |
+| `approval.decided` | Grant approved/denied — includes grant_token for the requester |
+| `access.denied` | (opt-in) Policy denials, for anomaly detection |
+| `principal.disabled` | Identity revoked |
+| `audit.chain.broken` | Hash-chain verification failure — page the on-call |
+
+Delivery: HTTPS POST, JSON body `{id, type, created_at, data}`, `X-Broker-Signature` header = HMAC-SHA256 of body with per-endpoint secret, `X-Broker-Event-Id` for dedup. Retries: exponential backoff, 5 attempts. Endpoints registered via `/admin/v1/webhooks` with a verification challenge (like Stripe's webhook setup).
+
+## 5. Health, Metrics, CLI
+
+```
+broker login                    # interactive OIDC / token auth
+broker whoami                   # show current principal + attributes
+broker list <backend>/<path>    # list secret metadata (never values)
+broker get <ref>                # inject + print (explicit, audited, for humans/CI)
+broker run -- <cmd>             # inject into subprocess env, exec command
+broker proxy <ref> -- <cmd>     # proxy mode: cmd calls broker endpoint instead of real API
+broker request <ref> --reason "..." --ttl 1h   # request approval
+broker approvals                 # list pending approvals (admin)
+broker approve <id> / deny <id>
+broker revoke <agent-id>         # kill switch
+broker audit --since 1h          # tail audit events
+broker verify-audit              # verify hash chain
+```
+
+`broker run` and `broker get` are the daily-driver commands — they must be fast, well-documented, and never surprise the user.
+
+## 6. Observability Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /healthz` | Liveness — process alive |
+| `GET /readyz` | Readiness — policy loaded, connectors reachable, signing keys present |
+| `GET /metrics` | Prometheus metrics (see ARCHITECTURE §12) |
+
+## 7. SDK Surface (Phase 1: Rust + TypeScript)
+
+```rust
+// Rust SDK
+let client = BrokerClient::new(std::env::var("BROKER_TOKEN")?);
+
+// Inject mode
+let secret = client.inject("aws-sm/prod/db/password").await?;
+
+// Proxy mode — preferred
+let resp = client.proxy(ProxyRequest {
+    secret_ref: "aws-sm/prod/api/key".into(),
+    upstream: Upstream {
+        scheme: "https".into(), host: "api.stripe.com".into(),
+        path: "/v1/charges".into(),
+        credential: Credential::header("Authorization", "Bearer {secret}"),
+    },
+    method: "POST".into(), body: payload,
+}).await?;
+```
+
+```typescript
+// TypeScript SDK — same surface
+const client = new BrokerClient({ token: process.env.BROKER_TOKEN });
+const resp = await client.proxy({
+  secretRef: "aws-sm/prod/api/key",
+  upstream: { host: "api.stripe.com", path: "/v1/charges",
+              credential: { type: "header", name: "Authorization",
+                            template: "Bearer {secret}" } },
+  method: "POST", body: payload,
+});
+```
+
+## 8. Versioning & Compatibility
+
+- API versioned by URL namespace (`/v1/`). Breaking changes → `/v2/`; v1 supported for 12 months minimum. Additive changes (new optional fields, new endpoints) ship in-place — Stripe's model.
+- Every request/response carries `X-Request-Id` (echoed in errors and audit events).
+- `policyVersion` field required in every policy file; language versioned separately.
+- Connector interface is internal — backends added without API changes.
+- Spec changes require an RFC (`docs/rfc/`) merged before implementation — see ARCHITECTURE §13.
+
+## 9. Rate Limiting & Abuse Controls
+
+Limits enforced per principal and per source IP. Every response carries rate-limit headers:
+
+```
+RateLimit-Limit: 600
+RateLimit-Remaining: 412
+RateLimit-Reset: 1734720060
+```
+
+| Control | Default | Rationale |
+|---|---|---|
+| Requests per principal per minute | 600 | Legit workloads rarely exceed; scanners do |
+| Inject calls per principal per hour | 1000 | Secrets shouldn't churn that fast |
+| Approval requests per principal per day | 20 | Approval spam is a social-engineering vector |
+| Failed authN per source IP | 10/min → exponential backoff | Rate-limit brute force |
+| Exceeded → `429` + `Retry-After` header | — | Standard semantics |
+
+All rate-limit events audited.
+
+## 10. Break-Glass Access
+
+Emergency access when normal authN/policy is broken (IdP outage, broker bug). Specified here because it was referenced but undefined:
+
+- `POST /admin/v1/breakglass` requires **two distinct admin approvals** (like `min_approvals: 2`) and a written justification.
+- Grants a time-boxed (≤4h, non-renewable) token scoped to an explicit secret list.
+- Every use emits `access.breakglass` audit events at `verbose` level + triggers webhook `access.denied`-class alert to all registered endpoints.
+- Break-glass grants are listed on a dedicated admin dashboard section and reviewed in the next on-call retro — no exceptions.
+
+## 11. What the API Deliberately Does NOT Have
+
+- ❌ No endpoint returns a secret value in a list or bulk operation
+- ❌ No endpoint accepts a secret value for storage (v1 is read-only against backends; writing comes Phase 1.5)
+- ❌ No "get all secrets for environment" — forces least-privilege thinking
+- ❌ No admin endpoint that bypasses policy — break-glass (§10) is separate, dual-approved, time-boxed, and hyper-audited
+- ❌ No polling-only approval flow as the *only* option — webhooks exist, but `GET /v1/approvals/{id}` remains for simple clients

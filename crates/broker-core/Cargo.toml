@@ -1,0 +1,17 @@
+[package]
+name = "keyden-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keyden core — policy engine, audit chain, delivery logic"
+
+[dependencies]
+keyden-types = { path = "../broker-types" }
+serde.workspace = true
+serde_yaml.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+walkdir.workspace = true
+time.workspace = true

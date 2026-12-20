@@ -1,0 +1,25 @@
+[package]
+name = "keyden-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keyden CLI — human and CI interface to the broker"
+
+[[bin]]
+name = "keyden"
+path = "src/main.rs"
+
+[dependencies]
+keyden-types = { path = "../broker-types" }
+keyden-core = { path = "../broker-core" }
+keyden-connectors = { path = "../broker-connectors" }
+clap.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+secrecy.workspace = true
+time.workspace = true
+uuid.workspace = true

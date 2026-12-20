@@ -1,0 +1,14 @@
+[package]
+name = "keyden-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust SDK for Keyden"
+
+[dependencies]
+keyden-types = { path = "../broker-types" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

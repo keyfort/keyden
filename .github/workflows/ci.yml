@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Security audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  policy-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Policy lint on example policies
+        run: |
+          cargo build --release -p keyden-cli
+          ./target/release/keyden policy lint --policy-dir policies
+
+      - name: Policy test fixtures
+        run: |
+          ./target/release/keyden policy test \
+            --principal-id ci-agent --principal-type agent \
+            --attr team=ml \
+            --secret aws-sm/prod/api-key --op read \
+            --policy-dir policies | grep -q "REQUIRE_APPROVAL"
+          ./target/release/keyden policy test \
+            --principal-id ci --principal-type workload \
+            --secret static/dev/x --op read \
+            --policy-dir policies | grep -q "ALLOW"

@@ -1,0 +1,33 @@
+# Example policy — dev environment. See POLICY.md for the full spec.
+policyVersion: 1
+name: example-dev
+
+rules:
+  - name: dev-static-read
+    effect: allow
+    when:
+      principal:
+        type: workload
+    access:
+      secrets:
+        - "static/*"
+      operations: ["read", "list"]
+      delivery: ["any"]
+
+  - name: agent-prod-needs-approval
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+    access:
+      secrets:
+        - "aws-sm/prod/*"
+      operations: ["read"]
+      delivery: ["proxy"]
+      ttl: 1h
+      approvers:
+        - "role:team-lead"
+      min_approvals: 1
+
+  # No catch-all deny needed — the engine default-denies unmatched requests.
+  # Explicit denies are for carving exceptions out of allow rules.

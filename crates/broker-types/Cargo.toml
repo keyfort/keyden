@@ -1,0 +1,11 @@
+[package]
+name = "keyden-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types for Keyden — principals, secret refs, secret values"
+
+[dependencies]
+serde.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
