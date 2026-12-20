@@ -56,8 +56,9 @@ jobs:
             --principal-id ci-agent --principal-type agent \
             --attr team=ml \
             --secret aws-sm/prod/api-key --op read \
-            --policy-dir policies | grep -q "REQUIRE_APPROVAL"
+            --policy-dir policies | grep -qE "decision:\s+RequireApproval"
           ./target/release/keyden policy test \
             --principal-id ci --principal-type workload \
+            --attr env=dev \
             --secret static/dev/x --op read \
-            --policy-dir policies | grep -q "ALLOW"
+            --policy-dir policies | grep -qE "decision:\s+Allow$"
