@@ -56,6 +56,8 @@ pub trait Connector: Send + Sync {
 
 #[cfg(feature = "aws-sm")]
 pub mod aws_sm;
+#[cfg(feature = "hashicorp-vault")]
+pub mod vault;
 
 /// Registry of configured connectors, keyed by backend name.
 pub struct ConnectorRegistry {

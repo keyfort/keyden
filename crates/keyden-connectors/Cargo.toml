@@ -16,6 +16,8 @@ aws-smithy-runtime-api = { workspace = true, optional = true }
 tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [lints]
 workspace = true
@@ -26,5 +28,5 @@ static = []
 aws-sm = ["dep:aws-config", "dep:aws-sdk-secretsmanager", "dep:aws-smithy-runtime-api"]
 aws-sm-rds = []
 gcp-sm = []
-hashicorp-vault = []
+hashicorp-vault = ["dep:reqwest", "dep:serde_json"]
 azure-kv = []
