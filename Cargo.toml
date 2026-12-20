@@ -28,6 +28,7 @@ async-trait = "0.1"
 sha2 = "0.10"
 hex = "0.4"
 walkdir = "2"
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

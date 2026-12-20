@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Keyden CLI — human and CI interface to the broker"
 
 [[bin]]
@@ -14,6 +15,7 @@ path = "src/main.rs"
 keyden-types = { path = "../keyden-types" }
 keyden-core = { path = "../keyden-core" }
 keyden-connectors = { path = "../keyden-connectors" }
+keyden-pki = { path = "../keyden-pki" }
 clap.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -24,6 +26,7 @@ tokio.workspace = true
 secrecy.workspace = true
 time.workspace = true
 uuid.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Keyden core — policy engine, audit chain, delivery logic"
 
 [dependencies]

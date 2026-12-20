@@ -46,9 +46,36 @@ enum Command {
     /// Audit log tooling
     #[command(subcommand)]
     Audit(AuditCmd),
+    /// Dev CA tooling (mTLS development certificates)
+    #[command(subcommand)]
+    Ca(CaCmd),
     /// Policy tooling
     #[command(subcommand)]
     Policy(PolicyCmd),
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Initialize a dev CA: root CA + server + client certs in a directory
+    Init {
+        /// Output directory (default: ./certs)
+        #[arg(default_value = "certs")]
+        dir: PathBuf,
+    },
+    /// Issue a workload/client certificate from an existing dev CA
+    Issue {
+        /// CA directory containing ca.crt/ca.key (from `keyden ca init`)
+        #[arg(long, default_value = "certs")]
+        ca_dir: PathBuf,
+        /// Workload name (becomes CN)
+        name: String,
+        /// Output directory for the issued cert
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+        /// SPIFFE URI SAN, e.g. spiffe://keyden.dev/ns/prod/sa/api
+        #[arg(long)]
+        spiffe_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -113,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Get { secret_ref } => cmd_get(&secret_ref).await,
         Command::List { prefix } => cmd_list(&prefix).await,
         Command::Audit(a) => cmd_audit(a),
+        Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
     }
 }
@@ -178,6 +206,48 @@ async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
 
 async fn cmd_list(_prefix: &str) -> anyhow::Result<()> {
     anyhow::bail!("list is not implemented until the broker server lands (sprint 5+)")
+}
+
+fn cmd_ca(c: CaCmd) -> anyhow::Result<()> {
+    match c {
+        CaCmd::Init { dir } => {
+            let ca = keyden_pki::DevCa::generate()?;
+            ca.init_dir(&dir)?;
+            println!("dev CA initialized in {}", dir.display());
+            println!("  ca.crt / ca.key      — root CA");
+            println!("  server.crt/.key      — broker server cert (localhost)");
+            println!("  client.crt/.key      — example workload cert");
+            Ok(())
+        }
+        CaCmd::Issue {
+            ca_dir,
+            name,
+            out,
+            spiffe_id,
+        } => {
+            let ca = keyden_pki::DevCa::load(&ca_dir)
+                .map_err(|e| anyhow::anyhow!("cannot load CA from {}: {e}", ca_dir.display()))?;
+            let mut sans = vec![rcgen::SanType::DnsName(
+                rcgen::Ia5String::try_from(name.as_str())
+                    .map_err(|_| anyhow::anyhow!("invalid name '{name}'"))?,
+            )];
+            if let Some(uri) = &spiffe_id {
+                sans.push(rcgen::SanType::URI(
+                    rcgen::Ia5String::try_from(uri.as_str())
+                        .map_err(|_| anyhow::anyhow!("invalid spiffe id '{uri}'"))?,
+                ));
+            }
+            let leaf = ca.issue(&name, sans)?;
+            std::fs::create_dir_all(&out)?;
+            std::fs::write(out.join(format!("{name}.crt")), &leaf.cert_pem)?;
+            std::fs::write(out.join(format!("{name}.key")), &leaf.key_pem)?;
+            println!("issued {name}.crt / {name}.key in {}", out.display());
+            if let Some(u) = &spiffe_id {
+                println!("  SPIFFE SAN: {u}");
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_audit(a: AuditCmd) -> anyhow::Result<()> {
