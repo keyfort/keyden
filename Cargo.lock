@@ -693,6 +693,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -735,6 +736,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "uuid",
  "walkdir",
 ]
 

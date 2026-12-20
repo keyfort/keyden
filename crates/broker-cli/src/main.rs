@@ -43,9 +43,22 @@ enum Command {
         /// Backend prefix, e.g. aws-sm/prod
         prefix: String,
     },
+    /// Audit log tooling
+    #[command(subcommand)]
+    Audit(AuditCmd),
     /// Policy tooling
     #[command(subcommand)]
     Policy(PolicyCmd),
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Verify the hash chain of an audit log file
+    Verify {
+        /// Path to audit.jsonl
+        #[arg(default_value = "audit.jsonl")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -99,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Get { secret_ref } => cmd_get(&secret_ref).await,
         Command::List { prefix } => cmd_list(&prefix).await,
+        Command::Audit(a) => cmd_audit(a),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
     }
 }
@@ -164,6 +178,17 @@ async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
 
 async fn cmd_list(_prefix: &str) -> anyhow::Result<()> {
     anyhow::bail!("list is not implemented until the broker server lands (sprint 5+)")
+}
+
+fn cmd_audit(a: AuditCmd) -> anyhow::Result<()> {
+    match a {
+        AuditCmd::Verify { path } => {
+            let n =
+                keyden_core::audit_log::verify_file(&path).map_err(|e| anyhow::anyhow!("{}", e))?;
+            println!("OK — {} event(s), hash chain intact", n);
+            Ok(())
+        }
+    }
 }
 
 fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {

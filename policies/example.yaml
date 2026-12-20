@@ -12,7 +12,7 @@ rules:
       secrets:
         - "static/*"
       operations: ["read", "list"]
-      delivery: ["any"]
+      delivery: ["inject", "proxy"]
 
   - name: agent-prod-needs-approval
     effect: require_approval

@@ -160,6 +160,9 @@ pub fn load_policies(dir: &Path) -> Result<Vec<PolicyFile>, PolicyError> {
 // ---------- Validation (lint) ----------
 
 /// Static checks run at load and via `broker policy lint`.
+///
+/// Anything parsed but not yet enforced is a lint ERROR, not a warning —
+/// a policy author must never believe a control exists when it doesn't.
 pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
     let mut errors = Vec::new();
     for p in policies {
@@ -168,6 +171,15 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                 "policy '{}': unsupported policyVersion {}",
                 p.name, p.policy_version
             ));
+        }
+        if !p.imports.is_empty() {
+            errors.push(format!(
+                "policy '{}': imports are not yet supported (lands in a later sprint)",
+                p.name
+            ));
+        }
+        if !p.globals.is_empty() {
+            errors.push(format!("policy '{}': globals are not yet enforced", p.name));
         }
         for rule in &p.rules {
             if rule.effect == Effect::RequireApproval
@@ -182,11 +194,47 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                 ));
             }
             for op in &rule.access.operations {
-                if !["read", "list", "write", "rotate", "*"].contains(&op.as_str()) {
-                    errors.push(format!(
+                match op.as_str() {
+                    "read" | "list" | "*" => {}
+                    "write" | "rotate" => errors.push(format!(
+                        "policy '{}': rule '{}' uses op '{}' which is not enabled in v1 \
+                         (read/list only)",
+                        p.name, rule.name, op
+                    )),
+                    _ => errors.push(format!(
                         "policy '{}': rule '{}' has unknown operation '{}'",
                         p.name, rule.name, op
+                    )),
+                }
+            }
+            if let Some(w) = &rule.when {
+                if !w.source_cidr.is_empty() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' uses when.source_cidr — not yet enforced",
+                        p.name, rule.name
                     ));
+                }
+                if w.time.is_some() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' uses when.time — not yet enforced",
+                        p.name, rule.name
+                    ));
+                }
+                if w.env.is_some() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' uses when.env — not yet enforced",
+                        p.name, rule.name
+                    ));
+                }
+            }
+            if !rule.access.delivery.is_empty() {
+                for d in &rule.access.delivery {
+                    if !["inject", "proxy"].contains(&d.as_str()) {
+                        errors.push(format!(
+                            "policy '{}': rule '{}' has unknown delivery mode '{}'",
+                            p.name, rule.name, d
+                        ));
+                    }
                 }
             }
         }

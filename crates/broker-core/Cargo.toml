@@ -17,5 +17,8 @@ hex.workspace = true
 walkdir.workspace = true
 time.workspace = true
 
+[dev-dependencies]
+uuid.workspace = true
+
 [lints]
 workspace = true
