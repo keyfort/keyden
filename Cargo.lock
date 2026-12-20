@@ -681,22 +681,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keyden"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "keyden-core",
- "keyden-types",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "keyden-cli"
 version = "0.1.0"
 dependencies = [
@@ -749,6 +733,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "keyden-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "keyden-core",
+ "keyden-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

@@ -1,5 +1,5 @@
 [package]
-name = "keyden"
+name = "keyden-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,8 @@ name = "keyden-server"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../broker-types" }
-keyden-core = { path = "../broker-core" }
+keyden-types = { path = "../keyden-types" }
+keyden-core = { path = "../keyden-core" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

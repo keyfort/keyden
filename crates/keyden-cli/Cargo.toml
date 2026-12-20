@@ -11,9 +11,9 @@ name = "keyden"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../broker-types" }
-keyden-core = { path = "../broker-core" }
-keyden-connectors = { path = "../broker-connectors" }
+keyden-types = { path = "../keyden-types" }
+keyden-core = { path = "../keyden-core" }
+keyden-connectors = { path = "../keyden-connectors" }
 clap.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

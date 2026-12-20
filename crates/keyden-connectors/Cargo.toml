@@ -7,9 +7,18 @@ repository.workspace = true
 description = "Secret backend connectors for Keyden"
 
 [dependencies]
-keyden-types = { path = "../broker-types" }
+keyden-types = { path = "../keyden-types" }
 async-trait.workspace = true
 thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+static = []
+aws-sm = []
+aws-sm-rds = []
+gcp-sm = []
+hashicorp-vault = []
+azure-kv = []

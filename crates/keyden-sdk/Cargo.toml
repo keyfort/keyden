@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Rust SDK for Keyden"
 
 [dependencies]
-keyden-types = { path = "../broker-types" }
+keyden-types = { path = "../keyden-types" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
