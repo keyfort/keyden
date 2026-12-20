@@ -38,6 +38,8 @@ ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
 base64 = "0.22"
 rand = "0.8"
 rustls-pki-types = "1"
+aws-config = "1"
+aws-sdk-secretsmanager = "1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

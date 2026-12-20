@@ -54,6 +54,9 @@ pub trait Connector: Send + Sync {
     }
 }
 
+#[cfg(feature = "aws-sm")]
+pub mod aws_sm;
+
 /// Registry of configured connectors, keyed by backend name.
 pub struct ConnectorRegistry {
     connectors: Vec<Box<dyn Connector>>,

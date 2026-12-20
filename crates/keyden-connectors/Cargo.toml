@@ -10,6 +10,8 @@ description = "Secret backend connectors for Keyden"
 [dependencies]
 keyden-types = { path = "../keyden-types" }
 async-trait.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-sdk-secretsmanager = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [lints]
@@ -18,7 +20,7 @@ workspace = true
 [features]
 default = []
 static = []
-aws-sm = []
+aws-sm = ["dep:aws-config", "dep:aws-sdk-secretsmanager"]
 aws-sm-rds = []
 gcp-sm = []
 hashicorp-vault = []
