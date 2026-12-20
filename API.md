@@ -2,7 +2,7 @@
 
 **Status**: v0.1 — pre-implementation
 **Transports**: REST (`/v1/*` data plane, `/admin/v1/*` control plane), CLI. gRPC deferred — see §2 note.
-**Auth**: TLS + short-lived access token (≤15 min TTL) for all data-plane calls; OIDC bearer for control-plane/admin calls. mTLS optional from Phase 1.5.
+**Auth**: **mTLS required for all workload data-plane calls** — client cert SAN/SPIFFE ID resolves to a Principal (ADR-0008). Bearer tokens (≤15 min JWT from `POST /v1/token`) are a human/CLI fallback only. Admin/control plane: OIDC bearer + separate listener.
 
 ---
 

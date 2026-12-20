@@ -202,7 +202,7 @@ No `secrets` table. No `secret_values` column anywhere. This is a **structural g
 
 | Boundary | Crossing | Controls |
 |---|---|---|
-| Workload → Broker | Every request | TLS + workload identity token (mTLS optional, Phase 1.5) |
+| Workload → Broker | Every request | **mTLS required** — client cert SAN/SPIFFE ID resolves to Principal (ADR-0008). Bearer token is human/CLI fallback only |
 | Broker → Backend | Secret fetch | Broker's own cloud IAM / Vault token; least-privilege read-only where possible |
 | Broker → Audit sink | Every event | Hash-chained, append-only |
 | Human → Broker (admin) | Policy/approval ops | OIDC SSO, MFA, separate admin listener/port |
@@ -221,7 +221,7 @@ No `secrets` table. No `secret_values` column anywhere. This is a **structural g
 |---|---|
 | Backend unreachable | DENY + audit `backend.error` |
 | Policy file invalid | DENY all + alert (never fail open on parse error) |
-| Identity provider down | DENY (except break-glass token, separately audited) |
+| Identity provider / CA down | DENY (except break-glass, separately audited) |
 | Approval expired | DENY + audit |
 | Token expired | DENY + `token.expired` event |
 
@@ -313,6 +313,7 @@ HA: v1 is single-node (documented). Phase 2 adds active-passive via shared audit
 | 0005 | Secret delivery default | Inject / Proxy | Proxy preferred; inject for CI/CLI |
 | 0006 | OSS license | MIT / Apache-2.0 / BSL | Apache-2.0 (patent grant, standard for infra) |
 | 0007 | Audit chain | Hash-chain / signed events / plain | Hash-chain v1, signatures Phase 2 |
+| 0008 | Workload identity | Bearer token primary / mTLS primary | **mTLS primary** — cert SAN/SPIFFE ID → Principal; tokens are human/CLI fallback; CA delegated (step-ca dev, cert-manager/Vault PKI prod, SPIRE Phase 2) |
 
 ## 12. Open Design Questions (resolve in first sprint)
 
