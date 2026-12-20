@@ -12,6 +12,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
 
@@ -33,9 +36,14 @@ jobs:
         run: cargo test --workspace
 
       - name: Security audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+      - name: Dependency policy
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check
 
   policy-check:
     runs-on: ubuntu-latest
