@@ -106,22 +106,22 @@ impl VaultConnector {
             .timeout(CALL_TIMEOUT)
             .user_agent("keyden/vault-connector");
         if let Ok(ca) = std::env::var("KEYDEN_VAULT_CACERT") {
-            let pem = std::fs::read(&ca).map_err(|e| {
-                ConnectorError::Backend(format!("KEYDEN_VAULT_CACERT {ca}: {e}"))
-            })?;
-            let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| {
-                ConnectorError::Backend(format!("KEYDEN_VAULT_CACERT {ca}: {e}"))
-            })?;
+            let pem = std::fs::read(&ca)
+                .map_err(|e| ConnectorError::Backend(format!("KEYDEN_VAULT_CACERT {ca}: {e}")))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| ConnectorError::Backend(format!("KEYDEN_VAULT_CACERT {ca}: {e}")))?;
             builder = builder.add_root_certificate(cert);
         }
-        let http = builder.build().map_err(|e| {
-            ConnectorError::Backend(format!("vault http client: {e}"))
-        })?;
+        let http = builder
+            .build()
+            .map_err(|e| ConnectorError::Backend(format!("vault http client: {e}")))?;
 
         Ok(Self {
             http,
             addr,
-            namespace: std::env::var("KEYDEN_VAULT_NAMESPACE").ok().filter(|s| !s.is_empty()),
+            namespace: std::env::var("KEYDEN_VAULT_NAMESPACE")
+                .ok()
+                .filter(|s| !s.is_empty()),
             auth,
             token_state: Mutex::new(None),
         })
@@ -257,15 +257,16 @@ impl VaultConnector {
     }
 
     /// Convert a KV data map to SecretValue bytes.
-    fn data_to_secret(data: &serde_json::Map<String, Value>) -> Result<SecretValue, ConnectorError> {
+    fn data_to_secret(
+        data: &serde_json::Map<String, Value>,
+    ) -> Result<SecretValue, ConnectorError> {
         if data.len() == 1 {
             let v = data.values().next().expect("len checked");
             return match v {
                 Value::String(s) => Ok(SecretValue::new_str(s.clone())),
-                other => Ok(SecretValue::new_bytes(
-                    serde_json::to_vec(other)
-                        .map_err(|e| ConnectorError::Backend(format!("vault value encode: {e}")))?,
-                )),
+                other => Ok(SecretValue::new_bytes(serde_json::to_vec(other).map_err(
+                    |e| ConnectorError::Backend(format!("vault value encode: {e}")),
+                )?)),
             };
         }
         // Multi-key: canonical JSON (BTreeMap ordering is deterministic).
@@ -280,9 +281,7 @@ impl VaultConnector {
 
     fn status_err(status: reqwest::StatusCode, what: &str) -> ConnectorError {
         match status {
-            reqwest::StatusCode::NOT_FOUND => {
-                ConnectorError::NotFound(format!("vault {what}"))
-            }
+            reqwest::StatusCode::NOT_FOUND => ConnectorError::NotFound(format!("vault {what}")),
             reqwest::StatusCode::FORBIDDEN => ConnectorError::Backend(format!(
                 "vault {what}: permission denied (check policy/token capabilities)"
             )),
@@ -370,7 +369,6 @@ impl Connector for VaultConnector {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +382,10 @@ mod tests {
     #[test]
     fn api_path_version_pin() {
         let r = SecretRef::parse("vault/secret/data/app/api-key#3").unwrap();
-        assert_eq!(VaultConnector::api_path(&r), "/v1/secret/data/app/api-key?version=3");
+        assert_eq!(
+            VaultConnector::api_path(&r),
+            "/v1/secret/data/app/api-key?version=3"
+        );
     }
 
     #[test]

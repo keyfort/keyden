@@ -54,7 +54,9 @@ async fn approle_fetch_single_key_raw() {
 async fn version_pin() {
     let conn = VaultConnector::new().expect("KEYDEN_VAULT_* env required");
     let r = SecretRef::parse("vault/secret/data/app/db#1").unwrap();
-    conn.fetch(&ctx(), &r).await.expect("version-pinned fetch failed");
+    conn.fetch(&ctx(), &r)
+        .await
+        .expect("version-pinned fetch failed");
 }
 
 #[tokio::test]
@@ -66,7 +68,10 @@ async fn list_metadata() {
         .await
         .expect("list failed");
     let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
-    assert!(names.iter().any(|n| n.contains("api-key")), "names: {names:?}");
+    assert!(
+        names.iter().any(|n| n.contains("api-key")),
+        "names: {names:?}"
+    );
     assert!(names.iter().any(|n| n.contains("db")), "names: {names:?}");
 }
 
@@ -76,5 +81,8 @@ async fn not_found_is_typed() {
     let conn = VaultConnector::new().expect("KEYDEN_VAULT_* env required");
     let r = SecretRef::parse("vault/secret/data/app/nonexistent").unwrap();
     let err = conn.fetch(&ctx(), &r).await.expect_err("should 404");
-    assert!(matches!(err, keyden_connectors::ConnectorError::NotFound(_)), "got {err:?}");
+    assert!(
+        matches!(err, keyden_connectors::ConnectorError::NotFound(_)),
+        "got {err:?}"
+    );
 }

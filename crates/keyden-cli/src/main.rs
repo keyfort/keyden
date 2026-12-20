@@ -110,6 +110,15 @@ enum PolicyCmd {
         /// Operation: read|list|write|rotate
         #[arg(long, default_value = "read")]
         op: String,
+        /// Delivery mode: inject|proxy (omit for list/non-delivery ops)
+        #[arg(long)]
+        delivery: Option<String>,
+        /// Simulate request time (RFC3339, e.g. 2026-01-05T10:00:00Z) for when.time rules
+        #[arg(long)]
+        at: Option<String>,
+        /// Simulate client IP for when.source_cidr rules
+        #[arg(long)]
+        source_ip: Option<String>,
         /// Policy directory
         dir: Option<PathBuf>,
     },
@@ -193,10 +202,7 @@ async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
             r.backend
         );
     }
-    let ctx = keyden_types::RequestContext {
-        request_id: uuid::Uuid::now_v7().to_string(),
-        principal: dev_principal(),
-    };
+    let ctx = keyden_types::RequestContext::for_test(dev_principal());
     let conn = keyden_connectors::StaticConnector;
     let value = conn.fetch(&ctx, &r).await?;
     // Print value to stdout — this is the explicit human/CI path.
@@ -297,6 +303,9 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
             attrs,
             secret,
             op,
+            delivery,
+            at,
+            source_ip,
             dir,
         } => {
             let d = policy_dir(global_dir, dir);
@@ -329,7 +338,34 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
             let operation =
                 Operation::parse(&op).ok_or_else(|| anyhow::anyhow!("unknown op '{}'", op))?;
 
-            let decision = policy::evaluate(&files, &principal, &secret_ref, operation);
+            let delivery = delivery
+                .as_deref()
+                .map(|d| {
+                    policy::Delivery::parse(d)
+                        .ok_or_else(|| anyhow::anyhow!("unknown delivery '{}'", d))
+                })
+                .transpose()?;
+            let timestamp = match &at {
+                Some(s) => {
+                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                        .map(std::time::SystemTime::from)
+                        .map_err(|e| anyhow::anyhow!("--at must be RFC3339: {e}"))?
+                }
+                None => std::time::SystemTime::now(),
+            };
+            let source_ip = source_ip
+                .as_deref()
+                .map(|s| s.parse::<std::net::IpAddr>())
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("--source-ip invalid: {e}"))?;
+            let decision = policy::evaluate(
+                &files,
+                &principal,
+                &secret_ref,
+                operation,
+                delivery,
+                &policy::EvalContext::at(timestamp, source_ip),
+            );
             println!("decision:      {:?}", decision.kind);
             println!("reason:        {}", decision.reason);
             if let Some(r) = &decision.matched_rule {

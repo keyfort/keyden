@@ -146,6 +146,26 @@ impl fmt::Debug for SecretValue {
 pub struct RequestContext {
     pub request_id: String,
     pub principal: Principal,
+    /// Client IP — evaluated against `when.source_cidr` policy clauses.
+    /// `None` when the source is unknown (e.g. unix socket, dev mode
+    /// without peer info); CIDR clauses simply won't match.
+    pub source_ip: Option<std::net::IpAddr>,
+    /// Request time — evaluated against `when.time` policy clauses.
+    pub timestamp: std::time::SystemTime,
+}
+
+impl RequestContext {
+    /// Minimal context for tests and CLI paths that have no transport
+    /// metadata (no source IP, current time).
+    #[must_use]
+    pub fn for_test(principal: Principal) -> Self {
+        Self {
+            request_id: uuid::Uuid::now_v7().to_string(),
+            principal,
+            source_ip: None,
+            timestamp: std::time::SystemTime::now(),
+        }
+    }
 }
 
 /// Operations a policy rule can govern. v1 backends are read-only;

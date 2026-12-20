@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 keyden-types = { path = "../keyden-types" }
 keyden-core = { path = "../keyden-core" }
+keyden-connectors = { path = "../keyden-connectors" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -26,6 +27,13 @@ x509-parser.workspace = true
 rustls-pemfile.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
+base64.workspace = true
+time.workspace = true
+
+[features]
+default = []
+aws-sm = ["keyden-connectors/aws-sm"]
+hashicorp-vault = ["keyden-connectors/hashicorp-vault"]
 
 [lints]
 workspace = true

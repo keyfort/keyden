@@ -8,14 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Initial workspace scaffold: six crates (`broker-types`, `broker-core`,
-  `broker-connectors`, `broker-cli`, `broker`, `broker-sdk`)
-- Policy engine: YAML load, lint, fail-closed evaluation
+- Workspace: seven crates (`keyden-types`, `keyden-core`, `keyden-pki`,
+  `keyden-connectors`, `keyden-cli`, `keyden-sdk`, `keyden-server`)
+- mTLS-first identity plane (ADR-0008): dev CA (`keyden ca init/issue`),
+  SPIFFE URI SAN → Principal mapping, client-cert-required listener
+- Token issuer: Ed25519 JWTs (15-min TTL) via `POST /v1/token`,
+  JWKS at `/.well-known/jwks.json`
+- Policy engine v1: YAML load + fail-closed lint + evaluation
   (deny → require_approval → allow → default-deny) with glob matching
-- Hash-chained audit log with tamper-evidence verification
-- `static/` dev connector
-- CLI: `whoami`, `get`, `policy lint`, `policy test`
-- Server: `/healthz`, `/readyz`, `/metrics`, `/v1/policy/status`
-- CI: fmt, clippy `-D warnings`, tests, rustsec audit, policy checks
+- Full permission spectrum: `access.delivery` (inject/proxy), `when.env`,
+  `when.time` (HH:MM-HH:MM UTC windows, overnight wrap), `when.source_cidr`,
+  approver quorum declarations (`min_approvals` ≤ approvers, lint-enforced)
+- Hash-chained append-only audit log + `keyden audit verify`
+- Connectors: `static/` (dev), `aws-sm/` (Secrets Manager: fetch/list/
+  rotate, version pins, binary-safe, typed errors, timeouts),
+  `vault/` (KV v1/v2 read+list, AppRole auth with token caching,
+  version pins) — feature-gated
+- Data plane: `POST /v1/inject` (json/raw/env formats, no-store headers,
+  policy-gated) and `POST /v1/list` (metadata only)
+- Stripe-style API conventions: `object` field, `Request-Id`,
+  idempotency-key spec, cursor pagination spec, error envelope
+- CLI: `whoami`, `get`, `list`, `ca init/issue`, `audit verify`,
+  `policy lint`, `policy test` (with `--delivery`, `--at`, `--source-ip`)
+- CI: fmt, clippy `-D warnings`, tests, `cargo audit`, `cargo deny`,
+  policy lint + fixture checks
 
 [Unreleased]: https://github.com/keyfort/keyden/commits/main

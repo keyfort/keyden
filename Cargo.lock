@@ -1481,6 +1481,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
+ "ipnet",
  "jsonwebtoken",
  "keyden-pki",
  "keyden-types",
@@ -1525,12 +1526,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
+ "keyden-connectors",
  "keyden-core",
  "keyden-types",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -1546,6 +1550,7 @@ dependencies = [
  "secrecy",
  "serde",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

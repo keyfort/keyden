@@ -10,7 +10,9 @@
 use keyden_types::{Operation, Principal, PrincipalType, SecretRef};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 // ---------- Policy file schema (mirrors POLICY.md) ----------
@@ -95,6 +97,65 @@ pub struct Access {
     pub approvers: Vec<String>,
     #[serde(default)]
     pub min_approvals: Option<u32>,
+}
+
+// ---------- Evaluation context ----------
+
+/// Transport metadata a policy `when` clause can match on.
+/// Everything here comes from the request, never from the caller —
+/// a principal cannot forge its own source IP or request time.
+#[derive(Debug, Clone, Copy)]
+pub struct EvalContext {
+    /// Client IP for `when.source_cidr`.
+    pub source_ip: Option<IpAddr>,
+    /// Request time for `when.time`.
+    pub timestamp: SystemTime,
+}
+
+impl EvalContext {
+    /// Current time, no source IP — CLI/tests.
+    #[must_use]
+    pub fn now() -> Self {
+        Self {
+            source_ip: None,
+            timestamp: SystemTime::now(),
+        }
+    }
+
+    /// Fixed context for deterministic `policy test` runs.
+    #[must_use]
+    pub fn at(timestamp: SystemTime, source_ip: Option<IpAddr>) -> Self {
+        Self {
+            source_ip,
+            timestamp,
+        }
+    }
+}
+
+/// How the secret material will be delivered — governs `access.delivery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Inject,
+    Proxy,
+}
+
+impl Delivery {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "inject" => Some(Self::Inject),
+            "proxy" => Some(Self::Proxy),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Inject => "inject",
+            Self::Proxy => "proxy",
+        }
+    }
 }
 
 // ---------- Decision ----------
@@ -208,28 +269,27 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                 }
             }
             if let Some(w) = &rule.when {
-                if !w.source_cidr.is_empty() {
-                    errors.push(format!(
-                        "policy '{}': rule '{}' uses when.source_cidr — not yet enforced",
-                        p.name, rule.name
-                    ));
+                for cidr in &w.source_cidr {
+                    if cidr.parse::<ipnet::IpNet>().is_err() {
+                        errors.push(format!(
+                            "policy '{}': rule '{}' has invalid CIDR '{}'",
+                            p.name, rule.name, cidr
+                        ));
+                    }
                 }
-                if w.time.is_some() {
-                    errors.push(format!(
-                        "policy '{}': rule '{}' uses when.time — not yet enforced",
-                        p.name, rule.name
-                    ));
-                }
-                if w.env.is_some() {
-                    errors.push(format!(
-                        "policy '{}': rule '{}' uses when.env — not yet enforced",
-                        p.name, rule.name
-                    ));
+                if let Some(t) = &w.time {
+                    if parse_time_window(t).is_none() {
+                        errors.push(format!(
+                            "policy '{}': rule '{}' has unsupported when.time '{}' \
+                             — only 'HH:MM-HH:MM' daily windows (UTC) are enforced in v1",
+                            p.name, rule.name, t
+                        ));
+                    }
                 }
             }
             if !rule.access.delivery.is_empty() {
                 for d in &rule.access.delivery {
-                    if !["inject", "proxy"].contains(&d.as_str()) {
+                    if !["inject", "proxy", "any"].contains(&d.as_str()) {
                         errors.push(format!(
                             "policy '{}': rule '{}' has unknown delivery mode '{}'",
                             p.name, rule.name, d
@@ -246,15 +306,27 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
 
 /// Evaluate all policies for a request. Returns the decision plus the
 /// rule that produced it (for audit `matched_rule`).
+///
+/// `delivery` is `None` for non-delivery operations (e.g. `list`) —
+/// delivery-restricted rules are skipped for those.
 pub fn evaluate(
     policies: &[PolicyFile],
     principal: &Principal,
     secret_ref: &SecretRef,
     operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
 ) -> Decision {
     // 1. Deny rules win over everything.
-    if let Some((file, rule)) = find_match(policies, principal, secret_ref, operation, Effect::Deny)
-    {
+    if let Some((file, rule)) = find_match(
+        policies,
+        principal,
+        secret_ref,
+        operation,
+        delivery,
+        eval,
+        Effect::Deny,
+    ) {
         return Decision {
             kind: DecisionKind::Deny,
             reason: format!("denied by rule '{}'", rule.name),
@@ -269,6 +341,8 @@ pub fn evaluate(
         principal,
         secret_ref,
         operation,
+        delivery,
+        eval,
         Effect::RequireApproval,
     ) {
         return Decision {
@@ -280,9 +354,15 @@ pub fn evaluate(
     }
 
     // 3. Allow rules.
-    if let Some((file, rule)) =
-        find_match(policies, principal, secret_ref, operation, Effect::Allow)
-    {
+    if let Some((file, rule)) = find_match(
+        policies,
+        principal,
+        secret_ref,
+        operation,
+        delivery,
+        eval,
+        Effect::Allow,
+    ) {
         return Decision {
             kind: DecisionKind::Allow,
             reason: format!("allowed by rule '{}'", rule.name),
@@ -300,6 +380,8 @@ fn find_match<'a>(
     principal: &Principal,
     secret_ref: &SecretRef,
     operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
     effect: Effect,
 ) -> Option<(&'a PolicyFile, &'a Rule)> {
     for file in policies {
@@ -307,7 +389,7 @@ fn find_match<'a>(
             if rule.effect != effect {
                 continue;
             }
-            if rule_matches(rule, principal, secret_ref, operation) {
+            if rule_matches(rule, principal, secret_ref, operation, delivery, eval) {
                 return Some((file, rule));
             }
         }
@@ -315,7 +397,14 @@ fn find_match<'a>(
     None
 }
 
-fn rule_matches(rule: &Rule, principal: &Principal, secret_ref: &SecretRef, op: Operation) -> bool {
+fn rule_matches(
+    rule: &Rule,
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    op: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
+) -> bool {
     // Secret + operation match
     let full = secret_ref.as_full();
     let secret_ok = rule
@@ -335,14 +424,28 @@ fn rule_matches(rule: &Rule, principal: &Principal, secret_ref: &SecretRef, op: 
         return false;
     }
 
+    // Delivery mode: empty list = any mode; "any" = wildcard.
+    // `None` delivery (non-delivery ops like list) skips the check.
+    if let Some(d) = delivery {
+        let delivery_ok = rule.access.delivery.is_empty()
+            || rule
+                .access
+                .delivery
+                .iter()
+                .any(|m| m == "any" || Delivery::parse(m) == Some(d));
+        if !delivery_ok {
+            return false;
+        }
+    }
+
     // `when` clause (optional)
     match &rule.when {
         None => true,
-        Some(w) => when_matches(w, principal),
+        Some(w) => when_matches(w, principal, eval),
     }
 }
 
-fn when_matches(w: &WhenClause, principal: &Principal) -> bool {
+fn when_matches(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> bool {
     if let Some(wp) = &w.principal {
         if let Some(t) = wp.principal_type {
             if principal.principal_type != t {
@@ -356,8 +459,65 @@ fn when_matches(w: &WhenClause, principal: &Principal) -> bool {
             }
         }
     }
-    // source_cidr, time, env matching is Phase 1.5+ (needs request context).
+    // env: matches the principal's `env` attribute (see attribute-mapping.md).
+    if let Some(env) = &w.env {
+        match principal.attributes.get("env") {
+            Some(v) if v == env => {}
+            _ => return false,
+        }
+    }
+    // source_cidr: client IP must fall inside at least one listed CIDR.
+    // Unknown source IP never matches a CIDR clause (fail-closed).
+    if !w.source_cidr.is_empty() {
+        let Some(ip) = eval.source_ip else {
+            return false;
+        };
+        let cidr_ok = w
+            .source_cidr
+            .iter()
+            .filter_map(|c| c.parse::<ipnet::IpNet>().ok())
+            .any(|net| net.contains(&ip));
+        if !cidr_ok {
+            return false;
+        }
+    }
+    // time: "HH:MM-HH:MM" UTC daily window; wraps past midnight.
+    if let Some(spec) = &w.time {
+        if !time_window_matches(spec, eval.timestamp) {
+            return false;
+        }
+    }
     true
+}
+
+/// Parse `"HH:MM-HH:MM"` into (start_minute, end_minute) UTC.
+/// Returns `None` for anything else — lint rejects those at load.
+fn parse_time_window(spec: &str) -> Option<(u32, u32)> {
+    let (start, end) = spec.split_once('-')?;
+    let parse_hm = |s: &str| -> Option<u32> {
+        let (h, m) = s.split_once(':')?;
+        let h: u32 = h.parse().ok()?;
+        let m: u32 = m.parse().ok()?;
+        if h > 23 || m > 59 || s.len() != 5 {
+            return None;
+        }
+        Some(h * 60 + m)
+    };
+    Some((parse_hm(start)?, parse_hm(end)?))
+}
+
+fn time_window_matches(spec: &str, ts: SystemTime) -> bool {
+    let Some((start, end)) = parse_time_window(spec) else {
+        return false;
+    };
+    let dt: time::OffsetDateTime = ts.into();
+    let now_min = u32::from(dt.hour()) * 60 + u32::from(dt.minute());
+    if start <= end {
+        now_min >= start && now_min < end
+    } else {
+        // Overnight window, e.g. "22:00-06:00".
+        now_min >= start || now_min < end
+    }
 }
 
 /// Glob match supporting `*` (any sequence) and `?` (single char).
@@ -431,7 +591,14 @@ rules:
             attributes: Default::default(),
         };
         let r = SecretRef::parse("aws-sm/prod/db/x").unwrap();
-        let d = evaluate(&files, &p, &r, Operation::Read);
+        let d = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Inject),
+            &EvalContext::now(),
+        );
         assert_eq!(d.kind, DecisionKind::Deny);
         assert_eq!(d.matched_rule.as_deref(), Some("deny-one"));
     }
@@ -452,7 +619,226 @@ rules:
             attributes: Default::default(),
         };
         let r = SecretRef::parse("aws-sm/x").unwrap();
-        let d = evaluate(&files, &p, &r, Operation::Read);
+        let d = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Inject),
+            &EvalContext::now(),
+        );
         assert_eq!(d.kind, DecisionKind::Deny);
+    }
+
+    fn principal_with(attrs: &[(&str, &str)]) -> Principal {
+        Principal {
+            id: "w1".into(),
+            principal_type: PrincipalType::Workload,
+            attributes: attrs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn eval_yaml(yaml: &str) -> Vec<PolicyFile> {
+        vec![serde_yaml::from_str::<PolicyFile>(yaml).unwrap()]
+    }
+
+    #[test]
+    fn delivery_mode_enforced() {
+        // Rule allows inject only; proxy request must not match.
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: inject-only
+    effect: allow
+    access:
+      secrets: ["vault/*"]
+      operations: ["read"]
+      delivery: ["inject"]
+"#,
+        );
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("vault/secret/data/x").unwrap();
+        let allow = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Inject),
+            &EvalContext::now(),
+        );
+        assert_eq!(allow.kind, DecisionKind::Allow);
+        let proxy = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext::now(),
+        );
+        assert_eq!(proxy.kind, DecisionKind::Deny);
+        // List ops carry no delivery — delivery-restricted rules don't apply.
+        let list = evaluate(&files, &p, &r, Operation::List, None, &EvalContext::now());
+        assert_eq!(list.kind, DecisionKind::Deny); // no list rule at all
+    }
+
+    #[test]
+    fn env_attribute_match() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: dev-only
+    effect: allow
+    when:
+      env: dev
+    access:
+      secrets: ["*"]
+      operations: ["read"]
+"#,
+        );
+        let r = SecretRef::parse("aws-sm/x").unwrap();
+        let dev = principal_with(&[("env", "dev")]);
+        let prod = principal_with(&[("env", "prod")]);
+        assert_eq!(
+            evaluate(&files, &dev, &r, Operation::Read, None, &EvalContext::now()).kind,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &files,
+                &prod,
+                &r,
+                Operation::Read,
+                None,
+                &EvalContext::now()
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn source_cidr_match() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: office-only
+    effect: allow
+    when:
+      source_cidr: ["10.0.0.0/8"]
+    access:
+      secrets: ["*"]
+      operations: ["read"]
+"#,
+        );
+        let r = SecretRef::parse("aws-sm/x").unwrap();
+        let p = principal_with(&[]);
+        let inside = EvalContext::at(SystemTime::now(), Some("10.1.2.3".parse().unwrap()));
+        let outside = EvalContext::at(SystemTime::now(), Some("8.8.8.8".parse().unwrap()));
+        let unknown = EvalContext::now();
+        assert_eq!(
+            evaluate(&files, &p, &r, Operation::Read, None, &inside).kind,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            evaluate(&files, &p, &r, Operation::Read, None, &outside).kind,
+            DecisionKind::Deny
+        );
+        // No source IP → CIDR clause can't match (fail-closed).
+        assert_eq!(
+            evaluate(&files, &p, &r, Operation::Read, None, &unknown).kind,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn time_window_match() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: business-hours
+    effect: allow
+    when:
+      time: "09:00-17:00"
+    access:
+      secrets: ["*"]
+      operations: ["read"]
+"#,
+        );
+        let r = SecretRef::parse("aws-sm/x").unwrap();
+        let p = principal_with(&[]);
+        // 2026-01-05 is a Monday; build timestamps at 10:00 and 23:00 UTC.
+        let at = |h: u8, m: u8| {
+            time::OffsetDateTime::parse(
+                &format!("2026-01-05T{h:02}:{m:02}:00Z"),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+            .into()
+        };
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                None,
+                &EvalContext::at(at(10, 0), None)
+            )
+            .kind,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                None,
+                &EvalContext::at(at(23, 0), None)
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn overnight_window_wraps() {
+        assert!(time_window_matches("22:00-06:00", {
+            time::OffsetDateTime::parse(
+                "2026-01-05T23:30:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+            .into()
+        }));
+        assert!(time_window_matches("22:00-06:00", {
+            time::OffsetDateTime::parse(
+                "2026-01-05T03:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+            .into()
+        }));
+        assert!(!time_window_matches("22:00-06:00", {
+            time::OffsetDateTime::parse(
+                "2026-01-05T12:00:00Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap()
+            .into()
+        }));
+        assert_eq!(parse_time_window("9am-5pm"), None);
+        assert_eq!(parse_time_window("25:00-26:00"), None);
     }
 }

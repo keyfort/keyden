@@ -11,6 +11,7 @@ description = "Shared types for Keyden — principals, secret refs, secret value
 serde.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

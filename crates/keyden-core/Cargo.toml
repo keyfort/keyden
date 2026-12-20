@@ -25,6 +25,7 @@ rand.workspace = true
 uuid.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
+ipnet.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
@@ -32,6 +33,7 @@ keyden-pki = { path = "../keyden-pki" }
 rcgen.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
+ipnet.workspace = true
 
 [lints]
 workspace = true

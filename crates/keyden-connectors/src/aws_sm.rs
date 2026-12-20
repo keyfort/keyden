@@ -62,7 +62,8 @@ impl AwsSmConnector {
     fn apply_version(
         builder: aws_sdk_secretsmanager::operation::get_secret_value::builders::GetSecretValueFluentBuilder,
         r: &SecretRef,
-    ) -> aws_sdk_secretsmanager::operation::get_secret_value::builders::GetSecretValueFluentBuilder {
+    ) -> aws_sdk_secretsmanager::operation::get_secret_value::builders::GetSecretValueFluentBuilder
+    {
         match r.version.as_deref() {
             None => builder,
             Some(v) if v.starts_with("AWSPREVIOUS") || v.starts_with("AWSCURRENT") => {
@@ -72,7 +73,11 @@ impl AwsSmConnector {
         }
     }
 
-    fn not_found_or_backend<E, R>(ctx: &RequestContext, r: &SecretRef, e: &SdkError<E, R>) -> ConnectorError
+    fn not_found_or_backend<E, R>(
+        ctx: &RequestContext,
+        r: &SecretRef,
+        e: &SdkError<E, R>,
+    ) -> ConnectorError
     where
         E: std::fmt::Display,
     {
@@ -116,10 +121,7 @@ impl Connector for AwsSmConnector {
             secret = %r.as_full_with_version(),
             "aws-sm fetch"
         );
-        let builder = self
-            .client
-            .get_secret_value()
-            .secret_id(Self::secret_id(r));
+        let builder = self.client.get_secret_value().secret_id(Self::secret_id(r));
         let builder = Self::apply_version(builder, r);
         let out = tokio::time::timeout(CALL_TIMEOUT, builder.send())
             .await
@@ -169,11 +171,7 @@ impl Connector for AwsSmConnector {
         Ok(metas)
     }
 
-    async fn rotate(
-        &self,
-        ctx: &RequestContext,
-        r: &SecretRef,
-    ) -> Result<(), ConnectorError> {
+    async fn rotate(&self, ctx: &RequestContext, r: &SecretRef) -> Result<(), ConnectorError> {
         tracing::info!(
             request_id = %ctx.request_id,
             secret = %r.as_full(),
@@ -214,6 +212,9 @@ mod tests {
         assert_eq!(r.path, "prod/db/password");
         assert_eq!(r.version.as_deref(), Some("AWSPREVIOUS"));
         assert_eq!(r.as_full(), "aws-sm/prod/db/password"); // policy sees path only
-        assert_eq!(r.as_full_with_version(), "aws-sm/prod/db/password#AWSPREVIOUS");
+        assert_eq!(
+            r.as_full_with_version(),
+            "aws-sm/prod/db/password#AWSPREVIOUS"
+        );
     }
 }
