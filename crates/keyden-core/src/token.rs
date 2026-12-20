@@ -8,7 +8,7 @@
 //! MUST set the env var.
 
 use base64::Engine as _;
-use keyden_types::Principal;
+use keyden_types::{Principal, PrincipalType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,6 +24,10 @@ pub enum TokenError {
     Key(String),
     #[error("jwt encode failed: {0}")]
     Encode(String),
+    #[error("token expired")]
+    Expired,
+    #[error("invalid token: {0}")]
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +41,37 @@ struct Claims {
     iat: u64,
     exp: u64,
     jti: String,
+    /// Approval-grant scope: present only on grant tokens minted after
+    /// an approval decision. Scoped to exactly one secret_ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_deliveries: Option<Vec<String>>,
+}
+
+/// The narrowed scope carried by an approval-grant token.
+#[derive(Debug, Clone)]
+pub struct GrantScope {
+    /// `backend/path` this grant covers — exact match, no globs.
+    pub secret_ref: String,
+    /// Delivery modes the grant permits (`inject`/`proxy`).
+    pub deliveries: Vec<String>,
+}
+
+impl GrantScope {
+    /// Does this grant cover a request for `secret_ref_full`
+    /// (`backend/path`, no version) over `delivery`?
+    #[must_use]
+    pub fn covers(&self, secret_ref_full: &str, delivery: &str) -> bool {
+        self.secret_ref == secret_ref_full && self.deliveries.iter().any(|d| d == delivery)
+    }
+}
+
+/// A verified token: the principal plus optional grant scope.
+#[derive(Debug)]
+pub struct VerifiedToken {
+    pub principal: Principal,
+    pub grant: Option<GrantScope>,
 }
 
 /// Issues and describes broker access tokens.
@@ -133,6 +168,35 @@ impl TokenIssuer {
 
     /// Issue a signed JWT for the given principal.
     pub fn issue(&self, principal: &Principal) -> Result<String, TokenError> {
+        self.issue_inner(principal, None, None, self.ttl_secs)
+    }
+
+    /// Issue an approval-grant token: same signature/claims as a
+    /// principal token, plus a scope pinning it to one `secret_ref`
+    /// (`backend/path`) and the approved delivery modes. TTL is
+    /// hard-capped at 1h regardless of the requested value (API.md §2.5).
+    pub fn issue_grant(
+        &self,
+        principal: &Principal,
+        secret_ref: &str,
+        deliveries: &[String],
+        ttl_secs: u64,
+    ) -> Result<String, TokenError> {
+        self.issue_inner(
+            principal,
+            Some(secret_ref.to_string()),
+            Some(deliveries.to_vec()),
+            ttl_secs.min(3600),
+        )
+    }
+
+    fn issue_inner(
+        &self,
+        principal: &Principal,
+        grant_secret_ref: Option<String>,
+        grant_deliveries: Option<Vec<String>>,
+        ttl_secs: u64,
+    ) -> Result<String, TokenError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -144,13 +208,68 @@ impl TokenIssuer {
             principal_type: format!("{:?}", principal.principal_type),
             attributes: principal.attributes.clone(),
             iat: now,
-            exp: now + self.ttl_secs,
+            exp: now + ttl_secs,
             jti: uuid::Uuid::now_v7().to_string(),
+            grant_secret_ref,
+            grant_deliveries,
         };
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
         header.kid = Some(self.kid.clone());
         jsonwebtoken::encode(&header, &claims, &self.encoding_key)
             .map_err(|e| TokenError::Encode(e.to_string()))
+    }
+
+    /// Verify a bearer token and reconstruct the Principal it was
+    /// issued for. Validates signature, issuer, audience, and expiry.
+    pub fn verify(&self, token: &str) -> Result<Principal, TokenError> {
+        self.verify_scoped(token).map(|v| v.principal)
+    }
+
+    /// Verify a bearer token and return the principal plus any
+    /// approval-grant scope it carries.
+    pub fn verify_scoped(&self, token: &str) -> Result<VerifiedToken, TokenError> {
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[AUDIENCE]);
+        validation.validate_exp = true;
+        let data = jsonwebtoken::decode::<Claims>(token, &self.verifying_key, &validation)
+            .map_err(|e| {
+                if *e.kind() == jsonwebtoken::errors::ErrorKind::ExpiredSignature {
+                    TokenError::Expired
+                } else {
+                    TokenError::Invalid(e.to_string())
+                }
+            })?;
+        let c = data.claims;
+        let principal_type = match c.principal_type.to_ascii_lowercase().as_str() {
+            "workload" => PrincipalType::Workload,
+            "human" => PrincipalType::Human,
+            "agent" => PrincipalType::Agent,
+            other => {
+                return Err(TokenError::Invalid(format!(
+                    "unknown principal type '{other}'"
+                )))
+            }
+        };
+        // Partial grant claims are malformed — reject, don't guess.
+        if c.grant_secret_ref.is_some() != c.grant_deliveries.is_some() {
+            return Err(TokenError::Invalid("malformed grant claims".into()));
+        }
+        let grant = match (c.grant_secret_ref, c.grant_deliveries) {
+            (Some(secret_ref), Some(deliveries)) => Some(GrantScope {
+                secret_ref,
+                deliveries,
+            }),
+            _ => None,
+        };
+        Ok(VerifiedToken {
+            principal: Principal {
+                id: c.sub,
+                principal_type,
+                attributes: c.attributes,
+            },
+            grant,
+        })
     }
 
     /// JWKS document for `/.well-known/jwks.json`.
@@ -160,11 +279,6 @@ impl TokenIssuer {
 
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
-    }
-
-    #[allow(dead_code)]
-    fn verifying_key(&self) -> &jsonwebtoken::DecodingKey {
-        &self.verifying_key
     }
 }
 
@@ -200,6 +314,63 @@ mod tests {
         assert_eq!(data.claims.principal_type, "Agent");
         assert_eq!(data.claims.attributes["namespace"], "ml");
         assert!(data.claims.exp > data.claims.iat);
+    }
+
+    #[test]
+    fn verify_roundtrip_and_rejects_garbage() {
+        let issuer = TokenIssuer::from_env().unwrap();
+        let p = Principal {
+            id: "agent:deploy-bot".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: [("team".to_string(), "platform".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let token = issuer.issue(&p).unwrap();
+        let back = issuer.verify(&token).unwrap();
+        assert_eq!(back.id, p.id);
+        assert_eq!(back.principal_type, PrincipalType::Agent);
+        assert_eq!(back.attributes["team"], "platform");
+
+        assert!(issuer.verify("not-a-jwt").is_err());
+        // A token signed by a different key must not verify.
+        let other = TokenIssuer::from_env().unwrap();
+        let foreign = other.issue(&p).unwrap();
+        assert!(issuer.verify(&foreign).is_err());
+    }
+
+    #[test]
+    fn grant_token_is_scoped_and_capped() {
+        let issuer = TokenIssuer::from_env().unwrap();
+        let p = Principal {
+            id: "agent:support".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: Default::default(),
+        };
+        // Request 2h — hard cap is 1h.
+        let grant = issuer
+            .issue_grant(&p, "aws-sm/prod/key", &["proxy".to_string()], 7200)
+            .unwrap();
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[AUDIENCE]);
+        let data =
+            jsonwebtoken::decode::<Claims>(&grant, &issuer.verifying_key, &validation).unwrap();
+        assert!(data.claims.exp - data.claims.iat <= 3600);
+        assert_eq!(
+            data.claims.grant_secret_ref.as_deref(),
+            Some("aws-sm/prod/key")
+        );
+
+        let verified = issuer.verify_scoped(&grant).unwrap();
+        let scope = verified.grant.unwrap();
+        assert!(scope.covers("aws-sm/prod/key", "proxy"));
+        assert!(!scope.covers("aws-sm/prod/key", "inject"));
+        assert!(!scope.covers("aws-sm/prod/other", "proxy"));
+
+        // Plain principal tokens carry no grant scope.
+        let plain = issuer.issue(&p).unwrap();
+        assert!(issuer.verify_scoped(&plain).unwrap().grant.is_none());
     }
 
     #[test]

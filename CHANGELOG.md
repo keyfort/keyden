@@ -25,10 +25,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `vault/` (KV v1/v2 read+list, AppRole auth with token caching,
   version pins) — feature-gated
 - Data plane: `POST /v1/inject` (json/raw/env formats, no-store headers,
-  policy-gated) and `POST /v1/list` (metadata only)
+  policy-gated) and `POST /v1/list` (metadata only, cursor-paginated)
+- Bearer JWT auth on the data plane: `Authorization: Bearer` verified
+  against the issuer key (mTLS cert still primary per ADR-0008);
+  `TOKEN_EXPIRED`/`UNAUTHENTICATED` errors, no dev-principal fallback
+  once TLS is configured
+- API conventions enforced: required `Idempotency-Key` on fetch calls
+  (24h replay store for non-secret responses — secret values are never
+  cached broker-side), `request_id` in every error envelope,
+  `RateLimit-*` headers + `429`/`Retry-After` (600 req/min per
+  principal, 1000 injects/hour)
+- CLI talks to the broker: `keyden get|list|whoami` use `--url`/
+  `KEYDEN_URL` with `KEYDEN_TOKEN` bearer and optional mTLS client
+  certs (`KEYDEN_TLS_CERT`/`KEYDEN_TLS_KEY`/`KEYDEN_TLS_CA`);
+  `static/` refs still work offline
+- SDK: `whoami()` and cursor-paginated `list()`
+- Proxy mode: `POST /v1/proxy` fetches the secret broker-side and
+  injects it into an upstream HTTP request (`header`/`query`/`basic`
+  credential templates) — the caller never sees the value. SSRF
+  guards: http/https only, `access.upstreams` egress allowlist from
+  the governing rule (empty = unrestricted), 1MB body caps, 30s
+  timeout, credential-bearing headers never logged
+- Approval workflow: `POST/GET /v1/approvals` + `/{id}/use`, admin
+  queue `GET /admin/v1/approvals` and `POST .../decision`
+  (`X-Admin-Token`, approver = authenticated principal). M-of-N
+  quorum, self-approval denied, 24h pending expiry; quorum mints a
+  grant JWT scoped to one secret_ref + delivery modes (≤ rule `ttl`,
+  ≤1h hard cap) that upgrades `require_approval` → allow on
+  inject/proxy — deny rules stay absolute
+- CLI approval commands: `keyden request`, `approvals` (own requests;
+  `--queue` for the approver queue), `approve`, `deny`
 - Stripe-style API conventions: `object` field, `Request-Id`,
   idempotency-key spec, cursor pagination spec, error envelope
-- CLI: `whoami`, `get`, `list`, `ca init/issue`, `audit verify`,
+- CLI: `whoami`, `get`, `list`, `request`, `approvals`, `approve`,
+  `deny`, `ca init/issue`, `audit verify`,
   `policy lint`, `policy test` (with `--delivery`, `--at`, `--source-ip`)
 - CI: fmt, clippy `-D warnings`, tests, `cargo audit`, `cargo deny`,
   policy lint + fixture checks

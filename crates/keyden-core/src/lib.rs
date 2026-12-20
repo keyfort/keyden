@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod audit;
 pub mod audit_log;
 pub mod identity;

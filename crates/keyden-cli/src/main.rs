@@ -1,7 +1,10 @@
 //! keyden — CLI for the Keyden credential broker.
 //!
-//! Sprint 1 scope: `whoami`, `policy lint`, `policy test`, `get` against
-//! the `static` connector. Server-backed commands land in later sprints.
+//! `get`/`list` talk to the broker over HTTP(S) when `--url` or
+//! `KEYDEN_URL` is set (bearer token via `KEYDEN_TOKEN`, optional mTLS
+//! client certs via `KEYDEN_TLS_CERT`/`KEYDEN_TLS_KEY`/`KEYDEN_TLS_CA`).
+//! Without a URL, `get` falls back to the local `static/` connector
+//! for offline dev; everything else requires the broker.
 
 use clap::{Parser, Subcommand};
 use keyden_connectors::Connector;
@@ -9,6 +12,7 @@ use keyden_core::policy;
 use keyden_types::{Operation, Principal, PrincipalType, SecretRef};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +46,46 @@ enum Command {
     List {
         /// Backend prefix, e.g. aws-sm/prod
         prefix: String,
+    },
+    /// Request an approval grant for a secret (broker required)
+    Request {
+        /// Secret ref, e.g. aws-sm/prod/api-key
+        secret_ref: String,
+        /// Justification shown to approvers (required)
+        #[arg(long)]
+        reason: String,
+        /// Requested grant TTL, e.g. 30m, 1h, 2h (default 1h, capped by policy)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Delivery mode to approve: inject|proxy (repeatable; default both)
+        #[arg(long)]
+        delivery: Vec<String>,
+    },
+    /// List approvals — your own requests; --queue shows the approver
+    /// pending queue (requires KEYDEN_ADMIN_TOKEN)
+    Approvals {
+        /// Filter: pending|approved|denied|expired
+        #[arg(long)]
+        status: Option<String>,
+        /// List the admin approver queue instead of your own requests
+        #[arg(long)]
+        queue: bool,
+    },
+    /// Approve a pending request (approver identity + admin token)
+    Approve {
+        /// Approval ID
+        id: String,
+        /// Optional note recorded with the decision
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Deny a pending request (approver identity + admin token)
+    Deny {
+        /// Approval ID
+        id: String,
+        /// Optional note recorded with the decision
+        #[arg(long)]
+        note: Option<String>,
     },
     /// Audit log tooling
     #[command(subcommand)]
@@ -142,12 +186,22 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Whoami => {
-            cmd_whoami();
-            Ok(())
+        Command::Whoami => cmd_whoami(cli.url.as_deref()).await,
+        Command::Get { secret_ref } => cmd_get(cli.url.as_deref(), &secret_ref).await,
+        Command::List { prefix } => cmd_list(cli.url.as_deref(), &prefix).await,
+        Command::Request {
+            secret_ref,
+            reason,
+            ttl,
+            delivery,
+        } => cmd_request(cli.url.as_deref(), &secret_ref, &reason, ttl, delivery).await,
+        Command::Approvals { status, queue } => {
+            cmd_approvals(cli.url.as_deref(), status, queue).await
         }
-        Command::Get { secret_ref } => cmd_get(&secret_ref).await,
-        Command::List { prefix } => cmd_list(&prefix).await,
+        Command::Approve { id, note } => {
+            cmd_decision(cli.url.as_deref(), &id, "approved", note).await
+        }
+        Command::Deny { id, note } => cmd_decision(cli.url.as_deref(), &id, "denied", note).await,
         Command::Audit(a) => cmd_audit(a),
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
@@ -177,7 +231,28 @@ fn dev_principal() -> Principal {
     }
 }
 
-fn cmd_whoami() {
+async fn cmd_whoami(url: Option<&str>) -> anyhow::Result<()> {
+    if let Some(base) = url {
+        let client = BrokerClient::new(base)?;
+        let resp = client
+            .http
+            .get(format!("{}/v1/whoami", client.base))
+            .bearer_auth(client.token.as_deref().unwrap_or(""))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("whoami failed: {}", resp.status());
+        }
+        let json: serde_json::Value = resp.json().await?;
+        println!("id:          {}", json["id"].as_str().unwrap_or("?"));
+        println!("type:        {}", json["type"].as_str().unwrap_or("?"));
+        if let Some(attrs) = json["attributes"].as_object() {
+            for (k, v) in attrs {
+                println!("  {k} = {}", v.as_str().unwrap_or("?"));
+            }
+        }
+        return Ok(());
+    }
     let p = dev_principal();
     println!("id:          {}", p.id);
     println!("type:        {:?}", p.principal_type);
@@ -191,14 +266,163 @@ fn cmd_whoami() {
     if std::env::var("KEYDEN_TOKEN").is_err() {
         eprintln!("note: no KEYDEN_TOKEN set — showing dev principal (set env or use `keyden login` when available)");
     }
+    Ok(())
 }
 
-async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
+// ---------- Broker HTTP client ----------
+
+/// Thin client over the broker REST API. Auth: `KEYDEN_TOKEN` bearer
+/// (human/CLI flow, ADR-0008) and/or mTLS client certs
+/// (`KEYDEN_TLS_CERT` + `KEYDEN_TLS_KEY`, CA via `KEYDEN_TLS_CA`).
+struct BrokerClient {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+    admin_token: Option<String>,
+}
+
+impl BrokerClient {
+    fn new(base: &str) -> anyhow::Result<Self> {
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+
+        // Optional mTLS client identity for the data plane.
+        let cert_path = std::env::var("KEYDEN_TLS_CERT").ok();
+        let key_path = std::env::var("KEYDEN_TLS_KEY").ok();
+        match (cert_path, key_path) {
+            (Some(c), Some(k)) => {
+                let mut pem = std::fs::read(&c)
+                    .map_err(|e| anyhow::anyhow!("read KEYDEN_TLS_CERT {c}: {e}"))?;
+                pem.extend_from_slice(
+                    &std::fs::read(&k)
+                        .map_err(|e| anyhow::anyhow!("read KEYDEN_TLS_KEY {k}: {e}"))?,
+                );
+                let identity = reqwest::Identity::from_pem(&pem)
+                    .map_err(|e| anyhow::anyhow!("invalid client cert/key PEM: {e}"))?;
+                builder = builder.identity(identity);
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("KEYDEN_TLS_CERT and KEYDEN_TLS_KEY must be set together");
+            }
+            (None, None) => {}
+        }
+        if let Ok(ca) = std::env::var("KEYDEN_TLS_CA") {
+            let pem =
+                std::fs::read(&ca).map_err(|e| anyhow::anyhow!("read KEYDEN_TLS_CA {ca}: {e}"))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| anyhow::anyhow!("invalid CA PEM: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+
+        Ok(Self {
+            http: builder.build()?,
+            base: base.trim_end_matches('/').to_string(),
+            token: std::env::var("KEYDEN_TOKEN").ok().filter(|t| !t.is_empty()),
+            admin_token: std::env::var("KEYDEN_ADMIN_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
+        })
+    }
+
+    fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header("Idempotency-Key", uuid::Uuid::now_v7().to_string());
+        let req = match &self.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        };
+        match &self.admin_token {
+            Some(t) => req.header("X-Admin-Token", t),
+            None => req,
+        }
+    }
+
+    /// GET a JSON endpoint (admin endpoints included — the client
+    /// attaches X-Admin-Token whenever KEYDEN_ADMIN_TOKEN is set).
+    async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .authed(self.http.get(format!("{}{path}", self.base)))
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            let msg = json
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("broker request failed");
+            let code = json
+                .pointer("/error/code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("ERROR");
+            anyhow::bail!("{code}: {msg}");
+        }
+        Ok(json)
+    }
+
+    /// POST a JSON body, unwrap the Stripe-style error envelope.
+    async fn post(&self, path: &str, body: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .authed(self.http.post(format!("{}{path}", self.base)))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            let msg = json
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("broker request failed");
+            let code = json
+                .pointer("/error/code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("ERROR");
+            anyhow::bail!("{code}: {msg}");
+        }
+        Ok(json)
+    }
+}
+
+/// Print a `/v1/inject` `format=raw` response body to stdout.
+/// Shape: `{"value": {"value": "...", "encoding"?: "base64"}}` —
+/// the outer `value` is the format payload, the inner one the secret.
+fn print_secret_value(body: &serde_json::Value) -> anyhow::Result<()> {
+    let payload = body
+        .get("value")
+        .ok_or_else(|| anyhow::anyhow!("broker response missing 'value'"))?;
+    let inner = payload
+        .get("value")
+        .ok_or_else(|| anyhow::anyhow!("broker response missing secret payload"))?;
+    // Binary secrets come back base64-encoded with an encoding marker.
+    if payload.get("encoding").and_then(|e| e.as_str()) == Some("base64") {
+        println!("{}", inner.as_str().unwrap_or_default());
+    } else {
+        match inner {
+            serde_json::Value::String(s) => println!("{s}"),
+            other => println!("{other}"),
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_get(url: Option<&str>, secret_ref: &str) -> anyhow::Result<()> {
     let r = SecretRef::parse(secret_ref)?;
+    if let Some(base) = url {
+        let client = BrokerClient::new(base)?;
+        let body = client
+            .post(
+                "/v1/inject",
+                serde_json::json!({
+                    "secret_ref": r.as_full(),
+                    "format": "raw",
+                }),
+            )
+            .await?;
+        return print_secret_value(&body);
+    }
     if r.backend != "static" {
         anyhow::bail!(
-            "backend '{}' is not available in the CLI yet — use the broker server \
-             (sprint 3+). For now only 'static/' works.",
+            "backend '{}' requires the broker — pass --url or set KEYDEN_URL \
+             (optionally KEYDEN_TOKEN for bearer auth)",
             r.backend
         );
     }
@@ -220,8 +444,160 @@ async fn cmd_get(secret_ref: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn cmd_list(_prefix: &str) -> anyhow::Result<()> {
-    anyhow::bail!("list is not implemented until the broker server lands (sprint 5+)")
+async fn cmd_list(url: Option<&str>, prefix: &str) -> anyhow::Result<()> {
+    let Some(base) = url else {
+        anyhow::bail!("list requires the broker — pass --url or set KEYDEN_URL");
+    };
+    let client = BrokerClient::new(base)?;
+    // Cursor-paginate through all pages (API.md §1).
+    let mut starting_after: Option<String> = None;
+    loop {
+        let mut body = serde_json::json!({
+            "prefix": prefix,
+            "limit": 100,
+        });
+        if let Some(cursor) = &starting_after {
+            body["starting_after"] = serde_json::json!(cursor);
+        }
+        let page = client.post("/v1/list", body).await?;
+        if let Some(data) = page.get("data").and_then(|d| d.as_array()) {
+            for item in data {
+                if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                    println!("{name}");
+                }
+            }
+        }
+        if page.get("has_more").and_then(|h| h.as_bool()) == Some(true) {
+            starting_after = page
+                .get("next_cursor")
+                .and_then(|c| c.as_str())
+                .map(str::to_string);
+            if starting_after.is_none() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn require_url(url: Option<&str>) -> anyhow::Result<&str> {
+    url.ok_or_else(|| {
+        anyhow::anyhow!("this command requires the broker — pass --url or set KEYDEN_URL")
+    })
+}
+
+async fn cmd_request(
+    url: Option<&str>,
+    secret_ref: &str,
+    reason: &str,
+    ttl: Option<String>,
+    delivery: Vec<String>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    SecretRef::parse(secret_ref)?; // validate early
+    let ttl_seconds = ttl
+        .as_deref()
+        .map(|t| {
+            keyden_core::policy::parse_duration_secs(t)
+                .ok_or_else(|| anyhow::anyhow!("--ttl must look like 30m, 1h, 1h30m"))
+        })
+        .transpose()?;
+    let mut body = serde_json::json!({
+        "secret_ref": secret_ref,
+        "justification": reason,
+    });
+    if let Some(s) = ttl_seconds {
+        body["ttl_seconds"] = serde_json::json!(s);
+    }
+    if !delivery.is_empty() {
+        body["delivery_modes"] = serde_json::json!(delivery);
+    }
+    let resp = client.post("/v1/approvals", body).await?;
+    println!(
+        "approval {} — {}",
+        resp["id"].as_str().unwrap_or("?"),
+        resp["status"].as_str().unwrap_or("?")
+    );
+    println!("poll: {}", resp["poll_url"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+async fn cmd_approvals(
+    url: Option<&str>,
+    status: Option<String>,
+    queue: bool,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    let path = if queue {
+        if client.admin_token.is_none() {
+            anyhow::bail!("set KEYDEN_ADMIN_TOKEN to view the approver queue");
+        }
+        match &status {
+            Some(s) => format!("/admin/v1/approvals?status={s}"),
+            None => "/admin/v1/approvals".to_string(),
+        }
+    } else {
+        match &status {
+            Some(s) => format!("/v1/approvals?status={s}"),
+            None => "/v1/approvals".to_string(),
+        }
+    };
+    let resp = client.get(&path).await?;
+    let data = resp
+        .get("data")
+        .and_then(|d| d.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if data.is_empty() {
+        println!("no approvals");
+        return Ok(());
+    }
+    for a in data {
+        println!(
+            "{}  {:<10} {:<40} requester={}",
+            a["id"].as_str().unwrap_or("?"),
+            a["status"].as_str().unwrap_or("?"),
+            a["secret_ref"].as_str().unwrap_or("?"),
+            a["requester"]["id"].as_str().unwrap_or("?"),
+        );
+        if let Some(j) = a["justification"].as_str() {
+            println!("    {}", j);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_decision(
+    url: Option<&str>,
+    id: &str,
+    decision: &str,
+    note: Option<String>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    if client.admin_token.is_none() {
+        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to use admin endpoints");
+    }
+    let mut body = serde_json::json!({ "decision": decision });
+    if let Some(n) = note {
+        body["note"] = serde_json::json!(n);
+    }
+    let resp = client
+        .post(&format!("/admin/v1/approvals/{id}/decision"), body)
+        .await?;
+    println!(
+        "approval {} → {}",
+        id,
+        resp["status"].as_str().unwrap_or("?")
+    );
+    if resp["grant_token"].is_string() {
+        println!("grant issued — the requester collects it via GET /v1/approvals/{id} or POST /v1/approvals/{id}/use");
+    }
+    Ok(())
 }
 
 fn cmd_ca(c: CaCmd) -> anyhow::Result<()> {

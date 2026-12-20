@@ -1,12 +1,16 @@
 //! keyden-server — the broker daemon.
 //!
-//! Phase A + sprint 2: config, mTLS workload identity (ADR-0008),
-//! audit log, graceful shutdown, request IDs. Data plane
-//! (`/v1/inject`, `/v1/proxy`) lands in sprints 5–8.
+//! mTLS workload identity (ADR-0008) + bearer JWT fallback, audit
+//! log, graceful shutdown, request IDs, rate limits, idempotency.
+//! Data plane: `/v1/inject`, `/v1/list`, `/v1/proxy`, approvals
+//! (`/v1/approvals`, `/admin/v1/approvals`).
+
+mod approvals_api;
+mod proxy;
 
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::IntoResponse,
     response::Response,
@@ -15,20 +19,23 @@ use axum::{
 };
 use keyden_connectors::{Connector, ConnectorError, ConnectorRegistry, StaticConnector};
 use keyden_core::{
+    approvals::ApprovalStore,
     audit::AuditEvent,
     audit_log::AuditLog,
     identity, policy,
     policy::{Delivery, EvalContext},
-    token::TokenIssuer,
+    token::{GrantScope, TokenIssuer},
 };
 use keyden_types::{Operation, Principal, RequestContext, SecretRef};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -45,6 +52,8 @@ struct Config {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tls_client_ca: Option<PathBuf>,
+    approvals_file: PathBuf,
+    admin_token: Option<String>,
 }
 
 impl Config {
@@ -69,6 +78,11 @@ impl Config {
             tls_cert: path("KEYDEN_TLS_CERT"),
             tls_key: path("KEYDEN_TLS_KEY"),
             tls_client_ca: path("KEYDEN_TLS_CLIENT_CA"),
+            approvals_file: path("KEYDEN_APPROVALS_FILE")
+                .unwrap_or_else(|| PathBuf::from("approvals.json")),
+            admin_token: std::env::var("KEYDEN_ADMIN_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
         })
     }
 
@@ -83,6 +97,139 @@ struct AppState {
     audit: Mutex<AuditLog>,
     tokens: TokenIssuer,
     connectors: ConnectorRegistry,
+    rate: Mutex<RateLimiter>,
+    idempotency: Mutex<IdempotencyStore>,
+    approvals: Mutex<ApprovalStore>,
+    /// Shared upstream client for `/v1/proxy`. Redirects are disabled
+    /// — following one could leak the injected credential.
+    proxy_client: reqwest::Client,
+}
+
+// ---------- Rate limiting (API.md §9) ----------
+
+/// Requests per principal per minute — every authenticated request.
+const REQUESTS_PER_MINUTE: u32 = 600;
+/// Secret fetches per principal per hour.
+const INJECTS_PER_HOUR: u32 = 1000;
+/// Hard cap on tracked limiter keys; cleared wholesale when hit
+/// (pre-alpha: a full clear is safer than unbounded growth).
+const RATE_LIMITER_MAX_KEYS: usize = 10_000;
+
+struct RateEntry {
+    count: u32,
+    reset_at: SystemTime,
+    window: Duration,
+}
+
+/// Fixed-window per-key rate limiter. Keys are caller-chosen strings
+/// (`req:<principal>`, `inj:<principal>`) so different limits share
+/// one map without cross-talk.
+#[derive(Default)]
+struct RateLimiter {
+    entries: HashMap<String, RateEntry>,
+}
+
+impl RateLimiter {
+    /// Record a hit. `Ok((remaining, reset_unix))` when allowed,
+    /// `Err(retry_after_secs)` when the window is exhausted.
+    fn hit(&mut self, key: &str, limit: u32, window: Duration) -> Result<(u32, u64), u64> {
+        let now = SystemTime::now();
+        self.entries.retain(|_, e| e.reset_at > now);
+        if self.entries.len() >= RATE_LIMITER_MAX_KEYS {
+            self.entries.clear();
+        }
+        let entry = self.entries.entry(key.to_string()).or_insert(RateEntry {
+            count: 0,
+            reset_at: now + window,
+            window,
+        });
+        if now >= entry.reset_at {
+            entry.count = 0;
+            entry.reset_at = now + entry.window;
+        }
+        if entry.count >= limit {
+            return Err(entry
+                .reset_at
+                .duration_since(now)
+                .map(|d| d.as_secs().max(1))
+                .unwrap_or(1));
+        }
+        entry.count += 1;
+        let remaining = limit.saturating_sub(entry.count);
+        let reset = entry
+            .reset_at
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok((remaining, reset))
+    }
+}
+
+// ---------- Idempotency (API.md §1) ----------
+
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 3600);
+const IDEMPOTENCY_MAX_KEYS: usize = 10_000;
+
+#[derive(Clone)]
+struct StoredResponse {
+    status: u16,
+    body: serde_json::Value,
+    at: SystemTime,
+}
+
+/// Caches non-secret responses by (principal, Idempotency-Key) so
+/// retries replay the original result. Secret-bearing responses are
+/// NEVER stored — API.md §2.2 forbids caching secret material
+/// broker-side, so `/v1/inject` requires the header but does not
+/// populate this store.
+#[derive(Default)]
+struct IdempotencyStore {
+    entries: HashMap<(String, String), StoredResponse>,
+}
+
+impl IdempotencyStore {
+    fn get(&mut self, principal: &str, key: &str) -> Option<StoredResponse> {
+        let now = SystemTime::now();
+        self.entries.retain(|_, v| {
+            now.duration_since(v.at)
+                .map(|d| d < IDEMPOTENCY_TTL)
+                .unwrap_or(false)
+        });
+        self.entries
+            .get(&(principal.to_string(), key.to_string()))
+            .cloned()
+    }
+
+    fn insert(&mut self, principal: &str, key: &str, status: u16, body: serde_json::Value) {
+        if self.entries.len() >= IDEMPOTENCY_MAX_KEYS {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            (principal.to_string(), key.to_string()),
+            StoredResponse {
+                status,
+                body,
+                at: SystemTime::now(),
+            },
+        );
+    }
+}
+
+/// Extract the required `Idempotency-Key` header (API.md §1/§2.2).
+fn require_idempotency_key(headers: &HeaderMap, request_id: &str) -> Result<String, ApiError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 255)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            api_error(
+                request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                "Idempotency-Key header is required (≤255 chars)",
+            )
+        })
 }
 
 /// Build the connector registry from compiled-in features. `static/`
@@ -349,12 +496,26 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("audit log: {}", config.audit_log.display());
 
     let connectors = build_registry().await?;
+    let approvals = ApprovalStore::load(&config.approvals_file).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot load approvals from {}: {e}",
+            config.approvals_file.display()
+        )
+    })?;
+    tracing::info!("approvals: {}", config.approvals_file.display());
+    let proxy_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let state = Arc::new(AppState {
         config: config.clone(),
         policies,
         audit: Mutex::new(audit),
         tokens,
         connectors,
+        rate: Mutex::new(RateLimiter::default()),
+        idempotency: Mutex::new(IdempotencyStore::default()),
+        approvals: Mutex::new(approvals),
+        proxy_client,
     });
 
     let app = Router::new()
@@ -367,6 +528,24 @@ async fn main() -> anyhow::Result<()> {
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
+        .route("/v1/proxy", axum::routing::post(proxy::proxy))
+        .route(
+            "/v1/approvals",
+            get(approvals_api::list_my_approvals).post(approvals_api::request_approval),
+        )
+        .route("/v1/approvals/{id}", get(approvals_api::get_approval))
+        .route(
+            "/v1/approvals/{id}/use",
+            axum::routing::post(approvals_api::use_approval),
+        )
+        .route(
+            "/admin/v1/approvals",
+            get(approvals_api::admin_list_approvals),
+        )
+        .route(
+            "/admin/v1/approvals/{id}/decision",
+            axum::routing::post(approvals_api::admin_decision),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_id_middleware,
@@ -424,8 +603,89 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
-/// Attach a request ID, resolve peer identity (mTLS cert → Principal,
-/// plaintext → dev principal), audit, and echo the ID back.
+/// Resolve the caller's identity (ADR-0008):
+///   1. mTLS client certificate → Principal (primary)
+///   2. `Authorization: Bearer <jwt>` → verified broker token (CLI/human fallback)
+///   3. plaintext dev mode only → dev principal from env
+///
+/// Anything else is `UNAUTHENTICATED` — no silent fallback once TLS
+/// is configured, or a workload could dodge cert identity.
+fn resolve_principal(
+    state: &AppState,
+    peer: &Option<(SocketAddr, Option<Principal>)>,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<(Principal, Option<GrantScope>), ApiError> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+
+    // mTLS peer identity wins when present. A bearer token on the same
+    // connection contributes only grant scope — and only when it was
+    // issued to this same principal (grants are bound to their
+    // requester; a mismatched token is rejected, not ignored).
+    if let Some((_, Some(p))) = peer {
+        let grant = match bearer {
+            Some(token) => match state.tokens.verify_scoped(token) {
+                Ok(v) if v.principal.id == p.id => v.grant,
+                Ok(_) => {
+                    return Err(api_error(
+                        request_id,
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHENTICATED",
+                        "bearer token principal does not match client certificate",
+                    ))
+                }
+                Err(e) => {
+                    let code = match e {
+                        keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
+                        _ => "UNAUTHENTICATED",
+                    };
+                    return Err(api_error(
+                        request_id,
+                        StatusCode::UNAUTHORIZED,
+                        code,
+                        e.to_string(),
+                    ));
+                }
+            },
+            None => None,
+        };
+        return Ok((p.clone(), grant));
+    }
+
+    match bearer {
+        Some(token) => state
+            .tokens
+            .verify_scoped(token)
+            .map(|v| (v.principal, v.grant))
+            .map_err(|e| {
+                let code = match e {
+                    keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
+                    _ => "UNAUTHENTICATED",
+                };
+                api_error(request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
+            }),
+        None => {
+            if peer.is_some() {
+                // TLS mode: connection had no usable cert identity.
+                Err(api_error(
+                    request_id,
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHENTICATED",
+                    "no usable client certificate or bearer token",
+                ))
+            } else {
+                Ok((dev_principal(), None))
+            }
+        }
+    }
+}
+
+/// Attach a request ID, resolve peer identity (mTLS cert → bearer
+/// JWT → dev principal), enforce per-principal rate limits, audit,
+/// and echo the ID + rate-limit headers back.
 async fn request_id_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
@@ -439,15 +699,61 @@ async fn request_id_middleware(
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     req.extensions_mut().insert(request_id.clone());
 
-    // Identity: mTLS peer principal, else dev-mode principal (plaintext).
+    // Identity inputs: mTLS connect info (TLS mode) or plaintext
+    // ConnectInfo<SocketAddr> (dev mode).
     let peer = req
         .extensions()
         .get::<ConnectInfo<MtlsConnectInfo>>()
         .map(|c| (c.0.addr, c.0.principal.clone()));
-    let principal = peer
-        .as_ref()
-        .and_then(|(_, p)| p.clone())
-        .unwrap_or_else(dev_principal);
+
+    let (principal, grant) = match resolve_principal(&state, &peer, req.headers(), &request_id) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut resp = e.into_response();
+            if let Ok(v) = HeaderValue::from_str(&request_id) {
+                resp.headers_mut().insert("x-request-id", v);
+            }
+            return resp;
+        }
+    };
+
+    // Per-principal request rate limit (API.md §9).
+    let rate_key = format!("req:{}", principal.id);
+    let (remaining, reset) =
+        match state
+            .rate
+            .lock()
+            .await
+            .hit(&rate_key, REQUESTS_PER_MINUTE, Duration::from_secs(60))
+        {
+            Ok(v) => v,
+            Err(retry_after) => {
+                let mut event = AuditEvent::new("rate_limit.exceeded");
+                event.request_id = Some(request_id.clone());
+                event.principal_id = Some(principal.id.clone());
+                event
+                    .extra
+                    .insert("scope".into(), "requests_per_minute".into());
+                let _ = state.audit.lock().await.append(event);
+                let mut resp = api_error(
+                    &request_id,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "request rate limit exceeded",
+                )
+                .retry_after(retry_after)
+                .into_response();
+                let h = resp.headers_mut();
+                h.insert(
+                    "retry-after",
+                    HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+                );
+                if let Ok(v) = HeaderValue::from_str(&request_id) {
+                    h.insert("x-request-id", v);
+                }
+                return resp;
+            }
+        };
 
     // Source IP: mTLS peer addr, else plaintext ConnectInfo<SocketAddr>.
     let source_ip = peer.as_ref().map(|(a, _)| a.ip()).or_else(|| {
@@ -463,6 +769,7 @@ async fn request_id_middleware(
     };
     req.extensions_mut().insert(ctx);
     req.extensions_mut().insert(principal.clone());
+    req.extensions_mut().insert(grant);
 
     let mut event = AuditEvent::new("http.request");
     event.request_id = Some(request_id.clone());
@@ -480,9 +787,22 @@ async fn request_id_middleware(
     let _ = state.audit.lock().await.append(event);
 
     let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&request_id) {
-        resp.headers_mut().insert("x-request-id", v);
+        h.insert("x-request-id", v);
     }
+    h.insert(
+        "ratelimit-limit",
+        HeaderValue::from_str(&REQUESTS_PER_MINUTE.to_string()).unwrap(),
+    );
+    h.insert(
+        "ratelimit-remaining",
+        HeaderValue::from_str(&remaining.to_string()).unwrap(),
+    );
+    h.insert(
+        "ratelimit-reset",
+        HeaderValue::from_str(&reset.to_string()).unwrap(),
+    );
     resp
 }
 
@@ -537,23 +857,53 @@ async fn whoami(
 /// principal (mTLS peer, or dev principal in plaintext mode).
 async fn issue_token(
     State(state): State<Arc<AppState>>,
-    axum::extract::Extension(principal): axum::extract::Extension<Principal>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    match state.tokens.issue(&principal) {
+    axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let principal = &ctx.principal;
+
+    // Optional idempotent replay — token issuance is a POST mutation.
+    if let Some(key) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 255)
+    {
+        if let Some(stored) = state.idempotency.lock().await.get(&principal.id, key) {
+            return Ok(replayed_response(&stored));
+        }
+    }
+
+    match state.tokens.issue(principal) {
         Ok(token) => {
             let mut event = AuditEvent::new("token.issue");
+            event.request_id = Some(ctx.request_id.clone());
             event.principal_id = Some(principal.id.clone());
             event.principal_type = Some(format!("{:?}", principal.principal_type));
             let _ = state.audit.lock().await.append(event);
-            Ok(Json(json!({
+            let body = json!({
+                "object": "token",
                 "access_token": token,
                 "token_type": "Bearer",
                 "expires_in": 900,
-            })))
+            });
+            if let Some(key) = headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty() && v.len() <= 255)
+            {
+                state
+                    .idempotency
+                    .lock()
+                    .await
+                    .insert(&principal.id, key, 200, body.clone());
+            }
+            Ok(Json(body).into_response())
         }
-        Err(e) => Err((
+        Err(e) => Err(api_error(
+            &ctx.request_id,
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"code": "INTERNAL", "message": e.to_string()}})),
+            "INTERNAL",
+            e.to_string(),
         )),
     }
 }
@@ -578,28 +928,83 @@ async fn policy_status(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 
 // ---------- Data plane: inject + list ----------
 
-/// Stripe-style error envelope: {"error": {"code", "message"}}.
-fn api_error(
+/// Uniform API error (API.md §1): `{"error": {"code", "message",
+/// "request_id", "details"}}` plus optional extra headers (e.g.
+/// `Retry-After` on 429). `message` must never contain secret material.
+struct ApiError {
     status: StatusCode,
-    code: &str,
+    code: &'static str,
+    message: String,
+    request_id: String,
+    headers: Vec<(header::HeaderName, String)>,
+}
+
+impl ApiError {
+    fn new(
+        request_id: &str,
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            request_id: request_id.to_string(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn retry_after(mut self, secs: u64) -> Self {
+        self.headers.push((header::RETRY_AFTER, secs.to_string()));
+        self
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut resp = (
+            self.status,
+            Json(json!({
+                "error": {
+                    "code": self.code,
+                    "message": self.message,
+                    "request_id": self.request_id,
+                    "details": {},
+                }
+            })),
+        )
+            .into_response();
+        for (name, value) in self.headers {
+            if let Ok(v) = HeaderValue::from_str(&value) {
+                resp.headers_mut().insert(name, v);
+            }
+        }
+        resp
+    }
+}
+
+fn api_error(
+    request_id: &str,
+    status: StatusCode,
+    code: &'static str,
     message: impl Into<String>,
-) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        status,
-        Json(json!({"error": {"code": code, "message": message.into()}})),
-    )
+) -> ApiError {
+    ApiError::new(request_id, status, code, message)
 }
 
 /// Map a policy Decision to an HTTP error, or `None` to proceed.
-fn decision_gate(d: &policy::Decision) -> Option<(StatusCode, Json<serde_json::Value>)> {
+fn decision_gate(d: &policy::Decision, request_id: &str) -> Option<ApiError> {
     match d.kind {
         policy::DecisionKind::Allow => None,
         policy::DecisionKind::RequireApproval => Some(api_error(
+            request_id,
             StatusCode::FORBIDDEN,
             "APPROVAL_REQUIRED",
             format!("{} — request a grant via POST /v1/approvals", d.reason),
         )),
         policy::DecisionKind::Deny => Some(api_error(
+            request_id,
             StatusCode::FORBIDDEN,
             "PERMISSION_DENIED",
             d.reason.clone(),
@@ -607,15 +1012,53 @@ fn decision_gate(d: &policy::Decision) -> Option<(StatusCode, Json<serde_json::V
     }
 }
 
-fn connector_err(e: ConnectorError) -> (StatusCode, Json<serde_json::Value>) {
+/// Evaluate policy, upgrading `require_approval` to allow when a
+/// verified grant token covers this exact secret_ref + delivery.
+/// Deny rules are absolute — a grant never overrides them.
+/// Returns `(decision, grant_used)`.
+pub(crate) fn decision_with_grant(
+    policies: &[policy::PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &policy::EvalContext,
+    grant: Option<&GrantScope>,
+) -> (policy::Decision, bool) {
+    let d = policy::evaluate(policies, principal, secret_ref, operation, delivery, eval);
+    if d.kind == policy::DecisionKind::RequireApproval {
+        if let (Some(g), Some(del)) = (grant, delivery) {
+            if g.covers(&secret_ref.as_full(), del.as_str()) {
+                return (
+                    policy::Decision {
+                        kind: policy::DecisionKind::Allow,
+                        reason: format!("approved grant covers {}", secret_ref.as_full()),
+                        matched_rule: d.matched_rule.clone(),
+                        policy_file: d.policy_file.clone(),
+                    },
+                    true,
+                );
+            }
+        }
+    }
+    (d, false)
+}
+
+fn connector_err(e: ConnectorError, request_id: &str) -> ApiError {
     match e {
-        ConnectorError::NotFound(m) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", m),
+        ConnectorError::NotFound(m) => api_error(request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m),
         ConnectorError::UnknownBackend(b) => api_error(
+            request_id,
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("backend '{b}' not configured"),
         ),
-        other => api_error(StatusCode::BAD_GATEWAY, "BACKEND_ERROR", other.to_string()),
+        other => api_error(
+            request_id,
+            StatusCode::BAD_GATEWAY,
+            "BACKEND_ERROR",
+            other.to_string(),
+        ),
     }
 }
 
@@ -626,26 +1069,82 @@ struct InjectRequest {
     format: Option<String>,
 }
 
+/// Per-endpoint fetch rate limit (API.md §9: 1000 injects/hour).
+async fn check_inject_limit(state: &AppState, ctx: &RequestContext) -> Result<(), ApiError> {
+    let key = format!("inj:{}", ctx.principal.id);
+    match state
+        .rate
+        .lock()
+        .await
+        .hit(&key, INJECTS_PER_HOUR, Duration::from_secs(3600))
+    {
+        Ok(_) => Ok(()),
+        Err(retry_after) => {
+            let mut event = AuditEvent::new("rate_limit.exceeded");
+            event.request_id = Some(ctx.request_id.clone());
+            event.principal_id = Some(ctx.principal.id.clone());
+            event
+                .extra
+                .insert("scope".into(), "injects_per_hour".into());
+            let _ = state.audit.lock().await.append(event);
+            Err(api_error(
+                &ctx.request_id,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "inject rate limit exceeded",
+            )
+            .retry_after(retry_after))
+        }
+    }
+}
+
+/// Build a replayed idempotent response: stored status+body plus the
+/// `Idempotent-Replayed: true` header (API.md §1).
+fn replayed_response(stored: &StoredResponse) -> Response {
+    let mut resp = (
+        StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK),
+        Json(stored.body.clone()),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert("idempotent-replayed", HeaderValue::from_static("true"));
+    resp
+}
+
 /// POST /v1/inject — fetch a secret and return it to the caller.
 /// The caller decides what to do with it (env, file, in-process);
 /// the broker's job ends at authorized, audited delivery.
+///
+/// `Idempotency-Key` is required (API.md §2.2) but the response is
+/// deliberately NOT cached — secret material must never be stored
+/// broker-side, so retries re-run policy + fetch (freshly audited).
 async fn inject(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    axum::extract::Extension(grant): axum::extract::Extension<Option<GrantScope>>,
+    headers: HeaderMap,
     Json(body): Json<InjectRequest>,
-) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let secret_ref = SecretRef::parse(&body.secret_ref)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, "VALIDATION", e.to_string()))?;
+) -> Result<Response, ApiError> {
+    let _idempotency_key = require_idempotency_key(&headers, &ctx.request_id)?;
+    let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            e.to_string(),
+        )
+    })?;
     let format = body.format.as_deref().unwrap_or("json");
     if !["json", "raw", "env"].contains(&format) {
         return Err(api_error(
+            &ctx.request_id,
             StatusCode::BAD_REQUEST,
             "VALIDATION",
             format!("unknown format '{format}' — expected json|raw|env"),
         ));
     }
 
-    let decision = policy::evaluate(
+    let (decision, grant_used) = decision_with_grant(
         &state.policies,
         &ctx.principal,
         &secret_ref,
@@ -655,14 +1154,27 @@ async fn inject(
             source_ip: ctx.source_ip,
             timestamp: ctx.timestamp,
         },
+        grant.as_ref(),
     );
-    if let Some(err) = decision_gate(&decision) {
+    if grant_used {
+        let mut ev = AuditEvent::new("access.grant_used");
+        ev.request_id = Some(ctx.request_id.clone());
+        ev.principal_id = Some(ctx.principal.id.clone());
+        ev.extra
+            .insert("secret_ref".into(), secret_ref.as_full_with_version());
+        ev.extra.insert("delivery".into(), "inject".into());
+        let _ = state.audit.lock().await.append(ev);
+    }
+    if let Some(err) = decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.inject.denied", &secret_ref, &decision).await;
         return Err(err);
     }
 
+    check_inject_limit(&state, &ctx).await?;
+
     let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
         api_error(
+            &ctx.request_id,
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("backend '{}' not configured", secret_ref.backend),
@@ -671,10 +1183,10 @@ async fn inject(
     let value = connector
         .fetch(&ctx, &secret_ref)
         .await
-        .map_err(connector_err)?;
+        .map_err(|e| connector_err(e, &ctx.request_id))?;
 
     let payload = format_secret_value(&value, format, &secret_ref)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
     audit_decision(&state, &ctx, "secret.inject", &secret_ref, &decision).await;
     tracing::info!(
@@ -703,16 +1215,35 @@ async fn inject(
 struct ListRequest {
     /// `backend/path/prefix` — backend is everything before the first `/`.
     prefix: String,
+    /// Page size (default 25, max 100) — API.md §1 cursor pagination.
+    limit: Option<u32>,
+    /// Cursor: return entries after this secret name.
+    starting_after: Option<String>,
 }
 
-/// POST /v1/list — secret metadata under a prefix. NEVER returns values.
+/// POST /v1/list — secret metadata under a prefix. NEVER returns
+/// values. Cursor-paginated: `limit` + `starting_after` (secret name).
 async fn list_secrets(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    headers: HeaderMap,
     Json(body): Json<ListRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, ApiError> {
+    let idem_key = require_idempotency_key(&headers, &ctx.request_id)?;
+
+    // Idempotent replay: metadata-only responses are safe to cache.
+    if let Some(stored) = state
+        .idempotency
+        .lock()
+        .await
+        .get(&ctx.principal.id, &idem_key)
+    {
+        return Ok(replayed_response(&stored));
+    }
+
     let (backend, path) = body.prefix.split_once('/').ok_or_else(|| {
         api_error(
+            &ctx.request_id,
             StatusCode::BAD_REQUEST,
             "VALIDATION",
             "prefix must be 'backend/path'",
@@ -720,6 +1251,7 @@ async fn list_secrets(
     })?;
     if backend.is_empty() || path.is_empty() {
         return Err(api_error(
+            &ctx.request_id,
             StatusCode::BAD_REQUEST,
             "VALIDATION",
             "empty backend or path",
@@ -742,30 +1274,60 @@ async fn list_secrets(
             timestamp: ctx.timestamp,
         },
     );
-    if let Some(err) = decision_gate(&decision) {
+    if let Some(err) = decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.list.denied", &secret_ref, &decision).await;
         return Err(err);
     }
 
     let connector = state.connectors.get(backend).ok_or_else(|| {
         api_error(
+            &ctx.request_id,
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("backend '{backend}' not configured"),
         )
     })?;
-    let metas = connector.list(&ctx, path).await.map_err(connector_err)?;
+    let mut metas = connector
+        .list(&ctx, path)
+        .await
+        .map_err(|e| connector_err(e, &ctx.request_id))?;
+    // Stable ordering is required for cursor pagination.
+    metas.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let limit = body.limit.unwrap_or(25).clamp(1, 100) as usize;
+    let items: Vec<_> = metas
+        .into_iter()
+        .filter(|m| {
+            body.starting_after
+                .as_ref()
+                .is_none_or(|cursor| m.name.as_str() > cursor.as_str())
+        })
+        .collect();
+    let has_more = items.len() > limit;
+    let page: Vec<_> = items.into_iter().take(limit).collect();
+    let next_cursor = if has_more {
+        page.last().map(|m| m.name.clone())
+    } else {
+        None
+    };
 
     audit_decision(&state, &ctx, "secret.list", &secret_ref, &decision).await;
-    Ok(Json(json!({
+    let body_json = json!({
         "object": "list",
-        "data": metas.iter().map(|m| json!({
+        "data": page.iter().map(|m| json!({
             "name": m.name,
             "tags": m.tags,
             "last_rotated_at": m.last_rotated_at,
         })).collect::<Vec<_>>(),
-        "has_more": false,
-    })))
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    });
+    state
+        .idempotency
+        .lock()
+        .await
+        .insert(&ctx.principal.id, &idem_key, 200, body_json.clone());
+    Ok(Json(body_json).into_response())
 }
 
 /// Serialize a fetched secret into the requested response format.
@@ -852,4 +1414,40 @@ async fn audit_decision(
         event.extra.insert("source_ip".into(), ip.to_string());
     }
     let _ = state.audit.lock().await.append(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_allows_up_to_limit_then_rejects() {
+        let mut rl = RateLimiter::default();
+        for _ in 0..5 {
+            assert!(rl.hit("k", 5, Duration::from_secs(60)).is_ok());
+        }
+        let err = rl.hit("k", 5, Duration::from_secs(60)).unwrap_err();
+        assert!((1..=60).contains(&err));
+        // Different keys are independent.
+        assert!(rl.hit("other", 5, Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_reports_remaining() {
+        let mut rl = RateLimiter::default();
+        let (remaining, _) = rl.hit("k", 10, Duration::from_secs(60)).unwrap();
+        assert_eq!(remaining, 9);
+    }
+
+    #[test]
+    fn idempotency_store_replays_and_isolates_by_principal() {
+        let mut store = IdempotencyStore::default();
+        store.insert("alice", "key1", 200, json!({"ok": true}));
+        let got = store.get("alice", "key1").unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body["ok"], true);
+        // Same key, different principal → miss.
+        assert!(store.get("bob", "key1").is_none());
+        assert!(store.get("alice", "key2").is_none());
+    }
 }
