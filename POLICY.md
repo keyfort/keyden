@@ -118,7 +118,28 @@ rules:
 | `when.source_cidr` | list of CIDRs | optional |
 | `when.env` | environment name | optional — matches `principal.attributes.env` |
 
-**Approval quorum semantics**: `approvers` is a list of roles/users; `min_approvals` is how many *distinct* approvals are required. Approvals can come from any listed approver — there is no per-approver weighting in v1 (weighted quorum is Phase 2+).
+**Approval quorum semantics (M-of-N)**: `approvers` is a list of roles/users; `min_approvals` is how many *distinct* authenticated principals must approve. Approvals can come from any listed approver — there is no per-approver weighting in v1 (weighted quorum is Phase 2+, an explicit non-goal).
+
+- **Distinct approvers**: the same principal approving twice does not count toward `min_approvals`. Each decision records the approver's authenticated identity (mTLS cert SPIFFE ID or JWT `sub`).
+- **Approver authorization**: an approver must authenticate AND map to a role/user listed in `approvers` (via `approvals.yaml` or SPIFFE attributes). Unlisted approvers get `PERMISSION_DENIED`.
+- **Self-approval**: a requester may approve their own request only if they hold `break_glass` (see §5a). Otherwise self-approval is denied and audited.
+- **`min_approvals` must be ≤ len(approvers)** — lint rejects violations.
+
+### 5a. Break-glass & escalation
+
+Emergency access exists because a quorum that can't be reached becomes an outage — and outages create pressure to weaken policy permanently.
+
+```yaml
+# approvals.yaml
+break_glass:
+  principals: [role:oncall-admin, spiffe://keyden.dev/ns/prod/sa/incident-bot]
+  post_hoc_review: 24h            # mandatory review window after use
+  notify: [role:security-oncall]  # webhook targets
+```
+
+- **Break-glass self-approval**: a `break_glass` principal may approve their own `require_approval` request. The grant is flagged `break_glass: true` in audit + API responses, triggers immediate webhook notification, and requires post-hoc review within `post_hoc_review`.
+- **Never overrides `deny`**: break-glass cannot bypass an explicit `deny` rule — deny is absolute. It only collapses the approval quorum to self-approval.
+- **Escalation**: approvals pending beyond their classification SLA escalate to the next role in the approval chain. Pending beyond 24h auto-denies with an audit event.
 
 ### Principal attributes — where they come from
 
