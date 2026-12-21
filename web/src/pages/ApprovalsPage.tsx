@@ -1,18 +1,22 @@
 import { useEffect, useState } from "react";
-import { Check, X, ShieldCheck, AlertCircle, Lock } from "lucide-react";
-import type { ApprovalItem, KeydenClient } from "../api/client";
+import { Check, X, ShieldCheck, AlertCircle, Lock, Ban } from "lucide-react";
+import { hasPermission, type ApprovalItem, type KeydenClient, type RbacResponse } from "../api/client";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
-import { Drawer } from "../components/Drawer";
+import { ConfirmDialog } from "../components/ui/alert-dialog";
+import { Sheet } from "../components/ui/sheet";
+import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Tooltip } from "../components/ui/tooltip";
 
 interface ApprovalsPageProps {
   client: KeydenClient;
+  rbac: RbacResponse | null;
   onStatsChanged: () => Promise<void>;
 }
 
 type StatusFilter = "pending" | "approved" | "denied" | "expired" | "all";
 
-export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
+export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPageProps) {
   const [filter, setFilter] = useState<StatusFilter>("pending");
   const [items, setItems] = useState<ApprovalItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -20,7 +24,12 @@ export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
   const [selected, setSelected] = useState<ApprovalItem | null>(null);
   const [note, setNote] = useState("");
   const [deciding, setDeciding] = useState(false);
+  const [revokeConfirm, setRevokeConfirm] = useState<ApprovalItem | null>(null);
+  const [revoking, setRevoking] = useState(false);
   const [actionBanner, setActionBanner] = useState<{ tone: "allow" | "deny"; text: string } | null>(null);
+
+  const canDecide = hasPermission(rbac, "approvals:decide");
+  const canRevoke = hasPermission(rbac, "revocations:write");
 
   async function load(status: StatusFilter) {
     setLoading(true);
@@ -66,6 +75,33 @@ export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
     }
   }
 
+  async function executeRevokeGrant() {
+    if (!revokeConfirm) return;
+    setRevoking(true);
+    setActionBanner(null);
+    try {
+      await client.revoke({
+        target: { type: "approval", value: revokeConfirm.id },
+        reason: note.trim() || "Revoked from Approvals console",
+      });
+      setActionBanner({
+        tone: "deny",
+        text: `Revoked grant for ${revokeConfirm.id} — bearer JTI denylisted / exact-request uses burned immediately.`,
+      });
+      setRevokeConfirm(null);
+      setSelected(null);
+      setNote("");
+      await Promise.all([load(filter), onStatsChanged()]);
+    } catch (err) {
+      setActionBanner({
+        tone: "deny",
+        text: err instanceof Error ? err.message : "Failed to revoke grant",
+      });
+    } finally {
+      setRevoking(false);
+    }
+  }
+
   return (
     <>
       <div className="page-header">
@@ -77,20 +113,15 @@ export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
         </div>
       </div>
 
-      <div className="page-tabs" role="tablist" aria-label="Approval status filter">
-        {(["pending", "approved", "denied", "expired", "all"] as StatusFilter[]).map((s) => (
-          <button
-            key={s}
-            type="button"
-            role="tab"
-            aria-selected={filter === s}
-            className={`page-tab ${filter === s ? "active" : ""}`}
-            onClick={() => setFilter(s)}
-          >
-            {s[0].toUpperCase() + s.slice(1)}
-          </button>
-        ))}
-      </div>
+      <Tabs value={filter} onValueChange={(v) => setFilter(v as StatusFilter)}>
+        <TabsList aria-label="Approval status filter">
+          {(["pending", "approved", "denied", "expired", "all"] as StatusFilter[]).map((s) => (
+            <TabsTrigger key={s} value={s}>
+              {s[0].toUpperCase() + s.slice(1)}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
 
       {actionBanner && (
         <div className={`banner banner-${actionBanner.tone}`}>
@@ -168,31 +199,64 @@ export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
         )}
       </section>
 
-      <Drawer
+      <Sheet
         open={selected !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelected(null);
+        }}
         title={selected ? `Approval · ${selected.id}` : ""}
-        subtitle={selected ? `${selected.approval_binding} · TTL ${selected.grant_ttl_secs}s` : undefined}
-        onClose={() => setSelected(null)}
+        description={selected ? `${selected.approval_binding} · TTL ${selected.grant_ttl_secs}s` : undefined}
         footer={
           selected?.status === "pending" ? (
             <>
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={deciding}
-                onClick={() => void submitDecision("denied")}
+              <Tooltip
+                label={canDecide ? "Deny this request and abort live wait" : "Requires approvals:decide permission"}
               >
-                <X size={14} /> Deny Request
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={deciding}
-                onClick={() => void submitDecision("approved")}
+                <span>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={deciding || !canDecide}
+                    onClick={() => void submitDecision("denied")}
+                  >
+                    <X size={14} /> Deny Request
+                  </button>
+                </span>
+              </Tooltip>
+              <Tooltip
+                label={canDecide ? "Cast approval vote toward quorum" : "Requires approvals:decide permission"}
               >
-                <Check size={14} /> Approve Request
-              </button>
+                <span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={deciding || !canDecide}
+                    onClick={() => void submitDecision("approved")}
+                  >
+                    <Check size={14} /> Approve Request
+                  </button>
+                </span>
+              </Tooltip>
             </>
+          ) : selected?.status === "approved" ? (
+            <Tooltip
+              label={
+                canRevoke
+                  ? "Denylist this grant's JTI or burn remaining exact-request uses"
+                  : "Requires revocations:write permission"
+              }
+            >
+              <span>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={revoking || !canRevoke}
+                  onClick={() => setRevokeConfirm(selected)}
+                >
+                  <Ban size={14} /> Revoke Grant
+                </button>
+              </span>
+            </Tooltip>
           ) : undefined
         }
       >
@@ -284,7 +348,27 @@ export function ApprovalsPage({ client, onStatsChanged }: ApprovalsPageProps) {
             )}
           </>
         )}
-      </Drawer>
+      </Sheet>
+
+      <ConfirmDialog
+        open={revokeConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setRevokeConfirm(null);
+        }}
+        title="Revoke approved grant?"
+        description="This immediately denylists the issued grant JWT (or burns remaining exact-request uses) so it can no longer be used on the wire:"
+        icon={<Ban size={18} color="var(--deny-fg)" />}
+        confirmLabel={revoking ? "Revoking…" : "Revoke Immediately"}
+        confirmTone="danger"
+        busy={revoking}
+        onConfirm={() => void executeRevokeGrant()}
+      >
+        {revokeConfirm && (
+          <div className="mono-pill" style={{ padding: "8px 10px" }}>
+            {revokeConfirm.id} · {revokeConfirm.secret_ref}
+          </div>
+        )}
+      </ConfirmDialog>
     </>
   );
 }

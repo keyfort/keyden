@@ -5,6 +5,7 @@ import {
   ScrollText,
   FileCode2,
   ShieldAlert,
+  Webhook,
   Sun,
   Moon,
   LogOut,
@@ -13,25 +14,30 @@ import {
 } from "lucide-react";
 import {
   clearSession,
+  hasPermission,
   KeydenClient,
   loadSession,
   saveSession,
   type AdminSession,
   type AuditEvent,
+  type ConnectorItem,
   type RbacResponse,
+  type ReadyzResponse,
   type ServiceItem,
   type StatsResponse,
 } from "./api/client";
 import { KeydenMark } from "./components/KeydenMark";
-import { CommandPalette, type CommandItem } from "./components/CommandPalette";
+import { CommandPalette, type CommandItem } from "./components/ui/command-palette";
+import { Tooltip, TooltipProvider } from "./components/ui/tooltip";
 import { SignInScreen } from "./components/SignInScreen";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { AuditPage } from "./pages/AuditPage";
 import { PoliciesPage } from "./pages/PoliciesPage";
-import { AgentsRbacPage } from "./pages/AgentsRbacPage";
+import { AgentsRbacPage, type AccessTab } from "./pages/AgentsRbacPage";
+import { IntegrationsPage, type IntegrationsTab } from "./pages/IntegrationsPage";
 
-type RouteId = "overview" | "approvals" | "audit" | "policies" | "agents";
+type RouteId = "overview" | "approvals" | "audit" | "policies" | "agents" | "integrations";
 
 const THEME_KEY = "keyden-theme";
 
@@ -65,7 +71,10 @@ const NAV_GROUPS: NavGroup[] = [
   },
   {
     label: "Access",
-    items: [{ id: "agents", label: "Agents & RBAC", icon: ShieldAlert }],
+    items: [
+      { id: "agents", label: "Agents & RBAC", icon: ShieldAlert },
+      { id: "integrations", label: "Integrations", icon: Webhook },
+    ],
   },
 ];
 
@@ -74,8 +83,12 @@ export function App() {
   const [session, setSession] = useState<AdminSession | null>(loadSession);
   const [route, setRoute] = useState<RouteId>("overview");
   const [auditDsl, setAuditDsl] = useState("");
+  const [accessTab, setAccessTab] = useState<AccessTab>("agents");
+  const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>("webhooks");
   const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [readyz, setReadyz] = useState<ReadyzResponse | null>(null);
   const [services, setServices] = useState<ServiceItem[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [recentEvents, setRecentEvents] = useState<AuditEvent[]>([]);
   const [rbac, setRbac] = useState<RbacResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -113,18 +126,32 @@ export function App() {
     setRoute("audit");
   }, []);
 
+  const navigateAgents = useCallback((tab: AccessTab = "agents") => {
+    setAccessTab(tab);
+    setRoute("agents");
+  }, []);
+
+  const navigateIntegrations = useCallback((tab: IntegrationsTab = "webhooks") => {
+    setIntegrationsTab(tab);
+    setRoute("integrations");
+  }, []);
+
   const refreshGlobal = useCallback(async () => {
     if (!client) return;
     setRefreshing(true);
     try {
-      const [s, svc, rb, aud] = await Promise.all([
+      const [s, rz, svc, conn, rb, aud] = await Promise.all([
         client.getStats(),
+        client.getReadyz().catch(() => null),
         client.listServices().catch(() => ({ data: [] })),
+        client.listConnectors().catch(() => ({ data: [] })),
         client.getRbac().catch(() => null),
         client.listAudit({ limit: 6 }).catch(() => ({ data: [] })),
       ]);
       setStats(s);
+      setReadyz(rz);
       setServices(svc.data);
+      setConnectors(conn.data);
       setRbac(rb);
       setRecentEvents([...aud.data].reverse().slice(0, 6));
       setLastSynced(
@@ -170,34 +197,43 @@ export function App() {
   }, []);
 
   const commandItems = useMemo<CommandItem[]>(() => {
-    return [
+    const items: CommandItem[] = [
       { id: "go-overview", group: "View", label: "Overview", shortcut: "1", run: () => setRoute("overview") },
       { id: "go-approvals", group: "View", label: "Approvals", shortcut: "2", run: () => setRoute("approvals") },
       { id: "go-policies", group: "View", label: "Policies & Explain Simulator", shortcut: "3", run: () => setRoute("policies") },
       { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", shortcut: "4", run: () => navigateAudit("") },
-      { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => setRoute("agents") },
+      { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => navigateAgents("agents") },
+      { id: "go-response", group: "View", label: "Revocations & Break-Glass", run: () => navigateAgents("response") },
+      { id: "go-webhooks", group: "View", label: "Integrations: Signed Webhooks", shortcut: "6", run: () => navigateIntegrations("webhooks") },
+      { id: "go-connectors", group: "View", label: "Integrations: Secret Connector Health", run: () => navigateIntegrations("connectors") },
       {
         id: "act-refresh",
         group: "Action",
         label: "Refresh Broker Telemetry",
         run: () => void refreshGlobal(),
       },
-      {
+    ];
+    if (hasPermission(rbac, "policies:write")) {
+      items.push({
         id: "act-reload-policies",
         group: "Action",
         label: "Hot-Reload Policies",
         run: () => {
           if (client) void client.reloadPolicies().then(() => refreshGlobal());
         },
-      },
-      {
+      });
+    }
+    if (hasPermission(rbac, "services:write")) {
+      items.push({
         id: "act-reload-services",
         group: "Action",
         label: "Hot-Reload Services",
         run: () => {
           if (client) void client.reloadServices().then(() => refreshGlobal());
         },
-      },
+      });
+    }
+    items.push(
       {
         id: "act-theme",
         group: "Theme",
@@ -210,17 +246,20 @@ export function App() {
         label: "Sign out",
         run: handleSignOut,
       },
-    ];
-  }, [client, handleSignOut, navigateAudit, refreshGlobal, theme]);
+    );
+    return items;
+  }, [client, handleSignOut, navigateAgents, navigateAudit, navigateIntegrations, rbac, refreshGlobal, theme]);
 
   if (!session || !client) {
     return (
-      <SignInScreen
-        onAuthenticated={(s) => {
-          saveSession(s);
-          setSession(s);
-        }}
-      />
+      <TooltipProvider>
+        <SignInScreen
+          onAuthenticated={(s) => {
+            saveSession(s);
+            setSession(s);
+          }}
+        />
+      </TooltipProvider>
     );
   }
 
@@ -229,141 +268,172 @@ export function App() {
   const operatorId = rbac?.caller.principal_id ?? (session.mode === "admin_token" ? "static-admin" : "operator");
 
   return (
-    <div className="shell">
-      <aside className="sidebar">
-        <div className="sidebar-brand">
-          <span className="brand-mark">
-            <KeydenMark width={14} height={14} />
-          </span>
-          <span className="brand-title">Keyden</span>
-          <span className="brand-env">Broker</span>
-        </div>
+    <TooltipProvider>
+      <div className="shell">
+        <aside className="sidebar">
+          <div className="sidebar-brand">
+            <span className="brand-mark">
+              <KeydenMark width={14} height={14} />
+            </span>
+            <span className="brand-title">Keyden</span>
+            <span className="brand-env">Broker</span>
+          </div>
 
-        <nav className="sidebar-nav" aria-label="Primary navigation">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.label} className="nav-group">
-              <div className="nav-group-label">{group.label}</div>
-              {group.items.map(({ id, label, icon: Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`nav-item ${route === id ? "active" : ""}`}
-                  onClick={() => {
-                    if (id === "audit") {
-                      navigateAudit("");
-                    } else {
-                      setRoute(id);
-                    }
-                  }}
-                >
-                  <Icon size={15} />
-                  <span>{label}</span>
-                  {id === "approvals" && (stats?.approvals.pending ?? 0) > 0 && (
-                    <span className="nav-badge">{stats?.approvals.pending}</span>
-                  )}
-                  {id === "agents" && (stats?.inventory.disabled_principals ?? 0) > 0 && (
-                    <span className="nav-badge nav-badge-alert">{stats?.inventory.disabled_principals}</span>
-                  )}
-                </button>
-              ))}
+          <nav className="sidebar-nav" aria-label="Primary navigation">
+            {NAV_GROUPS.map((group) => (
+              <div key={group.label} className="nav-group">
+                <div className="nav-group-label">{group.label}</div>
+                {group.items.map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`nav-item ${route === id ? "active" : ""}`}
+                    onClick={() => {
+                      if (id === "audit") {
+                        navigateAudit("");
+                      } else if (id === "agents") {
+                        navigateAgents("agents");
+                      } else if (id === "integrations") {
+                        navigateIntegrations("webhooks");
+                      } else {
+                        setRoute(id);
+                      }
+                    }}
+                  >
+                    <Icon size={15} />
+                    <span>{label}</span>
+                    {id === "approvals" && (stats?.approvals.pending ?? 0) > 0 && (
+                      <span className="nav-badge">{stats?.approvals.pending}</span>
+                    )}
+                    {id === "agents" && (stats?.inventory.disabled_principals ?? 0) > 0 && (
+                      <span className="nav-badge nav-badge-alert">{stats?.inventory.disabled_principals}</span>
+                    )}
+                    {id === "integrations" && connectors.some((c) => c.status !== "ok") && (
+                      <span className="nav-badge nav-badge-alert">
+                        {connectors.filter((c) => c.status !== "ok").length}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </nav>
+
+          <div className="sidebar-footer">
+            <div className="status-row">
+              <span className="row-gap">
+                <span className="status-dot" />
+                <span>Broker healthy</span>
+              </span>
+              <span className="mono text-muted" style={{ fontSize: 11 }}>
+                {stats?.inventory.services ?? services.length} mounts
+              </span>
             </div>
-          ))}
-        </nav>
+            <div className="operator-line" title={operatorId}>
+              {operatorId}
+            </div>
+          </div>
+        </aside>
 
-        <div className="sidebar-footer">
-          <div className="status-row">
-            <span className="row-gap">
-              <span className="status-dot" />
-              <span>Broker healthy</span>
-            </span>
-            <span className="mono text-muted" style={{ fontSize: 11 }}>
-              {stats?.inventory.services ?? services.length} mounts
-            </span>
-          </div>
-          <div className="operator-line" title={operatorId}>
-            {operatorId}
-          </div>
+        <div className="main-area">
+          <header className="topbar">
+            <div className="topbar-left">
+              <span>{activeGroup?.label ?? "Console"}</span>
+              <span className="topbar-sep">/</span>
+              <span className="topbar-crumb-current">{activeItem?.label ?? "Overview"}</span>
+            </div>
+            <div className="topbar-right">
+              {lastSynced && <span className="topbar-synced">Synced {lastSynced}</span>}
+              <button
+                type="button"
+                className="cmd-trigger"
+                onClick={() => setCmdOpen(true)}
+                aria-label="Open Command Palette"
+              >
+                <Search size={13} />
+                <span>Jump to…</span>
+                <span className="kbd">⌘K</span>
+              </button>
+              <Tooltip label="Refresh telemetry">
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => void refreshGlobal()}
+                  disabled={refreshing}
+                  aria-label="Refresh telemetry"
+                >
+                  <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
+                </button>
+              </Tooltip>
+              <Tooltip label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+                  aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
+                >
+                  {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+                </button>
+              </Tooltip>
+              <Tooltip label="Sign out">
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={handleSignOut}
+                  aria-label="Sign out"
+                >
+                  <LogOut size={14} />
+                </button>
+              </Tooltip>
+            </div>
+          </header>
+
+          <main className="content">
+            {route === "overview" && (
+              <OverviewPage
+                client={client}
+                rbac={rbac}
+                stats={stats}
+                readyz={readyz}
+                services={services}
+                connectors={connectors}
+                recentEvents={recentEvents}
+                onRefresh={refreshGlobal}
+                onNavigateApprovals={() => setRoute("approvals")}
+                onNavigateAudit={navigateAudit}
+                onNavigatePolicies={() => setRoute("policies")}
+                onNavigateAgents={() => navigateAgents("agents")}
+                onNavigateIntegrations={navigateIntegrations}
+              />
+            )}
+            {route === "approvals" && (
+              <ApprovalsPage client={client} rbac={rbac} onStatsChanged={refreshGlobal} />
+            )}
+            {route === "audit" && <AuditPage client={client} initialDsl={auditDsl} />}
+            {route === "policies" && (
+              <PoliciesPage client={client} rbac={rbac} onStatsChanged={refreshGlobal} />
+            )}
+            {route === "agents" && (
+              <AgentsRbacPage
+                client={client}
+                rbac={rbac}
+                initialTab={accessTab}
+                onStatsChanged={refreshGlobal}
+              />
+            )}
+            {route === "integrations" && (
+              <IntegrationsPage
+                client={client}
+                rbac={rbac}
+                initialTab={integrationsTab}
+                onStatsChanged={refreshGlobal}
+              />
+            )}
+          </main>
         </div>
-      </aside>
 
-      <div className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <span>{activeGroup?.label ?? "Console"}</span>
-            <span className="topbar-sep">/</span>
-            <span className="topbar-crumb-current">{activeItem?.label ?? "Overview"}</span>
-          </div>
-          <div className="topbar-right">
-            {lastSynced && <span className="topbar-synced">Synced {lastSynced}</span>}
-            <button
-              type="button"
-              className="cmd-trigger"
-              onClick={() => setCmdOpen(true)}
-              title="Open Command Palette"
-            >
-              <Search size={13} />
-              <span>Jump to…</span>
-              <span className="kbd">⌘K</span>
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() => void refreshGlobal()}
-              disabled={refreshing}
-              title="Refresh telemetry"
-              aria-label="Refresh telemetry"
-            >
-              <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-              title={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
-              aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
-            >
-              {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={handleSignOut}
-              title="Sign out"
-              aria-label="Sign out"
-            >
-              <LogOut size={14} />
-            </button>
-          </div>
-        </header>
-
-        <main className="content">
-          {route === "overview" && (
-            <OverviewPage
-              client={client}
-              stats={stats}
-              services={services}
-              recentEvents={recentEvents}
-              onRefresh={refreshGlobal}
-              onNavigateApprovals={() => setRoute("approvals")}
-              onNavigateAudit={navigateAudit}
-              onNavigatePolicies={() => setRoute("policies")}
-              onNavigateAgents={() => setRoute("agents")}
-            />
-          )}
-          {route === "approvals" && (
-            <ApprovalsPage client={client} onStatsChanged={refreshGlobal} />
-          )}
-          {route === "audit" && <AuditPage client={client} initialDsl={auditDsl} />}
-          {route === "policies" && (
-            <PoliciesPage client={client} onStatsChanged={refreshGlobal} />
-          )}
-          {route === "agents" && (
-            <AgentsRbacPage client={client} onStatsChanged={refreshGlobal} />
-          )}
-        </main>
+        <CommandPalette open={cmdOpen} items={commandItems} onOpenChange={setCmdOpen} />
       </div>
-
-      <CommandPalette open={cmdOpen} items={commandItems} onClose={() => setCmdOpen(false)} />
-    </div>
+    </TooltipProvider>
   );
 }

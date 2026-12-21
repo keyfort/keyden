@@ -10,21 +10,37 @@ import {
   ShieldOff,
   Terminal,
 } from "lucide-react";
-import type { AuditEvent, KeydenClient, ServiceItem, StatsResponse } from "../api/client";
+import {
+  hasPermission,
+  type AuditEvent,
+  type ConnectorItem,
+  type KeydenClient,
+  type RbacResponse,
+  type ReadyzResponse,
+  type ServiceItem,
+  type StatsResponse,
+} from "../api/client";
+import { AuditEventSheet } from "../components/AuditEventSheet";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
-import { Drawer } from "../components/Drawer";
+import { Sheet } from "../components/ui/sheet";
+import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Tooltip } from "../components/ui/tooltip";
 
 interface OverviewPageProps {
   client: KeydenClient;
+  rbac: RbacResponse | null;
   stats: StatsResponse | null;
+  readyz: ReadyzResponse | null;
   services: ServiceItem[];
+  connectors: ConnectorItem[];
   recentEvents: AuditEvent[];
   onRefresh: () => Promise<void>;
   onNavigateApprovals: () => void;
   onNavigateAudit: (initialDsl?: string) => void;
   onNavigatePolicies: () => void;
   onNavigateAgents: () => void;
+  onNavigateIntegrations: (tab?: "webhooks" | "connectors") => void;
 }
 
 type ProtocolFilter = "all" | "http" | "mcp";
@@ -37,14 +53,18 @@ function formatPct(part: number, total: number): string {
 
 export function OverviewPage({
   client,
+  rbac,
   stats,
+  readyz,
   services,
+  connectors,
   recentEvents,
   onRefresh,
   onNavigateApprovals,
   onNavigateAudit,
   onNavigatePolicies,
   onNavigateAgents,
+  onNavigateIntegrations,
 }: OverviewPageProps) {
   const [reloading, setReloading] = useState(false);
   const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>("all");
@@ -80,8 +100,11 @@ export function OverviewPage({
   const pendingApprovals = stats?.approvals.pending ?? 0;
   const schemaDrift = stats?.mcp.schema_drift_total ?? 0;
   const disabledPrincipals = stats?.inventory.disabled_principals ?? 0;
-  const hasAttention = pendingApprovals > 0 || schemaDrift > 0 || disabledPrincipals > 0;
-  const hasSevereAlert = schemaDrift > 0 || disabledPrincipals > 0;
+  const unhealthyConnectors = connectors.filter((c) => c.status !== "ok").length;
+  const hasAttention =
+    pendingApprovals > 0 || schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
+  const hasSevereAlert = schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
+  const canReloadServices = hasPermission(rbac, "services:write");
 
   const mcpServiceCount = services.filter((s) => s.protocol === "mcp").length;
   const httpServiceCount = services.length - mcpServiceCount;
@@ -119,15 +142,25 @@ export function OverviewPage({
           </p>
         </div>
         <div className="page-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void handleReloadServices()}
-            disabled={reloading}
+          <Tooltip
+            label={
+              canReloadServices
+                ? "Hot-reload KEYDEN_SERVICES_FILE with zero downtime"
+                : "Requires services:write permission"
+            }
           >
-            <RefreshCw size={13} className={reloading ? "spin" : undefined} />
-            {reloading ? "Reloading…" : "Hot-Reload Services"}
-          </button>
+            <span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleReloadServices()}
+                disabled={reloading || !canReloadServices}
+              >
+                <RefreshCw size={13} className={reloading ? "spin" : undefined} />
+                {reloading ? "Reloading…" : "Hot-Reload Services"}
+              </button>
+            </span>
+          </Tooltip>
         </div>
       </div>
 
@@ -138,7 +171,6 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* Left-accented alert bar — quiet when nominal */}
       {hasAttention && (
         <div
           className={`alert-bar ${hasSevereAlert ? "alert-bar-deny" : "alert-bar-warn"}`}
@@ -177,11 +209,23 @@ export function OverviewPage({
                 <ArrowRight size={13} color="var(--ink-muted)" />
               </button>
             )}
+            {unhealthyConnectors > 0 && (
+              <button
+                type="button"
+                className="alert-link"
+                onClick={() => onNavigateIntegrations("connectors")}
+              >
+                <AlertTriangle size={14} color="var(--deny-fg)" />
+                <span>
+                  {unhealthyConnectors} secret connector{unhealthyConnectors === 1 ? "" : "s"} failing health probe
+                </span>
+                <ArrowRight size={13} color="var(--ink-muted)" />
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* 4-Column Flat Summary Strip */}
       <section className="stat-strip" aria-label="Operational metrics">
         <button type="button" className="stat-cell" onClick={() => onNavigateAudit()}>
           <span className="stat-label">Evaluated requests</span>
@@ -229,7 +273,6 @@ export function OverviewPage({
         </button>
       </section>
 
-      {/* 2-Column Flat Operational Summary (Zero Nested Cards) */}
       <div className="summary-grid">
         <section className="card">
           <div className="card-header">
@@ -383,23 +426,56 @@ export function OverviewPage({
               </span>
             </button>
 
-            <button type="button" className="flat-row" onClick={onNavigatePolicies}>
+            <button
+              type="button"
+              className="flat-row"
+              onClick={() => onNavigateIntegrations("connectors")}
+            >
               <div>
                 <div className="flat-row-label">Secret connectors</div>
                 <div className="flat-row-sub mono">
-                  {(stats?.inventory.connectors ?? []).join(", ") || "none configured"}
+                  {(connectors.length > 0
+                    ? connectors.map((c) => c.backend)
+                    : stats?.inventory.connectors ?? []
+                  ).join(", ") || "none configured"}
                 </div>
               </div>
               <span className="flat-row-right">
-                <Badge tone="neutral">{stats?.inventory.connectors.length ?? 0}</Badge>
+                {connectors.length > 0 ? (
+                  <Badge tone={unhealthyConnectors > 0 ? "deny" : "allow"}>
+                    {unhealthyConnectors > 0
+                      ? `${unhealthyConnectors} error`
+                      : `${connectors.length} healthy`}
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">{stats?.inventory.connectors.length ?? 0}</Badge>
+                )}
                 <ChevronRight size={14} color="var(--ink-muted)" />
               </span>
             </button>
+
+            {readyz && (
+              <button
+                type="button"
+                className="flat-row"
+                onClick={() => onNavigateAudit()}
+              >
+                <div>
+                  <div className="flat-row-label">Broker transport &amp; audit</div>
+                  <div className="flat-row-sub mono">{readyz.audit_log}</div>
+                </div>
+                <span className="flat-row-right">
+                  <Badge tone={readyz.mtls ? "allow" : "warn"}>
+                    {readyz.mtls ? "mTLS active" : "TLS off (dev)"}
+                  </Badge>
+                  <ChevronRight size={14} color="var(--ink-muted)" />
+                </span>
+              </button>
+            )}
           </div>
         </section>
       </div>
 
-      {/* Gateway Mounts Table */}
       <section className="card">
         <div className="card-header">
           <div>
@@ -409,26 +485,19 @@ export function OverviewPage({
             </p>
           </div>
           {services.length > 0 && (
-            <div className="segmented" role="tablist" aria-label="Filter services by protocol">
-              {(
-                [
-                  { id: "all", label: `All (${services.length})` },
-                  { id: "http", label: `HTTP (${httpServiceCount})` },
-                  { id: "mcp", label: `MCP (${mcpServiceCount})` },
-                ] as { id: ProtocolFilter; label: string }[]
-              ).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={protocolFilter === t.id}
-                  className={`segmented-btn ${protocolFilter === t.id ? "active" : ""}`}
-                  onClick={() => setProtocolFilter(t.id)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+            <Tabs value={protocolFilter} onValueChange={(v) => setProtocolFilter(v as ProtocolFilter)}>
+              <TabsList variant="segmented" aria-label="Filter services by protocol">
+                <TabsTrigger variant="segmented" value="all">
+                  All ({services.length})
+                </TabsTrigger>
+                <TabsTrigger variant="segmented" value="http">
+                  HTTP ({httpServiceCount})
+                </TabsTrigger>
+                <TabsTrigger variant="segmented" value="mcp">
+                  MCP ({mcpServiceCount})
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
           )}
         </div>
 
@@ -493,7 +562,6 @@ export function OverviewPage({
         )}
       </section>
 
-      {/* Recent Audit Activity */}
       <section className="card">
         <div className="card-header">
           <h2 className="card-title">Recent activity</h2>
@@ -552,16 +620,15 @@ export function OverviewPage({
         )}
       </section>
 
-      {/* Service Inspector Drawer */}
-      <Drawer
+      <Sheet
         open={selectedService !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedService(null);
+        }}
         title={selectedService ? selectedService.name : ""}
-        subtitle={
-          selectedService
-            ? `${selectedService.protocol.toUpperCase()} · ${selectedService.mount}`
-            : undefined
+        description={
+          selectedService ? `${selectedService.protocol.toUpperCase()} · ${selectedService.mount}` : undefined
         }
-        onClose={() => setSelectedService(null)}
       >
         {selectedService && (
           <>
@@ -621,75 +688,13 @@ export function OverviewPage({
             </div>
           </>
         )}
-      </Drawer>
+      </Sheet>
 
-      {/* Inline Recent Audit Event Drawer */}
-      <Drawer
-        open={selectedEvent !== null}
-        title="Audit event"
-        subtitle={selectedEvent?.event}
+      <AuditEventSheet
+        event={selectedEvent}
         onClose={() => setSelectedEvent(null)}
-        footer={
-          selectedEvent ? (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                const ev = selectedEvent;
-                setSelectedEvent(null);
-                onNavigateAudit(`event:${ev.event}`);
-              }}
-            >
-              Filter similar in Audit Log <ArrowRight size={13} />
-            </button>
-          ) : undefined
-        }
-      >
-        {selectedEvent && (
-          <>
-            <div className="kv-list">
-              <div className="kv-key">Timestamp</div>
-              <div className="kv-val mono">{selectedEvent.ts}</div>
-              <div className="kv-key">Principal</div>
-              <div className="kv-val mono row-gap">
-                <span>{selectedEvent.principal_id ?? "—"}</span>
-                {selectedEvent.principal_id && (
-                  <CopyButton value={selectedEvent.principal_id} label="Copy principal ID" />
-                )}
-              </div>
-              <div className="kv-key">Decision</div>
-              <div className="kv-val">
-                {selectedEvent.decision ?? selectedEvent.extra?.decision ? (
-                  <Badge tone={decisionTone(selectedEvent.decision ?? selectedEvent.extra?.decision)}>
-                    {selectedEvent.decision ?? selectedEvent.extra?.decision}
-                  </Badge>
-                ) : (
-                  "—"
-                )}
-              </div>
-              <div className="kv-key">Secret ref</div>
-              <div className="kv-val mono">
-                {selectedEvent.secret_ref ?? selectedEvent.extra?.secret_ref ?? "—"}
-              </div>
-              <div className="kv-key">Matched rule</div>
-              <div className="kv-val mono">{selectedEvent.matched_rule ?? "—"}</div>
-              <div className="kv-key">Chain hash</div>
-              <div className="kv-val mono row-gap">
-                <span>{selectedEvent.hash ?? "—"}</span>
-                {selectedEvent.hash && <CopyButton value={selectedEvent.hash} label="Copy chain hash" />}
-              </div>
-            </div>
-
-            <div>
-              <div className="row-between" style={{ marginBottom: 8 }}>
-                <h4 className="card-title">Raw event JSON</h4>
-                <CopyButton value={JSON.stringify(selectedEvent, null, 2)} label="Copy JSON" />
-              </div>
-              <pre className="code-block">{JSON.stringify(selectedEvent, null, 2)}</pre>
-            </div>
-          </>
-        )}
-      </Drawer>
+        onFilterSimilar={(name) => onNavigateAudit(`event:${name}`)}
+      />
     </>
   );
 }

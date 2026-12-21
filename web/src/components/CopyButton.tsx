@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Check, Copy } from "lucide-react";
+import { Tooltip } from "./ui/tooltip";
 
 interface CopyButtonProps {
   value: string;
@@ -20,17 +21,18 @@ export function CopyButton({ value, label = "Copy" }: CopyButtonProps) {
   }
 
   return (
-    <button
-      type="button"
-      className="btn-icon"
-      title={copied ? "Copied!" : label}
-      aria-label={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        void handleCopy();
-      }}
-    >
-      {copied ? <Check size={13} color="var(--allow-fg)" /> : <Copy size={13} />}
-    </button>
+    <Tooltip label={copied ? "Copied!" : label}>
+      <button
+        type="button"
+        className="btn-icon"
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleCopy();
+        }}
+      >
+        {copied ? <Check size={13} color="var(--allow-fg)" /> : <Copy size={13} />}
+      </button>
+    </Tooltip>
   );
 }

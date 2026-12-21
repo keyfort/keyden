@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { ShieldCheck, KeyRound, AlertCircle, Lock, FileCheck2, Cpu } from "lucide-react";
 import { KeydenClient, type AdminSession } from "../api/client";
 import { KeydenMark } from "./KeydenMark";
+import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 
 interface SignInScreenProps {
   onAuthenticated: (session: AdminSession) => void;
@@ -102,30 +103,22 @@ export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
             </div>
           </div>
 
-          <div className="segmented" style={{ width: "100%" }}>
-            <button
-              type="button"
-              className={`segmented-btn ${mode === "admin_token" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => {
-                setMode("admin_token");
-                setError(null);
-              }}
-            >
-              X-Admin-Token
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${mode === "bearer_jwt" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => {
-                setMode("bearer_jwt");
-                setError(null);
-              }}
-            >
-              OIDC / RBAC JWT
-            </button>
-          </div>
+          <Tabs
+            value={mode}
+            onValueChange={(v) => {
+              setMode(v as "admin_token" | "bearer_jwt");
+              setError(null);
+            }}
+          >
+            <TabsList variant="segmented" style={{ width: "100%" }}>
+              <TabsTrigger variant="segmented" value="admin_token" style={{ flex: 1 }}>
+                X-Admin-Token
+              </TabsTrigger>
+              <TabsTrigger variant="segmented" value="bearer_jwt" style={{ flex: 1 }}>
+                OIDC / RBAC JWT
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
 
           <div className="field">
             <label htmlFor="keyden-token-input">

@@ -258,6 +258,88 @@ export interface JwksResponse {
   keys: JwkKey[];
 }
 
+export interface ReadyzResponse {
+  status: string;
+  policies: number;
+  services: number;
+  audit_log: string;
+  mtls: boolean;
+}
+
+export interface ConnectorItem {
+  object: "connector";
+  backend: string;
+  status: "ok" | "error";
+  detail: string;
+}
+
+export interface RevocationsResponse {
+  object: "revocations";
+  secrets: string[];
+  grant_jtis: string[];
+}
+
+export interface RevokeRequest {
+  target: {
+    type: "principal" | "approval" | "secret_ref";
+    value: string;
+  };
+  reason?: string;
+}
+
+export interface RevokeResponse {
+  object: "revocation";
+  target: {
+    type: string;
+    value: string;
+  };
+  revoked: boolean;
+}
+
+export interface BreakglassRequest {
+  principal_id: string;
+  principal_type: "agent" | "workload" | "human";
+  secret_ref: string;
+  delivery_mode?: "inject" | "proxy";
+  ttl_secs?: number;
+  justification: string;
+  second_approver: string;
+}
+
+export interface BreakglassResponse {
+  object: "breakglass_grant";
+  grant_token: string;
+  principal_id: string;
+  secret_ref: string;
+  delivery_modes: string[];
+  ttl_secs: number;
+  expires_at: number;
+}
+
+export interface WebhookEndpoint {
+  object: "webhook_endpoint";
+  id: string;
+  url: string;
+  events: string[];
+  enabled: boolean;
+  created_at: string;
+  secret?: string;
+}
+
+export const WEBHOOK_EVENTS = [
+  { id: "approval.requested", description: "New M-of-N approval awaiting operator review" },
+  { id: "approval.decided", description: "Approval voted approved or denied" },
+  { id: "access.denied", description: "Policy deny, kill-switch, or revocation enforced" },
+  { id: "access.breakglass", description: "Dual-approved emergency break-glass grant issued" },
+  { id: "webhook.test", description: "Manual or registration verification challenge" },
+] as const;
+
+export function hasPermission(rbac: RbacResponse | null, perm: string): boolean {
+  if (!rbac) return true;
+  const perms = rbac.caller.effective_permissions;
+  return perms.includes("*") || perms.includes(perm);
+}
+
 // ---------- Client ----------
 
 export class KeydenClient {
@@ -372,6 +454,10 @@ export class KeydenClient {
     return this.request("/admin/v1/agents?limit=200");
   }
 
+  listDisabledPrincipals(): Promise<{ data: string[] }> {
+    return this.request("/admin/v1/principals/disabled");
+  }
+
   disablePrincipal(id: string): Promise<{ principal_id: string; disabled: boolean }> {
     return this.request(`/admin/v1/principals/${encodeURIComponent(id)}/disable`, {
       method: "POST",
@@ -392,9 +478,60 @@ export class KeydenClient {
     return this.request("/admin/v1/rbac/reload", { method: "POST" });
   }
 
+  listConnectors(): Promise<{ data: ConnectorItem[] }> {
+    return this.request("/admin/v1/connectors");
+  }
+
+  listRevocations(): Promise<RevocationsResponse> {
+    return this.request("/admin/v1/revocations");
+  }
+
+  revoke(req: RevokeRequest): Promise<RevokeResponse> {
+    return this.request("/admin/v1/revoke", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  issueBreakglass(req: BreakglassRequest): Promise<BreakglassResponse> {
+    return this.request("/admin/v1/breakglass", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listWebhooks(): Promise<{ data: WebhookEndpoint[] }> {
+    return this.request("/admin/v1/webhooks");
+  }
+
+  createWebhook(req: { url: string; events: string[]; enabled?: boolean }): Promise<WebhookEndpoint> {
+    return this.request("/admin/v1/webhooks", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  deleteWebhook(id: string): Promise<{ id: string; deleted: boolean }> {
+    return this.request(`/admin/v1/webhooks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  testWebhook(id: string): Promise<{ webhook_id: string; queued: boolean }> {
+    return this.request(`/admin/v1/webhooks/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+    });
+  }
+
   async getJwks(): Promise<JwksResponse> {
     const res = await fetch("/.well-known/jwks.json");
     if (!res.ok) throw new ApiError(res.status, "JWKS_ERROR", "Failed to load /.well-known/jwks.json");
     return (await res.json()) as JwksResponse;
+  }
+
+  async getReadyz(): Promise<ReadyzResponse> {
+    const res = await fetch("/readyz");
+    if (!res.ok) throw new ApiError(res.status, "READYZ_ERROR", "Failed to load /readyz");
+    return (await res.json()) as ReadyzResponse;
   }
 }
