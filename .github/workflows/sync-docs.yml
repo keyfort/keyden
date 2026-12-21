@@ -52,7 +52,20 @@ jobs:
           print(f"Validated {len(pages)} public .mdx pages and all assets.")
           PY
 
+      - name: Check DOCS_SYNC_TOKEN availability
+        id: check_token
+        env:
+          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+        run: |
+          if [ -n "$DOCS_SYNC_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping mirror to keyfort/docs because secrets.DOCS_SYNC_TOKEN is not configured yet. Add a fine-grained PAT scoped to keyfort/docs (Contents: Read and write) to enable automatic sync."
+          fi
+
       - name: Checkout keyfort/docs (mirror target)
+        if: steps.check_token.outputs.enabled == 'true'
         uses: actions/checkout@v4
         with:
           repository: keyfort/docs
@@ -62,6 +75,7 @@ jobs:
           persist-credentials: true
 
       - name: Mirror public docs/ and docs.json to keyfort/docs (excluding internal RFCs/ADRs/drafts)
+        if: steps.check_token.outputs.enabled == 'true'
         env:
           SRC_SHA: ${{ github.sha }}
         run: |
@@ -81,7 +95,7 @@ jobs:
 
           git config user.name "keyden-docs-sync"
           git config user.email "docs-sync@keyfort.dev"
-          git add docs docs.json
+          git add -A docs docs.json
           SHORT_SHA="${SRC_SHA:0:7}"
           git commit -m "docs: sync from keyfort/keyden@${SHORT_SHA}"
           git push origin main
