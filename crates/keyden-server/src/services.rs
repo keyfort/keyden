@@ -95,6 +95,14 @@ pub struct ServiceConfig {
     /// via `Prefer: wait=N`). Defaults to 30, capped at 120.
     #[serde(default)]
     pub approval_wait_secs: Option<u64>,
+    /// Optional mTLS client certificate (PEM file path) presented to
+    /// the upstream — for vendors that require mutual TLS.
+    #[serde(default)]
+    pub client_cert: Option<String>,
+    /// Optional mTLS client private key (PEM file path). Required
+    /// together with `client_cert`.
+    #[serde(default)]
+    pub client_key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -110,6 +118,9 @@ struct Service {
     secret_ref: SecretRef,
     credential: crate::proxy::Credential,
     approval_wait_secs: Option<u64>,
+    /// Per-service HTTP client — carries the mTLS identity when
+    /// `client_cert`/`client_key` are configured.
+    client: reqwest::Client,
 }
 
 /// Loaded service aliases. Empty registry = `/p/*` answers 404.
@@ -182,6 +193,34 @@ impl ServiceRegistry {
             };
             let scheme = upstream.scheme().to_string();
             let upstream_base = format!("{scheme}://{host}:{port}{path_prefix}");
+
+            // Optional upstream mTLS: PEM cert + key file paths.
+            let client = match (&cfg.client_cert, &cfg.client_key) {
+                (Some(cert_path), Some(key_path)) => {
+                    let cert_pem = std::fs::read(cert_path).map_err(|e| {
+                        format!("service '{name}': cannot read client_cert '{cert_path}': {e}")
+                    })?;
+                    let key_pem = std::fs::read(key_path).map_err(|e| {
+                        format!("service '{name}': cannot read client_key '{key_path}': {e}")
+                    })?;
+                    let mut pem = cert_pem;
+                    pem.extend_from_slice(&key_pem);
+                    let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
+                        format!("service '{name}': invalid client cert/key PEM: {e}")
+                    })?;
+                    reqwest::Client::builder()
+                        .identity(identity)
+                        .build()
+                        .map_err(|e| format!("service '{name}': cannot build mTLS client: {e}"))?
+                }
+                (None, None) => reqwest::Client::new(),
+                _ => {
+                    return Err(format!(
+                        "service '{name}': client_cert and client_key must be set together"
+                    ))
+                }
+            };
+
             services.insert(
                 name,
                 Arc::new(Service {
@@ -193,6 +232,7 @@ impl ServiceRegistry {
                     secret_ref,
                     credential: cfg.credential,
                     approval_wait_secs: cfg.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
+                    client,
                 }),
             );
         }
@@ -633,8 +673,8 @@ pub async fn handle(
     )
     .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
-    let mut req = state
-        .proxy_client
+    let mut req = service
+        .client
         .request(
             reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| {
                 api_error(
