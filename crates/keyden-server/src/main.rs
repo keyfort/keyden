@@ -137,6 +137,7 @@ struct AppState {
     /// Revoked secret refs + grant-token jtis (API.md §2.6).
     /// std Mutex — read synchronously inside `resolve_principal`.
     revocations: std::sync::Mutex<admin_api::Revocations>,
+    metrics: Metrics,
 }
 
 // ---------- Rate limiting (API.md §9) ----------
@@ -196,6 +197,119 @@ impl RateLimiter {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Ok((remaining, reset))
+    }
+}
+
+// ---------- Metrics (GET /metrics, Prometheus text) ----------
+
+/// Fixed proxy-latency histogram buckets (seconds).
+const PROXY_BUCKETS: &[f64] = &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+
+/// In-process metrics. Counters are keyed by `name{labels}` strings;
+/// the proxy latency histogram uses fixed buckets. Process-local —
+/// resets on restart (documented; durable metrics come from the
+/// audit log).
+#[derive(Debug, Default)]
+struct Metrics {
+    counters: std::sync::Mutex<BTreeMap<String, u64>>,
+    proxy_buckets: [std::sync::atomic::AtomicU64; PROXY_BUCKETS.len()],
+    proxy_sum_ms: std::sync::atomic::AtomicU64,
+    proxy_count: std::sync::atomic::AtomicU64,
+}
+
+impl Metrics {
+    fn inc(&self, name: &str, labels: &[(&str, &str)]) {
+        let mut pairs: Vec<(&str, &str)> = labels.to_vec();
+        pairs.sort();
+        let label_str = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}=\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = if label_str.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}{{{label_str}}}")
+        };
+        *self.counters.lock().unwrap().entry(key).or_insert(0) += 1;
+    }
+
+    fn observe_proxy(&self, elapsed_ms: u64) {
+        use std::sync::atomic::Ordering;
+        let secs = elapsed_ms as f64 / 1000.0;
+        for (i, b) in PROXY_BUCKETS.iter().enumerate() {
+            if secs <= *b {
+                self.proxy_buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.proxy_sum_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+        self.proxy_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn http_request(&self, path: &str, status: StatusCode) {
+        let class = format!("{}xx", status.as_u16() / 100);
+        self.inc(
+            "keyden_http_requests_total",
+            &[("path", path), ("status", class.as_str())],
+        );
+    }
+
+    fn secret_request(&self, op: &str, decision: &str) {
+        self.inc(
+            "keyden_secret_requests_total",
+            &[("op", op), ("decision", decision)],
+        );
+    }
+
+    fn render(&self, approvals_pending: u64) -> String {
+        use std::sync::atomic::Ordering;
+        let mut out = String::with_capacity(4096);
+        let counters = self.counters.lock().unwrap();
+        // Group counter lines by metric name for valid exposition.
+        let mut names: BTreeMap<&str, Vec<(&String, u64)>> = BTreeMap::new();
+        for (key, v) in counters.iter() {
+            let name = key.split('{').next().unwrap_or(key);
+            names.entry(name).or_default().push((key, *v));
+        }
+        let help = |name: &str| match name {
+            "keyden_http_requests_total" => "HTTP requests handled, by path and status class",
+            "keyden_secret_requests_total" => "Secret access decisions on inject/proxy/list",
+            "keyden_tokens_issued_total" => "Broker tokens issued",
+            "keyden_webhook_deliveries_total" => "Webhook deliveries by result",
+            _ => "Keyden counter",
+        };
+        for (name, rows) in &names {
+            out.push_str(&format!("# HELP {name} {}\n", help(name)));
+            out.push_str(&format!("# TYPE {name} counter\n"));
+            for (key, v) in rows {
+                // key already contains name{labels} or bare name.
+                out.push_str(&format!("{key} {v}\n"));
+            }
+        }
+        drop(counters);
+
+        out.push_str("# HELP keyden_proxy_duration_seconds Proxy upstream latency\n");
+        out.push_str("# TYPE keyden_proxy_duration_seconds histogram\n");
+        let mut cumulative = 0u64;
+        for (i, b) in PROXY_BUCKETS.iter().enumerate() {
+            cumulative += self.proxy_buckets[i].load(Ordering::Relaxed);
+            out.push_str(&format!(
+                "keyden_proxy_duration_seconds_bucket{{le=\"{b}\"}} {cumulative}\n"
+            ));
+        }
+        let count = self.proxy_count.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "keyden_proxy_duration_seconds_bucket{{le=\"+Inf\"}} {count}\n"
+        ));
+        out.push_str(&format!(
+            "keyden_proxy_duration_seconds_sum {}\n",
+            self.proxy_sum_ms.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!("keyden_proxy_duration_seconds_count {count}\n"));
+        out.push_str("# HELP keyden_approvals_pending Approvals awaiting decision\n");
+        out.push_str("# TYPE keyden_approvals_pending gauge\n");
+        out.push_str(&format!("keyden_approvals_pending {approvals_pending}\n"));
+        out
     }
 }
 
@@ -568,6 +682,7 @@ async fn main() -> anyhow::Result<()> {
         webhooks: Mutex::new(webhooks),
         disabled: Mutex::new(disabled),
         revocations: std::sync::Mutex::new(revocations),
+        metrics: Metrics::default(),
     });
 
     let app = Router::new()
@@ -614,6 +729,7 @@ async fn main() -> anyhow::Result<()> {
         )
         // ---- Admin plane (API.md §3) ----
         .route("/admin/v1/audit", get(admin_api::list_audit))
+        .route("/admin/v1/agents", get(admin_api::list_agents))
         .route("/admin/v1/audit/verify", get(admin_api::verify_audit))
         .route("/admin/v1/policies", get(admin_api::list_policies))
         .route(
@@ -805,6 +921,7 @@ async fn request_id_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let metric_path = req.uri().path().to_string();
     let request_id = req
         .headers()
         .get("x-request-id")
@@ -870,6 +987,7 @@ async fn request_id_middleware(
             }
         };
         let mut resp = next.run(req).await;
+        state.metrics.http_request(&metric_path, resp.status());
         let h = resp.headers_mut();
         if let Ok(v) = HeaderValue::from_str(&request_id) {
             h.insert("x-request-id", v);
@@ -970,6 +1088,7 @@ async fn request_id_middleware(
     let _ = state.audit.lock().await.append(event);
 
     let mut resp = next.run(req).await;
+    state.metrics.http_request(&metric_path, resp.status());
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&request_id) {
         h.insert("x-request-id", v);
@@ -1059,6 +1178,7 @@ async fn issue_token(
 
     match state.tokens.issue(principal) {
         Ok(token) => {
+            state.metrics.inc("keyden_tokens_issued_total", &[]);
             let mut event = AuditEvent::new("token.issue");
             event.request_id = Some(ctx.request_id.clone());
             event.principal_id = Some(principal.id.clone());
@@ -1187,6 +1307,7 @@ async fn issue_github_token(
 
     match state.tokens.issue(&principal) {
         Ok(token) => {
+            state.metrics.inc("keyden_tokens_issued_total", &[]);
             let mut event = AuditEvent::new("token.issue");
             event.request_id = Some(request_id.clone());
             event.principal_id = Some(principal.id.clone());
@@ -1357,9 +1478,14 @@ async fn explain_access(
     })))
 }
 
-async fn metrics() -> &'static str {
-    // Sprint 9+: real Prometheus exposition.
-    "# keyden placeholder metrics\n"
+async fn metrics(State(state): State<Arc<AppState>>) -> String {
+    let pending = state
+        .approvals
+        .lock()
+        .await
+        .list(Some(keyden_core::approvals::ApprovalStatus::Pending))
+        .len() as u64;
+    state.metrics.render(pending)
 }
 
 async fn policy_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -1489,6 +1615,15 @@ pub(crate) async fn ensure_principal_active(
         }
     }
     Ok(())
+}
+
+/// Short label for metrics/audit: allow|deny|require_approval.
+fn decision_label(k: &policy::DecisionKind) -> &'static str {
+    match k {
+        policy::DecisionKind::Allow => "allow",
+        policy::DecisionKind::Deny => "deny",
+        policy::DecisionKind::RequireApproval => "require_approval",
+    }
 }
 
 /// Map a policy Decision to an HTTP error, or `None` to proceed.
@@ -1658,6 +1793,9 @@ async fn inject(
             grant.as_ref(),
         )
     };
+    state
+        .metrics
+        .secret_request("inject", decision_label(&decision.kind));
     if grant_used {
         // Break-glass uses get their own hyper-audited event name
         // (API.md §10); approval grants stay `access.grant_used`.
@@ -1809,6 +1947,9 @@ async fn list_secrets(
             },
         )
     };
+    state
+        .metrics
+        .secret_request("list", decision_label(&decision.kind));
     if let Some(err) = decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.list.denied", &secret_ref, &decision).await;
         return Err(err);

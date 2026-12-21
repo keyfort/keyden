@@ -36,8 +36,9 @@ Pre-alpha, sprint 11. Currently implemented:
   trace), `/admin/v1/audit` + `/audit/verify`, `/admin/v1/policies`
   (+`/reload`, `/lint`), `/admin/v1/connectors` (health probes),
   `/admin/v1/principals` kill-switch, `/admin/v1/breakglass`,
-  `/admin/v1/revoke` (+`/revocations`), `/admin/v1/webhooks` —
-  all `X-Admin-Token` gated
+  `/admin/v1/revoke` (+`/revocations`), `/admin/v1/agents`
+  (audit-observed principals), `/admin/v1/webhooks`,
+  `/metrics` (Prometheus) — all admin routes `X-Admin-Token` gated
 - Auth: mTLS workload identity (primary) + bearer JWT fallback;
   per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →
@@ -54,9 +55,11 @@ Pre-alpha, sprint 11. Currently implemented:
   verification
 - Connectors: `static/` (dev), `aws-sm/`, `vault/` (feature-gated)
 
-Coming in sprints 11–12: GCP SM connector, `/admin/v1/agents`
-principal registry + `/admin/v1/revoke`, Helm chart, Docker image,
-v0.1.0 launch.
+Coming in sprints 11–12: GCP SM connector, principal enrollment
+registry (v1 agents list is audit-derived), v0.1.0 launch.
+Packaging: `Dockerfile` (multi-stage, non-root) +
+`deploy/helm/keyden` chart — both unverified locally (no docker/helm
+on this machine); release build itself passes.
 
 ## GitHub Actions
 

@@ -1,0 +1,15 @@
+apiVersion: v2
+name: keyden
+description: Keyden — credential broker for AI agents and workloads
+  (least-privilege secret access, approval workflows, audit)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - secrets
+  - credentials
+  - broker
+  - zero-trust
+home: https://github.com/keyfort/keyden
+sources:
+  - https://github.com/keyfort/keyden

@@ -136,6 +136,9 @@ async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) 
             .await;
         match result {
             Ok(resp) if resp.status().is_success() => {
+                state
+                    .metrics
+                    .inc("keyden_webhook_deliveries_total", &[("result", "ok")]);
                 tracing::debug!(webhook = %endpoint.id, "delivered");
                 return;
             }
@@ -153,6 +156,9 @@ async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) 
         error = %last_err,
         "webhook delivery failed after {MAX_ATTEMPTS} attempts"
     );
+    state
+        .metrics
+        .inc("keyden_webhook_deliveries_total", &[("result", "failed")]);
     let mut event = keyden_core::audit::AuditEvent::new("webhook.delivery_failed");
     event.extra.insert("webhook_id".into(), endpoint.id.clone());
     event.extra.insert("url".into(), endpoint.url.clone());

@@ -199,6 +199,9 @@ pub async fn proxy(
             allowlist.is_none_or(|list| policy::upstream_allowed(list, &body.upstream.host, port));
         (decision, grant_used, permitted)
     };
+    state
+        .metrics
+        .secret_request("proxy", crate::decision_label(&decision.kind));
     if let Some(err) = crate::decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.proxy.denied", &secret_ref, &decision).await;
         return Err(err);
@@ -355,6 +358,7 @@ pub async fn proxy(
         }
     }
     let elapsed = started.elapsed().as_millis() as u64;
+    state.metrics.observe_proxy(elapsed);
 
     // ---- Audit: refs and metadata only — never body or credentials ----
     let mut event = keyden_core::audit::AuditEvent::new("secret.proxy");
