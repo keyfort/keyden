@@ -52,7 +52,11 @@ Policy rules accept an optional `access.actions` list of `"METHOD host/path-glob
 rules:
   - name: deny-stripe-deletes
     effect: deny
-    principals: { ids: ["agent:support-bot"] }
+    when:
+      principal:
+        type: agent
+        attributes:
+          agent_id: ["support-bot"]
     access:
       secrets: ["aws-sm/prod/stripe-secret-key"]
       operations: ["read"]
@@ -61,7 +65,11 @@ rules:
 
   - name: allow-stripe-reads
     effect: allow
-    principals: { ids: ["agent:support-bot"] }
+    when:
+      principal:
+        type: agent
+        attributes:
+          agent_id: ["support-bot"]
     access:
       secrets: ["aws-sm/prod/stripe-secret-key"]
       operations: ["read"]
@@ -71,7 +79,11 @@ rules:
 
   - name: approve-stripe-refunds
     effect: require_approval
-    principals: { ids: ["agent:support-bot"] }
+    when:
+      principal:
+        type: agent
+        attributes:
+          agent_id: ["support-bot"]
     access:
       secrets: ["aws-sm/prod/stripe-secret-key"]
       operations: ["read"]

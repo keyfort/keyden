@@ -1,0 +1,76 @@
+---
+title: "Secret Backends"
+description: "Configure Static, AWS Secrets Manager, and HashiCorp Vault connectors plus scheduled secret rotation."
+icon: "database"
+---
+
+Keyden does not replace your underlying secret store — it acts as the identity, policy, action-firewall, and audit control plane in front of it. Every connector implements the same `Connector` trait returning a non-`Debug` `SecretValue` so plaintext never appears in logs.
+
+## Available connectors
+
+<Tabs>
+  <Tab title="AWS Secrets Manager">
+    Compile with `--features aws-sm` (or `--all-features`). Uses the standard AWS SDK credential chain (IRSA, EC2 IMDS, ECS task role, or env vars).
+
+    - **Ref format**: `aws-sm/<secret-id>` or `aws-sm/<secret-id>#<version-id>`
+    - **Environment**: `KEYDEN_AWS_REGION` (falls back to `AWS_REGION` / SDK defaults)
+
+    ```bash
+    cargo build --release -p keyden-server --features aws-sm
+    KEYDEN_AWS_REGION=us-east-1 keyden-server
+    ```
+  </Tab>
+  <Tab title="HashiCorp Vault">
+    Compile with `--features hashicorp-vault` (or `--all-features`). Supports KV v1 and KV v2 engines, AppRole authentication (recommended for production), or token auth (dev).
+
+    - **Ref format**: `vault/<mount>/data/<path>` (KV v2) or `vault/<mount>/<path>` (KV v1), with optional `#<version>`
+    - **Environment**:
+      - `KEYDEN_VAULT_ADDR` — Vault server URL (enables the connector)
+      - `KEYDEN_VAULT_ROLE_ID` + `KEYDEN_VAULT_SECRET_ID` — AppRole credentials *(recommended)*
+      - `KEYDEN_VAULT_TOKEN` — direct token *(dev fallback)*
+      - `KEYDEN_VAULT_CACERT` — custom CA PEM path
+      - `KEYDEN_VAULT_NAMESPACE` — Vault Enterprise / HCP namespace
+
+    ```bash
+    cargo build --release -p keyden-server --features hashicorp-vault
+    KEYDEN_VAULT_ADDR=https://vault.internal:8200 \
+    KEYDEN_VAULT_ROLE_ID=... \
+    KEYDEN_VAULT_SECRET_ID=... \
+    keyden-server
+    ```
+  </Tab>
+  <Tab title="Static (dev/bootstrap)">
+    Always compiled in. Reads secrets from environment variables named `KEYDEN_STATIC_<UPPER_UNDERSCORE_PATH>`.
+
+    - `static/prod/stripe` → `KEYDEN_STATIC_PROD_STRIPE`
+    - `static/demo/api-key` → `KEYDEN_STATIC_DEMO_API_KEY`
+
+    <Warning>
+      Use `static/` strictly for local development, CI tests, and air-gapped demos — never store production credentials in container environment variables.
+    </Warning>
+  </Tab>
+</Tabs>
+
+## Connector health probes
+
+Inspect active connectors and live health status via the admin plane:
+
+```bash
+curl -s https://keyden.internal:8400/admin/v1/connectors \
+  -H "X-Admin-Token: $KEYDEN_ADMIN_TOKEN" | jq
+```
+
+## Scheduled secret rotation (`KEYDEN_ROTATION_JOBS`)
+
+Keyden runs an in-process background rotator with per-secret in-flight locks so overlapping rotations never race. Each rotation is audited as `secret.rotate`:
+
+```bash
+export KEYDEN_ROTATION_JOBS='[
+  {
+    "secret_ref": "aws-sm/prod/db-password",
+    "interval_secs": 86400
+  }
+]'
+```
+
+Backends that support native rotation execute `Connector::rotate`; backends without native rotation log a clear failure event rather than silently succeeding.

@@ -842,6 +842,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         // ---- Admin plane (API.md §3) ----
         .route("/admin/v1/services", get(services::admin_list_services))
+        .route(
+            "/admin/v1/services/reload",
+            axum::routing::post(services::admin_reload_services),
+        )
         .route("/admin/v1/audit", get(admin_api::list_audit))
         .route("/admin/v1/agents", get(admin_api::list_agents))
         .route("/admin/v1/audit/verify", get(admin_api::verify_audit))
@@ -2586,8 +2590,9 @@ name: stripe-gateway-e2e
 rules:
   - name: deny-deletes
     effect: deny
-    principals:
-      ids: ["agent:support-bot"]
+    when:
+      principal:
+        type: agent
     access:
       secrets: ["static/prod/stripe"]
       operations: ["read"]
@@ -2596,8 +2601,9 @@ rules:
 
   - name: allow-read-customers
     effect: allow
-    principals:
-      ids: ["agent:support-bot"]
+    when:
+      principal:
+        type: agent
     access:
       secrets: ["static/prod/stripe", "static/prod/custom"]
       operations: ["read"]
@@ -2608,8 +2614,9 @@ rules:
 
   - name: approve-refunds-exact
     effect: require_approval
-    principals:
-      ids: ["agent:support-bot"]
+    when:
+      principal:
+        type: agent
     access:
       secrets: ["static/prod/stripe"]
       operations: ["read"]

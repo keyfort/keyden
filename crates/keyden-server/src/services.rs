@@ -253,6 +253,42 @@ pub async fn admin_list_services(
     })))
 }
 
+/// `POST /admin/v1/services/reload` — re-read `KEYDEN_SERVICES_FILE`
+/// and atomically swap the registry (hot-reload, no restart).
+pub async fn admin_reload_services(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    let path = state.config.services_file.clone().ok_or_else(|| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "KEYDEN_SERVICES_FILE is not configured",
+        )
+    })?;
+    let registry = ServiceRegistry::load(Some(&path)).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            format!("services reload failed: {e}"),
+        )
+    })?;
+    let names = registry
+        .names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    *state.services.write().unwrap() = registry;
+    Ok(Json(json!({
+        "object": "service_reload",
+        "services": names,
+    })))
+}
+
 // ---------- Data-plane handler ----------
 
 struct ApprovalRuleMeta {
@@ -436,12 +472,26 @@ pub async fn handle(
             &decision,
         )
         .await;
+        let receipt = deny_receipt(
+            &state,
+            service_name,
+            &service,
+            &method_str,
+            &full_path,
+            raw_query,
+            &request_hash,
+            &body_sha256,
+            &ctx,
+            &decision,
+            "deny",
+        );
         return Err(api_error(
             &ctx.request_id,
             StatusCode::FORBIDDEN,
             "PERMISSION_DENIED",
             decision.reason,
-        ));
+        )
+        .with_details(json!({ "receipt": receipt })));
     }
     if !permitted {
         let mut d = decision.clone();
@@ -451,12 +501,26 @@ pub async fn handle(
             service.host, service.port
         );
         audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
+        let receipt = deny_receipt(
+            &state,
+            service_name,
+            &service,
+            &method_str,
+            &full_path,
+            raw_query,
+            &request_hash,
+            &body_sha256,
+            &ctx,
+            &d,
+            "deny_upstream",
+        );
         return Err(api_error(
             &ctx.request_id,
             StatusCode::FORBIDDEN,
             "PERMISSION_DENIED",
             d.reason,
-        ));
+        )
+        .with_details(json!({ "receipt": receipt })));
     }
 
     // ---- Live approval-on-the-wire (`approval_binding: exact_request`) ----
@@ -927,6 +991,27 @@ async fn open_and_wait_bound_approval(
         body_sha256: body_sha256.to_string(),
     };
     let justification = format!("{method} /p/{service_name}{full_path}");
+
+    // Dedup: reuse an existing pending bound approval for the same
+    // principal + secret + request hash instead of spamming approvers.
+    let existing_id = {
+        let store = state.approvals.lock().await;
+        store
+            .list(Some(ApprovalStatus::Pending))
+            .into_iter()
+            .find(|a| {
+                a.requester.id == ctx.principal.id
+                    && a.secret_ref == service.secret_ref.as_full()
+                    && a.request_hash.as_deref() == Some(request_hash)
+                    && a.bound_request.is_some()
+            })
+            .map(|a| a.id.clone())
+    };
+    if let Some(id) = existing_id {
+        return wait_bound_approval(state, ctx, service, headers, &id, request_hash, decision)
+            .await;
+    }
+
     let approval = Approval::new_bound(
         ctx.principal.clone(),
         service.secret_ref.as_full(),
@@ -982,6 +1067,33 @@ async fn open_and_wait_bound_approval(
     )
     .await;
 
+    wait_bound_approval(
+        state,
+        ctx,
+        service,
+        headers,
+        &approval_id,
+        request_hash,
+        decision,
+    )
+    .await
+}
+
+/// Shared live-wait loop for bound approvals: holds the request until
+/// quorum approves (consumes the single-use grant), an approver denies,
+/// the approval expires, the principal/secret is revoked, or the wait
+/// deadline / semaphore pool elapses — then returns the actionable
+/// `APPROVAL_REQUIRED` error carrying the approval id for replay.
+#[allow(clippy::too_many_arguments)]
+async fn wait_bound_approval(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    service: &Service,
+    headers: &HeaderMap,
+    approval_id: &str,
+    request_hash: &str,
+    decision: &policy::Decision,
+) -> Result<BoundApprovalRecord, ApiError> {
     let wait_secs = parse_prefer_wait(headers)
         .unwrap_or_else(|| service.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS))
         .min(MAX_WAIT_SECS);
@@ -1007,7 +1119,7 @@ async fn open_and_wait_bound_approval(
                 }
                 let outcome = {
                     let mut store = state.approvals.lock().await;
-                    store.expire_if_needed(&approval_id).map_err(|e| {
+                    store.expire_if_needed(approval_id).map_err(|e| {
                         api_error(
                             &ctx.request_id,
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1015,7 +1127,7 @@ async fn open_and_wait_bound_approval(
                             format!("approval store error: {e}"),
                         )
                     })?;
-                    match store.get_mut(&approval_id) {
+                    match store.get_mut(approval_id) {
                         Some(a) => match a.effective_status(unix_now()) {
                             ApprovalStatus::Approved => {
                                 a.try_consume_bound(
@@ -1042,7 +1154,7 @@ async fn open_and_wait_bound_approval(
                                     )
                                 })?;
                                 WaitOutcome::Consumed(BoundApprovalRecord {
-                                    approval_id: approval_id.clone(),
+                                    approval_id: approval_id.to_string(),
                                     receipt_entry: entry,
                                 })
                             }
@@ -1188,6 +1300,50 @@ fn build_service_url(
         qp.append_pair(name, value);
     }
     Ok(url)
+}
+
+/// Sign a receipt for a DENIED action — tamper-proof evidence that
+/// this exact call was blocked by policy (incident response).
+/// `upstream_status` is 0 (no upstream call happened); `audit_hash`
+/// links to the `secret.proxy.denied` audit event when available.
+#[allow(clippy::too_many_arguments)]
+fn deny_receipt(
+    state: &Arc<AppState>,
+    service_name: &str,
+    service: &Service,
+    method: &str,
+    full_path: &str,
+    raw_query: Option<&str>,
+    request_hash: &str,
+    body_sha256: &str,
+    ctx: &RequestContext,
+    decision: &policy::Decision,
+    decision_label: &str,
+) -> Option<String> {
+    crate::receipt::issue(
+        state,
+        crate::receipt::ReceiptInput {
+            service: Some(service_name),
+            secret_ref: &service.secret_ref.as_full(),
+            method,
+            upstream: &format!(
+                "{}://{}:{}{}",
+                service.scheme, service.host, service.port, full_path
+            ),
+            query_sha256: raw_query.map(|q| crate::receipt::sha256_hex(q.as_bytes())),
+            request_hash: request_hash.to_string(),
+            body_sha256: body_sha256.to_string(),
+            principal: &ctx.principal,
+            decision: decision_label,
+            matched_rule: decision.matched_rule.as_deref(),
+            policy_file: decision.policy_file.as_deref(),
+            approvals: Vec::new(),
+            grant_kind: None,
+            audit_hash: String::new(),
+            upstream_status: 0,
+            latency_ms: 0,
+        },
+    )
 }
 
 #[cfg(test)]

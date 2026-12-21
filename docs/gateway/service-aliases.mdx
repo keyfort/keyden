@@ -1,0 +1,120 @@
+---
+title: "Service Aliases (/p/{service})"
+description: "Route unmodified SDKs and CLIs through Keyden with a single base-URL environment variable."
+icon: "plug"
+---
+
+Service aliases mount named upstream APIs under `/p/{service}/*`. Workloads and AI agents point their existing HTTP clients or vendor SDKs at Keyden instead of holding API keys directly.
+
+```bash
+# Unmodified SDKs — no custom Keyden wrapper required
+export STRIPE_API_BASE="https://keyden.internal:8400/p/stripe"
+export GITHUB_API_URL="https://keyden.internal:8400/p/github"
+export OPENAI_BASE_URL="https://keyden.internal:8400/p/openai/v1"
+```
+
+## Configuration (`KEYDEN_SERVICES_FILE`)
+
+Point `keyden-server` at a YAML registry file via `KEYDEN_SERVICES_FILE`. When unset, `/p/*` returns `404 Not Found` and existing endpoints continue unaffected.
+
+```yaml services.yaml
+services:
+  - name: stripe
+    upstream: https://api.stripe.com
+    secret_ref: aws-sm/prod/stripe-secret-key
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    approval_wait_secs: 30
+
+  - name: internal-billing
+    upstream: https://billing.internal:8443/api
+    secret_ref: vault/secret/data/billing/basic
+    credential:
+      type: basic
+    approval_wait_secs: 60
+
+  - name: maps
+    upstream: https://maps.example.com
+    secret_ref: aws-sm/prod/maps-key
+    credential:
+      type: query
+      name: api_key
+      template: "{secret}"
+```
+
+<Warning>
+  Keep your services file outside `KEYDEN_POLICY_DIR` (for example `examples/services.yaml` or `/etc/keyden/services.yaml`). `keyden policy lint` and `keyden-server` parse every `*.yaml` inside `KEYDEN_POLICY_DIR` as a policy file.
+</Warning>
+
+## Credential injection types
+
+<Tabs>
+  <Tab title="Header">
+    Injects a secret into any HTTP header using `{secret}` substitution (defaults to `"{secret}"` if `template` is omitted).
+
+    ```yaml
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    ```
+  </Tab>
+  <Tab title="Query parameter">
+    Appends the secret as a URL query parameter. Any caller-supplied query parameter with the same name is stripped first to prevent smuggling.
+
+    ```yaml
+    credential:
+      type: query
+      name: api_key
+      template: "{secret}"
+    ```
+  </Tab>
+  <Tab title="HTTP Basic">
+    Parses a JSON secret `{"username": "...", "password": "..."}`, Base64-encodes `username:password`, and injects `Authorization: Basic ...`.
+
+    ```yaml
+    credential:
+      type: basic
+    ```
+  </Tab>
+</Tabs>
+
+## Request & response security invariants
+
+Every `/p/{service}/*` call enforces strict isolation between the caller and upstream:
+
+1. **Registry validation at startup**: service names must match `[a-zA-Z0-9._-]`; upstream URLs must use `http` or `https`, cannot embed `user:pass@` credentials, and cannot contain query strings or fragments.
+2. **Path canonicalization**: incoming paths are canonicalized via `canonicalize_action_path` before policy matching and upstream dispatch. Raw or encoded traversal (`..`, `.`, `%2e`, `%2f`, `%5c`, `\`, `%00`) fails closed with `400 VALIDATION`.
+3. **Header & query isolation**: Keyden strips `Authorization`, hop-by-hop headers (RFC 9110 §7.6.1), `Host`, `Content-Length`, `Prefer`, `X-Keyden-Receipt`, `X-Keyden-Approval-Id`, and **any caller header or query param colliding with the injected credential**.
+4. **No redirects**: upstream redirects (`3xx`) are never followed by the broker (following a redirect could leak the injected credential to an untrusted host).
+5. **Bounded memory & metrics**: request bodies are capped at **1 MiB**, upstream responses at **4 MiB**, upstream timeout defaults to `30s` (`KEYDEN_PROXY_TIMEOUT_SECS`), and Prometheus path labels collapse `/p/{service}/...` to `/p/{service}` to prevent cardinality explosion.
+6. **Receipt anti-spoofing**: any `X-Keyden-Receipt` header returned by the upstream server is stripped before Keyden signs and attaches its own receipt.
+
+## Inspecting configured services
+
+Administrators can list active service mounts via `GET /admin/v1/services` (requires `X-Admin-Token`). Responses return mount metadata and `secret_ref` names only — never secret material:
+
+```bash
+curl -s http://127.0.0.1:8400/admin/v1/services \
+  -H "X-Admin-Token: $KEYDEN_ADMIN_TOKEN" | jq
+```
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "object": "service",
+      "name": "stripe",
+      "mount": "/p/stripe",
+      "upstream": "https://api.stripe.com:443",
+      "secret_ref": "aws-sm/prod/stripe-secret-key",
+      "credential_type": "header",
+      "approval_wait_secs": 30
+    }
+  ],
+  "has_more": false
+}
+```

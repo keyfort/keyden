@@ -1,0 +1,128 @@
+---
+title: "Action Capability Policy"
+description: "Attenuate one backend credential into per-verb, per-path HTTP capabilities using access.actions."
+icon: "filter"
+---
+
+Most external API keys (Stripe, GitHub PATs, OpenAI, internal admin tokens) are far broader than any single agent or microservice needs. `access.actions` lets you partition one backend secret into fine-grained HTTP capabilities inside git-versioned YAML policy.
+
+## Pattern syntax
+
+Each entry in `access.actions` has the shape:
+
+```text
+<METHOD> <host-glob>[/<path-glob>]
+```
+
+- **`METHOD`**: uppercase HTTP verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) or `*` for any method.
+- **`host-glob`**: exact hostname or `*` wildcard glob (`api.stripe.com`, `*.internal.example.com`, `*`).
+- **`/path-glob`** *(optional)*: glob matched against the canonicalized upstream path (including any service `path_prefix`, excluding query string). If omitted, any path on the matched host satisfies the pattern.
+
+### Examples
+
+| Pattern | Matches | Does not match |
+| --- | --- | --- |
+| `GET api.stripe.com/v1/customers/*` | `GET /v1/customers/cus_123` | `POST /v1/customers/cus_123`, `GET /v1/charges` |
+| `POST api.stripe.com/v1/refunds` | `POST /v1/refunds` | `POST /v1/refunds/re_1/cancel` |
+| `DELETE *` | `DELETE` to any upstream host and path | `GET`, `POST` |
+| `* internal.example.com` | Any method and path on `internal.example.com` | Any other host |
+
+## Real-world capability policy
+
+Because Keyden evaluates `deny` → `require_approval` → `allow` → default-deny, you can carve a single secret into three tiers:
+
+```yaml policies/agents.yaml
+policyVersion: 1
+name: support-agent-capabilities
+rules:
+  # 1. Hard-deny all destructive deletes — even break-glass cannot override deny.
+  - name: deny-destructive-deletes
+    effect: deny
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["aws-sm/prod/stripe-secret-key"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["DELETE *"]
+
+  # 2. Allow read-only customer lookups autonomously.
+  - name: allow-customer-reads
+    effect: allow
+    when:
+      principal:
+        type: agent
+        attributes:
+          team: ["support"]
+    access:
+      secrets: ["aws-sm/prod/stripe-secret-key"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["api.stripe.com"]
+      actions:
+        - "GET api.stripe.com/v1/customers/*"
+        - "GET api.stripe.com/v1/charges/*"
+
+  # 3. Gate refunds on 2-of-2 human approval bound to the exact request body.
+  - name: approve-refunds
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+        attributes:
+          team: ["support"]
+    access:
+      secrets: ["aws-sm/prod/stripe-secret-key"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["api.stripe.com"]
+      actions:
+        - "POST api.stripe.com/v1/refunds"
+      approvers: ["role:finance", "role:lead"]
+      min_approvals: 2
+      ttl: 5m
+      approval_binding: exact_request
+```
+
+<Note>
+  Rules that specify `access.actions` **only** match proxied requests carrying an HTTP action context (`/p/{service}/*` and `/v1/proxy`). Plain `/v1/inject` and `/v1/list` calls have no action context and never match an action-restricted rule.
+</Note>
+
+## Path canonicalization & anti-smuggling
+
+Before any `access.actions` glob runs, Keyden validates and canonicalizes the request path via `canonicalize_action_path`:
+
+- Rejects dot-segments (`.` and `..`), both literal and percent-encoded (`%2e`, `%2E`, `.%2e`).
+- Rejects percent-encoded path separators (`%2f`, `%5c`) and literal backslashes (`\`).
+- Rejects NUL bytes (`%00`), control characters (`<= 0x1F` or `0x7F`), `?`, and `#`.
+- Collapses redundant consecutive slashes (`//` → `/`).
+
+Any request containing traversal or smuggling sequences fails closed with `400 VALIDATION` before policy evaluation and before touching upstream.
+
+## Dry-running action policies
+
+Test action rules locally against your Git policies or remotely against a running broker:
+
+<CodeGroup>
+  ```bash Local CLI
+  keyden policy test \
+    --principal-id agent:support-bot \
+    --principal-type agent \
+    --attr team=support \
+    --secret aws-sm/prod/stripe-secret-key \
+    --delivery proxy \
+    --action "POST api.stripe.com/v1/refunds" \
+    --policy-dir ./policies
+  ```
+
+  ```bash Remote Broker Explain
+  KEYDEN_URL=https://keyden.internal:8400 \
+  KEYDEN_ADMIN_TOKEN=$KEYDEN_ADMIN_TOKEN \
+  keyden explain agent:support-bot aws-sm/prod/stripe-secret-key \
+    --principal-type agent \
+    --attr team=support \
+    --delivery proxy \
+    --action "POST api.stripe.com/v1/refunds"
+  ```
+</CodeGroup>

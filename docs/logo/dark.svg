@@ -1,0 +1,6 @@
+<svg width="132" height="28" viewBox="0 0 132 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="1" y="2" width="24" height="24" rx="6" fill="#7C3AED"/>
+  <path d="M13 7.5L18 10.25V15.75L13 18.5L8 15.75V10.25L13 7.5Z" stroke="#FFFFFF" stroke-width="1.75" stroke-linejoin="round"/>
+  <circle cx="13" cy="13" r="2" fill="#FFFFFF"/>
+  <text x="34" y="19.5" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="16" font-weight="700" letter-spacing="-0.02em">keyden</text>
+</svg>

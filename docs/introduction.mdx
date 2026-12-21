@@ -1,0 +1,67 @@
+---
+title: "Introduction"
+description: "Action-bound credential firewall for workloads and autonomous AI agents."
+icon: "shield-halved"
+---
+
+Keyden is an open-source Rust credential broker that sits between your workloads or AI agents and the external APIs and secret stores they depend on.
+
+Traditional secret managers stop at **secret-level access**: once an agent or service can read `aws-sm/prod/api-key`, it holds the raw credential and can invoke any endpoint the key permits. Keyden moves enforcement to the **action wire**: workloads never hold raw credentials, every outbound API call is evaluated against git-versioned capability policy, sensitive actions pause live on the wire for request-hash-bound human approval, and every authorized call returns a cryptographically signed receipt.
+
+```mermaid
+flowchart LR
+    Agent["Workload / AI Agent\n(mTLS or OIDC JWT)"] -->|1. Raw SDK HTTP call\n/p/service/v1/action| Keyden["Keyden Broker\n(Rust)"]
+    Keyden -->|2. Evaluate policy\nactions + upstreams + quorum| Policy["Git YAML Policy\n(Fail-Closed)"]
+    Keyden -->|3. Optional live pause\nexact_request SHA-256| Approver["Human Quorum\n(M-of-N)"]
+    Keyden -->|4. Fetch secret & inject\nstrip caller auth| Backend["AWS SM / Vault / Static"]
+    Keyden -->|5. Forward upstream| Upstream["Upstream API"]
+    Upstream -->|6. Raw response +\nX-Keyden-Receipt JWS| Agent
+```
+
+## Why teams deploy Keyden
+
+<CardGroup cols={2}>
+  <Card title="Zero-Rewrite Service Aliases" icon="plug" href="/docs/gateway/service-aliases">
+    Point unmodified SDKs and CLIs at `https://keyden.internal/p/{service}` with one environment variable. No custom JSON wrappers and no TLS MITM root CAs.
+  </Card>
+  <Card title="HTTP Capability Attenuation" icon="filter" href="/docs/gateway/actions">
+    Split one backend API key into granular rules: allow `GET` reads, pause `POST` mutations for approval, and hard-deny `DELETE` — with strict path canonicalization.
+  </Card>
+  <Card title="Exact-Request Live Approvals" icon="user-check" href="/docs/gateway/live-approvals">
+    Hold high-risk HTTP calls open on the wire until M-of-N approvers sign off on the exact `sha256(method + host + path + query + body)` — burned after one use.
+  </Card>
+  <Card title="Ed25519 Signed Receipts" icon="file-signature" href="/docs/gateway/receipts">
+    Every proxied call returns `X-Keyden-Receipt`, an offline-verifiable JWS binding principal, policy rule, approvers, request hash, and audit chain hash.
+  </Card>
+</CardGroup>
+
+## Delivery modes
+
+Keyden supports two complementary data-plane modes so you can adopt secretless proxying where possible and audited injection where legacy processes require environment variables:
+
+| Mode | Endpoint | Caller sees raw secret? | Supports `access.actions` & `X-Keyden-Receipt`? | Best for |
+| --- | --- | --- | --- | --- |
+| **Service Gateway** | `ANY /p/{service}/*` | **Never** | Yes (+ live `exact_request` approvals) | AI agents, SDKs, CLIs, external & internal HTTP APIs |
+| **JSON Proxy** | `POST /v1/proxy` | **Never** | Yes | Programmatic callers that need explicit upstream specs |
+| **Audited Inject** | `POST /v1/inject` / `keyden run` | Short-lived in memory | No (secret-level policy only) | Bootstrapping legacy processes & CI jobs via env vars |
+
+## Security guarantees
+
+- **Fail-closed by default**: unmatched requests are always denied; explicit `deny` beats `require_approval`, which beats `allow`.
+- **Single-use, tamper-proof bound approvals**: secret-scoped approval grant JWTs can never bypass `approval_binding: exact_request` rules. Changing a single byte of the request body invalidates the approval hash.
+- **Instant kill switch**: disabling a principal or revoking a secret immediately aborts in-flight paused approvals and rejects subsequent calls before policy evaluation.
+- **Tamper-evident audit chain**: every decision is appended to a SHA-256 hash-chained JSONL log (`keyden audit verify`) with optional real-time export to stdout, rotating files, or HMAC-signed webhooks.
+
+## Next steps
+
+<CardGroup cols={3}>
+  <Card title="Quickstart" icon="rocket" href="/docs/quickstart">
+    Run Keyden locally, proxy your first API call, trigger a live approval, and verify an `X-Keyden-Receipt` in 3 minutes.
+  </Card>
+  <Card title="Policy Language" icon="file-code" href="/docs/policy-language">
+    Learn the exact YAML schema, evaluation order, `actions` globs, and static linter.
+  </Card>
+  <Card title="API Reference" icon="code" href="/docs/api-reference/overview">
+    Explore every data-plane and admin-plane HTTP endpoint with live schemas.
+  </Card>
+</CardGroup>

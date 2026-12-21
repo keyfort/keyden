@@ -194,6 +194,10 @@ enum ReceiptCmd {
         /// (default: $KEYDEN_URL/.well-known/jwks.json)
         #[arg(long)]
         jwks: Option<String>,
+        /// Path to keyden's audit.jsonl — cross-checks the receipt's
+        /// audit.event_hash against the hash-chained log
+        #[arg(long)]
+        audit_log: Option<String>,
         /// Print verified claims as pretty JSON
         #[arg(long)]
         json: bool,
@@ -1597,7 +1601,12 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
 
 async fn cmd_receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Result<()> {
     match cmd {
-        ReceiptCmd::Verify { jws, jwks, json } => {
+        ReceiptCmd::Verify {
+            jws,
+            jwks,
+            audit_log,
+            json,
+        } => {
             let raw_jws = if jws == "-" {
                 use std::io::Read;
                 let mut buf = String::new();
@@ -1684,6 +1693,74 @@ async fn cmd_receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Result<()> {
                     "  audit_hash:   {}",
                     claims["audit"]["event_hash"].as_str().unwrap_or("?")
                 );
+            }
+
+            // ---- Optional audit-chain cross-check ----
+            if let Some(log_path) = audit_log {
+                use std::io::{BufRead, BufReader};
+                let file = std::fs::File::open(&log_path)
+                    .map_err(|e| anyhow::anyhow!("cannot open audit log {log_path}: {e}"))?;
+                let mut events = Vec::new();
+                for (i, line) in BufReader::new(file).lines().enumerate() {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let ev: keyden_core::audit::AuditEvent = serde_json::from_str(&line)
+                        .map_err(|e| anyhow::anyhow!("audit log line {}: {e}", i + 1))?;
+                    events.push(ev);
+                }
+                match keyden_core::audit::verify_chain(&events) {
+                    None => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "audit_chain": "intact",
+                                    "audit_events": events.len(),
+                                })
+                            );
+                        } else {
+                            println!("  audit chain: INTACT ({} events)", events.len());
+                        }
+                    }
+                    Some(bad) => {
+                        return Err(anyhow::anyhow!("audit chain BROKEN at event {}", bad + 1));
+                    }
+                }
+                let want = claims["audit"]["event_hash"].as_str().unwrap_or("");
+                let found = events.iter().find(|e| e.hash.as_deref() == Some(want));
+                match found {
+                    Some(ev) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "audit_event": {
+                                        "event": ev.event,
+                                        "request_id": ev.request_id,
+                                        "principal_id": ev.principal_id,
+                                        "secret_ref": ev.secret_ref,
+                                        "ts": ev.ts,
+                                    }
+                                })
+                            );
+                        } else {
+                            println!(
+                                "  audit event: {} (ts={}, principal={}, secret={})",
+                                ev.event,
+                                ev.ts,
+                                ev.principal_id.as_deref().unwrap_or("?"),
+                                ev.secret_ref.as_deref().unwrap_or("?"),
+                            );
+                        }
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "receipt audit.event_hash not found in audit log — receipt does not match this log"
+                        ));
+                    }
+                }
             }
             Ok(())
         }

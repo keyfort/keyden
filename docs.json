@@ -2,41 +2,135 @@
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
   "name": "Keyden",
-  "description": "Credential governance for the agentic workforce — scoped, expiring secret access without raw credentials.",
+  "description": "Action-bound credential firewall for workloads and autonomous AI agents — zero raw credentials, request-bound live approvals, and Ed25519-signed receipts.",
   "colors": {
-    "primary": "#7c3aed",
-    "light": "#ede9fe",
-    "dark": "#4c1d95"
+    "primary": "#6D28D9",
+    "light": "#A78BFA",
+    "dark": "#4C1D95"
+  },
+  "favicon": "/docs/favicon.svg",
+  "logo": {
+    "light": "/docs/logo/light.svg",
+    "dark": "/docs/logo/dark.svg"
+  },
+  "contextual": {
+    "options": ["copy", "view", "chatgpt", "claude"]
   },
   "navigation": {
-    "groups": [
+    "tabs": [
       {
-        "group": "Get started",
-        "pages": ["README"]
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "docs/introduction",
+              "docs/quickstart",
+              "docs/concepts"
+            ]
+          },
+          {
+            "group": "Action-Bound Gateway",
+            "pages": [
+              "docs/gateway/service-aliases",
+              "docs/gateway/actions",
+              "docs/gateway/live-approvals",
+              "docs/gateway/receipts"
+            ]
+          },
+          {
+            "group": "Identity & Backends",
+            "pages": [
+              "docs/auth/mtls",
+              "docs/auth/oidc",
+              "docs/connectors"
+            ]
+          },
+          {
+            "group": "Policy & Operations",
+            "pages": [
+              "docs/policy-language",
+              "docs/audit-webhooks",
+              "docs/deployment"
+            ]
+          }
+        ]
       },
       {
-        "group": "Reference",
-        "pages": ["API", "POLICY", "ARCHITECTURE", "DESIGN"]
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Conventions",
+            "pages": [
+              "docs/api-reference/overview"
+            ]
+          },
+          {
+            "group": "Data Plane",
+            "pages": [
+              "docs/api-reference/tokens",
+              "docs/api-reference/data-plane",
+              "docs/api-reference/service-gateway",
+              "docs/api-reference/approvals"
+            ]
+          },
+          {
+            "group": "Control Plane",
+            "pages": [
+              "docs/api-reference/admin"
+            ]
+          }
+        ]
       },
       {
-        "group": "Operations",
-        "pages": ["docs/RUNBOOK", "docs/TESTING", "docs/THREAT-MODEL"]
+        "tab": "CLI & SDKs",
+        "groups": [
+          {
+            "group": "Developer Tools",
+            "pages": [
+              "docs/cli",
+              "docs/sdks"
+            ]
+          }
+        ]
       },
       {
-        "group": "Decisions",
-        "pages": [
-          "docs/adr/0001-language-rust",
-          "docs/adr/0008-mtls-first-workload-identity",
-          "docs/adr/0009-broker-backend-identity",
-          "docs/attribute-mapping"
+        "tab": "Architecture & RFCs",
+        "groups": [
+          {
+            "group": "RFCs & ADRs",
+            "pages": [
+              "docs/rfc/0001-action-bound-gateway",
+              "docs/adr/0001-language-rust",
+              "docs/adr/0008-mtls-first-workload-identity",
+              "docs/adr/0009-broker-backend-identity"
+            ]
+          },
+          {
+            "group": "Security & Runbooks",
+            "pages": [
+              "docs/THREAT-MODEL",
+              "docs/RUNBOOK",
+              "docs/TESTING",
+              "docs/attribute-mapping"
+            ]
+          }
         ]
       }
     ]
   },
   "navbar": {
     "links": [
-      { "label": "GitHub", "href": "https://github.com/keyfort/keyden" }
-    ]
+      {
+        "label": "GitHub",
+        "href": "https://github.com/keyfort/keyden"
+      }
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Quickstart",
+      "href": "/docs/quickstart"
+    }
   },
   "footer": {
     "socials": {

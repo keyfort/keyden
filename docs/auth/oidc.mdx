@@ -1,0 +1,91 @@
+---
+title: "OIDC & GitHub Actions"
+description: "Bootstrap short-lived Keyden tokens from GitHub Actions OIDC, Kubernetes ServiceAccounts, or SPIRE."
+icon: "key"
+---
+
+When a workload runs in CI/CD or Kubernetes without an mTLS client certificate, Keyden verifies signed OIDC identity tokens directly against the provider's JWKS and mints a short-lived Ed25519 bearer JWT (default TTL `15m`, configurable via `KEYDEN_TOKEN_TTL_SECS`).
+
+Both bootstrap endpoints (`/v1/token/github` and `/v1/token/oidc`) are **unauthenticated** (the OIDC provider's cryptographic signature is the credential) and rate-limited by source IP.
+
+## GitHub Actions OIDC
+
+1. Pin `KEYDEN_GITHUB_AUDIENCE` on `keyden-server` (for example `KEYDEN_GITHUB_AUDIENCE=keyden`).
+2. Grant `permissions: id-token: write` to the workflow job.
+3. Exchange the workflow OIDC token via `keyden auth github` or `POST /v1/token/github`:
+
+```yaml .github/workflows/deploy.yml
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Keyden
+        env:
+          KEYDEN_URL: https://keyden.internal:8400
+        run: |
+          KEYDEN_TOKEN="$(keyden auth github --audience keyden)"
+          echo "::add-mask::$KEYDEN_TOKEN"
+          echo "KEYDEN_TOKEN=$KEYDEN_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Run deploy with brokered secret
+        env:
+          KEYDEN_URL: https://keyden.internal:8400
+        run: keyden run --secret aws-sm/prod/deploy-key=DEPLOY_KEY -- ./deploy.sh
+```
+
+### Derived principal & attributes
+
+Keyden maps verified GitHub claims to:
+- `principal.id`: `github:<owner>/<repo>`
+- `principal.type`: `workload`
+- `principal.attributes`: `repository`, `repository_owner`, `ref`, `environment`, `workflow_ref`, `event_name`, `actor`, `job_workflow_ref`
+
+Gate deployments in policy on branch, environment, or workflow:
+
+```yaml policies/ci.yaml
+policyVersion: 1
+name: github-deploys
+rules:
+  - name: prod-deploy
+    effect: allow
+    when:
+      principal:
+        type: workload
+        attributes:
+          repository: ["myorg/payments"]
+          environment: ["production"]
+          event_name: ["push", "workflow_dispatch"]
+    access:
+      secrets: ["aws-sm/prod/deploy-*"]
+      operations: ["read"]
+      delivery: ["inject", "proxy"]
+```
+
+## Generic OIDC & Kubernetes ServiceAccounts
+
+Configure one or more trusted OIDC issuers on `keyden-server` using `KEYDEN_OIDC_ISSUERS` (JSON array):
+
+```bash
+export KEYDEN_OIDC_ISSUERS='[
+  {
+    "issuer": "https://kubernetes.default.svc.cluster.local",
+    "jwks_url": "https://kubernetes.default.svc.cluster.local/openid/v1/jwks",
+    "audience": "keyden"
+  }
+]'
+```
+
+Pods exchange their projected ServiceAccount token (`POST /v1/token/oidc`):
+
+```bash
+SA_TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+curl -s -X POST https://keyden.internal:8400/v1/token/oidc \
+  -H "Content-Type: application/json" \
+  -d "{\"token\":\"$SA_TOKEN\",\"issuer\":\"https://kubernetes.default.svc.cluster.local\"}"
+```
+
+Kubernetes tokens carrying the `kubernetes.io` claim map to `principal.id = k8s:<namespace>/<serviceaccount>` with `namespace` and `service_account` attributes populated automatically. Non-Kubernetes OIDC issuers map to `oidc:<sub>`.
