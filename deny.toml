@@ -6,7 +6,14 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = []
+# rsa: dev-dependency only (JWT test fixtures in oidc.rs/github.rs); Marvin
+#   timing sidechannel does not affect test-only key generation.
+# rustls-pemfile: unmaintained but stable PEM parser; no maintained drop-in
+#   (rustls-pki-types pem feature) covers all our key types yet.
+ignore = [
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2025-0134",
+]
 
 [licenses]
 allow = [

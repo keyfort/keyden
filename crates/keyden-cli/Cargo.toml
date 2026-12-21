@@ -12,10 +12,10 @@ name = "keyden"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../keyden-types" }
-keyden-core = { path = "../keyden-core" }
-keyden-connectors = { path = "../keyden-connectors" }
-keyden-pki = { path = "../keyden-pki" }
+keyden-types = { path = "../keyden-types", version = "0.1.0" }
+keyden-core = { path = "../keyden-core", version = "0.1.0" }
+keyden-connectors = { path = "../keyden-connectors", version = "0.1.0" }
+keyden-pki = { path = "../keyden-pki", version = "0.1.0" }
 clap.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

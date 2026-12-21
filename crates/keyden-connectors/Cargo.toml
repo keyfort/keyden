@@ -8,7 +8,7 @@ publish.workspace = true
 description = "Secret backend connectors for Keyden"
 
 [dependencies]
-keyden-types = { path = "../keyden-types" }
+keyden-types = { path = "../keyden-types", version = "0.1.0" }
 async-trait.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }

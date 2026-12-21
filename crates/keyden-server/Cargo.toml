@@ -12,9 +12,9 @@ name = "keyden-server"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../keyden-types" }
-keyden-core = { path = "../keyden-core" }
-keyden-connectors = { path = "../keyden-connectors" }
+keyden-types = { path = "../keyden-types", version = "0.1.0" }
+keyden-core = { path = "../keyden-core", version = "0.1.0" }
+keyden-connectors = { path = "../keyden-connectors", version = "0.1.0" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true

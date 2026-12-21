@@ -34,7 +34,7 @@ tokio-rustls = "0.26"
 rustls-pemfile = "2"
 x509-parser = "0.16"
 jsonwebtoken = "9"
-ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "alloc", "rand_core"] }
 base64 = "0.22"
 rand = "0.8"
 rustls-pki-types = "1"

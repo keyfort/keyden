@@ -122,7 +122,9 @@ impl TokenIssuer {
                 Self::from_pkcs8_pem(&pem, false)
             }
             _ => {
-                let signing = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+                let mut seed = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+                let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
                 let doc = ed25519_dalek::pkcs8::EncodePrivateKey::to_pkcs8_der(&signing)
                     .map_err(|e| TokenError::Key(e.to_string()))?;
                 let mut issuer = Self::from_pkcs8_der(doc.as_bytes(), true)?;

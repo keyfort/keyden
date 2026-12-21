@@ -8,7 +8,7 @@ publish.workspace = true
 description = "Keyden core — policy engine, audit chain, delivery logic"
 
 [dependencies]
-keyden-types = { path = "../keyden-types" }
+keyden-types = { path = "../keyden-types", version = "0.1.0" }
 serde.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true
@@ -31,7 +31,7 @@ async-trait.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 uuid.workspace = true
-keyden-pki = { path = "../keyden-pki" }
+keyden-pki = { path = "../keyden-pki", version = "0.1.0" }
 rcgen.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
