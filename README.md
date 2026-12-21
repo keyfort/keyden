@@ -18,7 +18,7 @@ admin (including us) can ever reconstruct them.
 
 ## Status
 
-Pre-alpha, sprint 11. Currently implemented:
+Pre-alpha, v0.1.0-rc. Currently implemented:
 
 - `keyden` CLI: `whoami`, `get`, `list`, `request`, `approvals`,
   `approve`, `deny`, `run` (inject secrets as env vars for a command),
@@ -30,8 +30,9 @@ Pre-alpha, sprint 11. Currently implemented:
   `--url`/`KEYDEN_URL` with bearer JWT or mTLS client certs
 - `keyden-server`: `/healthz`, `/readyz`, `/metrics`, `/v1/whoami`,
   `/v1/token` + JWKS, `/v1/token/github` (Actions OIDC exchange),
-  `/v1/inject`, `/v1/list`, `/v1/proxy`, `/v1/approvals` (+`/use`),
-  `/admin/v1/approvals`, `/v1/policy/status`
+  `/v1/token/oidc` (generic OIDC issuers — K8s SA tokens →
+  `k8s:<ns>/<sa>` principals), `/v1/inject`, `/v1/list`, `/v1/proxy`,
+  `/v1/approvals` (+`/use`), `/admin/v1/approvals`, `/v1/policy/status`
 - Admin plane (API.md §3): `/admin/v1/explain` (per-rule decision
   trace), `/admin/v1/audit` + `/audit/verify`, `/admin/v1/policies`
   (+`/reload`, `/lint`), `/admin/v1/connectors` (health probes),
@@ -52,14 +53,21 @@ Pre-alpha, sprint 11. Currently implemented:
   HMAC-SHA256 `X-Broker-Signature`, exponential-backoff retries,
   admin CRUD + test endpoint, `keyden webhook` CLI
 - Audit primitives: hash-chained JSONL event log with tamper-evidence
-  verification
+  verification + near-real-time export sinks (`KEYDEN_AUDIT_EXPORT`:
+  stdout / rotating file / HMAC-signed webhook, at-least-once with
+  dead-letter replay)
+- Scheduled secret rotation: `KEYDEN_ROTATION_JOBS` with per-secret
+  in-flight locks, audited as `secret.rotate`
 - Connectors: `static/` (dev), `aws-sm/`, `vault/` (feature-gated)
+- SDKs: Rust (`keyden-sdk`) + TypeScript (`sdks/typescript`, zero-dep)
+- Packaging: `Dockerfile` (multi-stage, non-root), Helm chart
+  (`deploy/helm/keyden`), Prometheus alerts (`deploy/prometheus/`),
+  integration stack (`deploy/docker-compose.test.yml` + `scripts/itest.sh`)
 
-Coming in sprints 11–12: GCP SM connector, principal enrollment
-registry (v1 agents list is audit-derived), v0.1.0 launch.
-Packaging: `Dockerfile` (multi-stage, non-root) +
-`deploy/helm/keyden` chart — both unverified locally (no docker/helm
-on this machine); release build itself passes.
+Coming next: GCP SM connector, principal enrollment registry (v1
+agents list is audit-derived), docs site polish. The Dockerfile and
+Helm chart are unverified locally (no docker/helm on this machine);
+the release build itself passes.
 
 ## GitHub Actions
 
@@ -117,10 +125,16 @@ crates/
   keyden-cli/          # `keyden` CLI
   keyden-server/       # `keyden-server` daemon
   keyden-sdk/          # Rust SDK
+sdks/
+  typescript/          # TypeScript SDK (zero-dep, fetch-based)
 docs/
   adr/                # architecture decision records
   rfc/                # spec-change proposals
+  RUNBOOK.md          # ops runbook tied to Prometheus alerts
+  TESTING.md          # unit / live / integration / load tests
+  THREAT-MODEL.md     # threat model
 policies/             # example policies
+deploy/               # helm chart, compose test stack, prometheus alerts
 ```
 
 ## Development rules (non-negotiable)

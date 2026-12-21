@@ -1,0 +1,46 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Keyden",
+  "description": "Credential governance for the agentic workforce — scoped, expiring secret access without raw credentials.",
+  "colors": {
+    "primary": "#7c3aed",
+    "light": "#ede9fe",
+    "dark": "#4c1d95"
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": ["README"]
+      },
+      {
+        "group": "Reference",
+        "pages": ["API", "POLICY", "ARCHITECTURE", "DESIGN"]
+      },
+      {
+        "group": "Operations",
+        "pages": ["docs/RUNBOOK", "docs/TESTING", "docs/THREAT-MODEL"]
+      },
+      {
+        "group": "Decisions",
+        "pages": [
+          "docs/adr/0001-language-rust",
+          "docs/adr/0008-mtls-first-workload-identity",
+          "docs/adr/0009-broker-backend-identity",
+          "docs/attribute-mapping"
+        ]
+      }
+    ]
+  },
+  "navbar": {
+    "links": [
+      { "label": "GitHub", "href": "https://github.com/keyfort/keyden" }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/keyfort/keyden"
+    }
+  }
+}
