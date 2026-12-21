@@ -2,7 +2,7 @@
 title: "Threat Model"
 sidebarTitle: "Threat Model"
 description: "Assets, trust boundaries, attack vectors, and mitigations for the Keyden credential broker."
-icon: "shield-alert"
+icon: "shield-ban"
 ---
 
 **Status**: Living document — update every release.

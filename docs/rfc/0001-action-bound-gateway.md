@@ -1,8 +1,8 @@
 ---
 title: "RFC-0001: Action-Bound Credential Firewall"
-sidebarTitle: "RFC-0001: Action-Bound Gateway"
+sidebarTitle: "RFC-0001: Gateway"
 description: "Zero-rewrite /p/{service}/* aliases, HTTP capability attenuation, live request-hash-bound approvals, and Ed25519 signed receipts."
-icon: "file-check-2"
+icon: "file-text"
 ---
 
 - **Status**: Implemented

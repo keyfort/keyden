@@ -93,10 +93,22 @@ html {
   font-weight: 600;
 }
 
-/* Frosted sticky navbar with hairline Docket divider */
+/* Frosted sticky navbar + clean search/assistant separation */
 [data-layout-item="navbar"] {
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+}
+
+[data-layout-item="assistant-search"] {
+  gap: 0.5rem;
+}
+
+[data-layout-item="search-entry"] {
+  min-width: 0;
+}
+
+[data-layout-item="assistant-entry"] {
+  flex-shrink: 0;
 }
 
 /* Monospace discipline: JetBrains Mono with ligatures off for unambiguous security operators */

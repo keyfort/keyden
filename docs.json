@@ -40,9 +40,6 @@
       }
     }
   },
-  "search": {
-    "prompt": "Search Keyden docs, APIs, policies..."
-  },
   "interaction": {
     "drilldown": true
   },
@@ -85,7 +82,7 @@
           },
           {
             "group": "Identity & Backends",
-            "icon": "fingerprint",
+            "icon": "key-round",
             "pages": [
               "docs/auth/mtls",
               "docs/auth/oidc",
@@ -109,7 +106,7 @@
         "groups": [
           {
             "group": "Conventions",
-            "icon": "book-marked",
+            "icon": "bookmark",
             "pages": [
               "docs/api-reference/overview"
             ]
@@ -163,7 +160,7 @@
           },
           {
             "group": "Security & Runbooks",
-            "icon": "shield-alert",
+            "icon": "shield-ban",
             "pages": [
               "docs/THREAT-MODEL",
               "docs/RUNBOOK",
