@@ -1,0 +1,35 @@
+# Example service alias registry for KEYDEN_SERVICES_FILE.
+# Point unmodified SDKs/CLIs at https://<keyden>/p/<name> so the broker
+# enforces action-level policy (`access.actions`), request-bound live
+# approvals (`approval_binding: exact_request`), credential injection,
+# and Ed25519-signed action receipts (`X-Keyden-Receipt`).
+#
+# See docs/rfc/0001-action-bound-gateway.md for the full design.
+
+services:
+  - name: stripe
+    upstream: https://api.stripe.com
+    secret_ref: aws-sm/prod/stripe-secret-key
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    approval_wait_secs: 30
+
+  - name: github
+    upstream: https://api.github.com
+    secret_ref: aws-sm/prod/github-pat
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    approval_wait_secs: 30
+
+  - name: openai
+    upstream: https://api.openai.com
+    secret_ref: aws-sm/prod/openai-api-key
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    approval_wait_secs: 30

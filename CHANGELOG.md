@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Action-Bound Credential Firewall (RFC-0001, issues #23–#27):
+  - `/p/{service}/{*path}` zero-rewrite service aliases
+    (`KEYDEN_SERVICES_FILE`): unmodified SDKs route through Keyden
+    with one base-URL env var; caller auth/credential-colliding
+    headers stripped, backend credential injected broker-side
+  - `access.actions` per-action capability attenuation
+    (`"METHOD host/path-glob"`) + `approval_binding: exact_request`
+    — approvals bound to `sha256(method+host+path+query+body)`,
+    single-use, replayable via `X-Keyden-Approval-Id`
+  - Live pause-and-approve on the wire: `Prefer: wait=N` holds the
+    HTTP call until quorum, deny, or timeout (bounded by
+    `KEYDEN_MAX_CONCURRENT_APPROVAL_WAITS`, default 64)
+  - `X-Keyden-Receipt` Ed25519-signed action receipts on every
+    authorized proxied call; `keyden receipt verify` validates
+    offline against JWKS
+  - `keyden policy test|explain --action` for action-aware dry runs
+  - Secret-scoped approval grants can no longer bypass
+    `exact_request` rules (break-glass excepted); bound approvals
+    cannot be exchanged for reusable grants via `/v1/approvals/{id}/use`
+  - `GET /admin/v1/services` service-alias listing (metadata only)
+
 ## [0.1.0] - 2026-12-21
 
 First public release.

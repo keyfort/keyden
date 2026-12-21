@@ -136,6 +136,9 @@ enum Command {
         /// Delivery mode: inject|proxy
         #[arg(long)]
         delivery: Option<String>,
+        /// HTTP action for capability rules, e.g. "POST api.stripe.com/v1/refunds"
+        #[arg(long)]
+        action: Option<String>,
     },
     /// Mint a dual-approved, time-boxed break-glass grant
     /// (admin token required; API.md §10)
@@ -176,6 +179,25 @@ enum Command {
     /// Principal kill-switch management (admin token required)
     #[command(subcommand)]
     Principal(PrincipalCmd),
+    /// Signed action receipt verification (`X-Keyden-Receipt`)
+    #[command(subcommand)]
+    Receipt(ReceiptCmd),
+}
+
+#[derive(Subcommand)]
+enum ReceiptCmd {
+    /// Verify an `X-Keyden-Receipt` JWS offline against a Keyden JWKS file or URL
+    Verify {
+        /// Compact JWS string, `@path/to/file`, or `-` for stdin
+        jws: String,
+        /// Path to a saved JWKS JSON file or an http(s) JWKS URL
+        /// (default: $KEYDEN_URL/.well-known/jwks.json)
+        #[arg(long)]
+        jwks: Option<String>,
+        /// Print verified claims as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -300,32 +322,38 @@ enum PolicyCmd {
         dir: Option<PathBuf>,
     },
     /// Dry-run policy evaluation for a principal + secret
-    Test {
-        #[arg(long)]
-        principal_id: String,
-        #[arg(long, default_value = "workload")]
-        principal_type: String,
-        /// Attribute as key=value (repeatable)
-        #[arg(long = "attr")]
-        attrs: Vec<String>,
-        /// Secret ref to test
-        #[arg(long)]
-        secret: String,
-        /// Operation: read|list|write|rotate
-        #[arg(long, default_value = "read")]
-        op: String,
-        /// Delivery mode: inject|proxy (omit for list/non-delivery ops)
-        #[arg(long)]
-        delivery: Option<String>,
-        /// Simulate request time (RFC3339, e.g. 2026-01-05T10:00:00Z) for when.time rules
-        #[arg(long)]
-        at: Option<String>,
-        /// Simulate client IP for when.source_cidr rules
-        #[arg(long)]
-        source_ip: Option<String>,
-        /// Policy directory
-        dir: Option<PathBuf>,
-    },
+    Test(Box<PolicyTestArgs>),
+}
+
+#[derive(clap::Args)]
+struct PolicyTestArgs {
+    #[arg(long)]
+    principal_id: String,
+    #[arg(long, default_value = "workload")]
+    principal_type: String,
+    /// Attribute as key=value (repeatable)
+    #[arg(long = "attr")]
+    attrs: Vec<String>,
+    /// Secret ref to test
+    #[arg(long)]
+    secret: String,
+    /// Operation: read|list|write|rotate
+    #[arg(long, default_value = "read")]
+    op: String,
+    /// Delivery mode: inject|proxy (omit for list/non-delivery ops)
+    #[arg(long)]
+    delivery: Option<String>,
+    /// HTTP action for capability rules, e.g. "POST api.stripe.com/v1/refunds"
+    #[arg(long)]
+    action: Option<String>,
+    /// Simulate request time (RFC3339, e.g. 2026-01-05T10:00:00Z) for when.time rules
+    #[arg(long)]
+    at: Option<String>,
+    /// Simulate client IP for when.source_cidr rules
+    #[arg(long)]
+    source_ip: Option<String>,
+    /// Policy directory
+    dir: Option<PathBuf>,
 }
 
 fn policy_dir(cli_dir: Option<PathBuf>, explicit: Option<PathBuf>) -> PathBuf {
@@ -379,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
             attrs,
             op,
             delivery,
+            action,
         } => {
             cmd_explain(
                 cli.url.as_deref(),
@@ -388,6 +417,7 @@ async fn main() -> anyhow::Result<()> {
                 &attrs,
                 &op,
                 delivery.as_deref(),
+                action.as_deref(),
             )
             .await
         }
@@ -415,6 +445,7 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Command::Principal(p) => cmd_principal(cli.url.as_deref(), p).await,
+        Command::Receipt(r) => cmd_receipt(cli.url.as_deref(), r).await,
         Command::Revoke {
             value,
             target_type,
@@ -772,13 +803,27 @@ async fn cmd_approvals(
         return Ok(());
     }
     for a in data {
+        let binding = a["approval_binding"].as_str().unwrap_or("secret");
         println!(
-            "{}  {:<10} {:<40} requester={}",
+            "{}  {:<10} {:<13} {:<36} requester={}",
             a["id"].as_str().unwrap_or("?"),
             a["status"].as_str().unwrap_or("?"),
+            binding,
             a["secret_ref"].as_str().unwrap_or("?"),
             a["requester"]["id"].as_str().unwrap_or("?"),
         );
+        if let Some(br) = a.get("bound_request").filter(|v| v.is_object()) {
+            let method = br["method"].as_str().unwrap_or("?");
+            let host = br["host"].as_str().unwrap_or("?");
+            let path = br["path"].as_str().unwrap_or("?");
+            let body_sha = br["body_sha256"].as_str().unwrap_or("?");
+            let short_body = &body_sha[..body_sha.len().min(12)];
+            println!("    action: {method} {host}{path}  body_sha256={short_body}…");
+            if let Some(rh) = a["request_hash"].as_str() {
+                let short_rh = &rh[..rh.len().min(16)];
+                println!("    request_hash: {short_rh}… (single-use)");
+            }
+        }
         if let Some(j) = a["justification"].as_str() {
             println!("    {}", j);
         }
@@ -811,6 +856,10 @@ async fn cmd_decision(
     );
     if resp["grant_token"].is_string() {
         println!("grant issued — the requester collects it via GET /v1/approvals/{id} or POST /v1/approvals/{id}/use");
+    } else if resp["approval_binding"].as_str() == Some("exact_request")
+        && resp["status"].as_str() == Some("approved")
+    {
+        println!("bound single-use approval granted — any waiting /p/{{service}} request resumes immediately, or replay with X-Keyden-Approval-Id: {id}");
     }
     Ok(())
 }
@@ -1235,6 +1284,7 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_explain(
     url: Option<&str>,
     principal_id: &str,
@@ -1243,6 +1293,7 @@ async fn cmd_explain(
     attrs: &[String],
     op: &str,
     delivery: Option<&str>,
+    action: Option<&str>,
 ) -> anyhow::Result<()> {
     let base = require_url(url)?;
     let client = BrokerClient::new(base)?;
@@ -1263,6 +1314,9 @@ async fn cmd_explain(
     });
     if let Some(d) = delivery {
         body["delivery_mode"] = serde_json::json!(d);
+    }
+    if let Some(act) = action {
+        body["action"] = serde_json::json!(act);
     }
     let resp = client.post("/admin/v1/explain", body).await?;
     let d = &resp["decision"];
@@ -1455,17 +1509,19 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        PolicyCmd::Test {
-            principal_id,
-            principal_type,
-            attrs,
-            secret,
-            op,
-            delivery,
-            at,
-            source_ip,
-            dir,
-        } => {
+        PolicyCmd::Test(args) => {
+            let PolicyTestArgs {
+                principal_id,
+                principal_type,
+                attrs,
+                secret,
+                op,
+                delivery,
+                action,
+                at,
+                source_ip,
+                dir,
+            } = *args;
             let d = policy_dir(global_dir, dir);
             let files = policy::load_policies(&d).map_err(|e| anyhow::anyhow!("{}", e))?;
             let errors = policy::lint(&files);
@@ -1516,14 +1572,16 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
                 .map(|s| s.parse::<std::net::IpAddr>())
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("--source-ip invalid: {e}"))?;
-            let decision = policy::evaluate(
-                &files,
-                &principal,
-                &secret_ref,
-                operation,
-                delivery,
-                &policy::EvalContext::at(timestamp, source_ip),
-            );
+            let parsed_action = match action.as_deref() {
+                Some(raw) => Some(policy::parse_action(raw).ok_or_else(|| {
+                    anyhow::anyhow!("--action must look like 'METHOD host/path', got '{raw}'")
+                })?),
+                None => None,
+            };
+            let mut eval = policy::EvalContext::at(timestamp, source_ip);
+            eval.action = parsed_action;
+            let decision =
+                policy::evaluate(&files, &principal, &secret_ref, operation, delivery, &eval);
             println!("decision:      {:?}", decision.kind);
             println!("reason:        {}", decision.reason);
             if let Some(r) = &decision.matched_rule {
@@ -1531,6 +1589,101 @@ fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {
             }
             if let Some(f) = &decision.policy_file {
                 println!("policy_file:   {}", f);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Result<()> {
+    match cmd {
+        ReceiptCmd::Verify { jws, jwks, json } => {
+            let raw_jws = if jws == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else if let Some(path) = jws.strip_prefix('@') {
+                std::fs::read_to_string(path)?
+            } else {
+                jws
+            };
+            let raw_jws = raw_jws.trim();
+
+            let jwks_doc: serde_json::Value = match jwks {
+                Some(ref src) if src.starts_with("http://") || src.starts_with("https://") => {
+                    reqwest::Client::new()
+                        .get(src)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?
+                }
+                Some(ref path) => {
+                    let text = std::fs::read_to_string(path)?;
+                    serde_json::from_str(&text)?
+                }
+                None => {
+                    let base = require_url(url)?;
+                    let client = BrokerClient::new(base)?;
+                    client.get("/.well-known/jwks.json").await?
+                }
+            };
+
+            let claims = keyden_core::token::verify_receipt_with_jwks(raw_jws, &jwks_doc)
+                .map_err(|e| anyhow::anyhow!("receipt verification failed: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&claims)?);
+            } else {
+                println!("VALID keyden-action-v1 receipt");
+                println!(
+                    "  principal:    {} ({})",
+                    claims["principal"]["id"].as_str().unwrap_or("?"),
+                    claims["principal"]["type"].as_str().unwrap_or("?"),
+                );
+                if let Some(svc) = claims["service"].as_str() {
+                    println!("  service:      {svc}");
+                }
+                println!(
+                    "  secret_ref:   {}",
+                    claims["secret_ref"].as_str().unwrap_or("?")
+                );
+                println!(
+                    "  request:      {} {}",
+                    claims["request"]["method"].as_str().unwrap_or("?"),
+                    claims["request"]["upstream"].as_str().unwrap_or("?"),
+                );
+                println!(
+                    "  request_hash: {}",
+                    claims["request"]["request_hash"].as_str().unwrap_or("?")
+                );
+                println!(
+                    "  decision:     {} (rule={})",
+                    claims["policy"]["decision"].as_str().unwrap_or("?"),
+                    claims["policy"]["matched_rule"].as_str().unwrap_or("-"),
+                );
+                if let Some(approvals) = claims["approvals"].as_array() {
+                    if !approvals.is_empty() {
+                        for a in approvals {
+                            let id = a["approval_id"].as_str().unwrap_or("?");
+                            let who: Vec<&str> = a["approver_ids"]
+                                .as_array()
+                                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                                .unwrap_or_default();
+                            println!("  approval:     {id} approved_by=[{}]", who.join(", "));
+                        }
+                    }
+                }
+                println!(
+                    "  upstream:     HTTP {} ({}ms)",
+                    claims["upstream"]["status"].as_u64().unwrap_or(0),
+                    claims["latency_ms"].as_u64().unwrap_or(0),
+                );
+                println!(
+                    "  audit_hash:   {}",
+                    claims["audit"]["event_hash"].as_str().unwrap_or("?")
+                );
             }
             Ok(())
         }
