@@ -5,6 +5,7 @@
 //! Data plane: `/v1/inject`, `/v1/list`, `/v1/proxy`, approvals
 //! (`/v1/approvals`, `/admin/v1/approvals`).
 
+mod admin_api;
 mod approvals_api;
 mod proxy;
 mod webhooks;
@@ -25,12 +26,12 @@ use keyden_core::{
     audit_log::AuditLog,
     identity, policy,
     policy::{Delivery, EvalContext},
-    token::{GrantScope, TokenIssuer},
+    token::{GrantKind, GrantScope, TokenIssuer},
 };
-use keyden_types::{Operation, Principal, RequestContext, SecretRef};
+use keyden_types::{Operation, Principal, PrincipalType, RequestContext, SecretRef};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -61,6 +62,7 @@ struct Config {
     /// JWKS endpoint for verifying GitHub OIDC tokens.
     github_jwks_url: String,
     webhooks_file: PathBuf,
+    disabled_file: PathBuf,
 }
 
 impl Config {
@@ -99,6 +101,8 @@ impl Config {
                 .unwrap_or_else(|| keyden_core::github::GITHUB_OIDC_JWKS_URL.to_string()),
             webhooks_file: path("KEYDEN_WEBHOOKS_FILE")
                 .unwrap_or_else(|| PathBuf::from("webhooks.json")),
+            disabled_file: path("KEYDEN_DISABLED_FILE")
+                .unwrap_or_else(|| PathBuf::from("disabled.json")),
         })
     }
 
@@ -109,7 +113,8 @@ impl Config {
 
 struct AppState {
     config: Config,
-    policies: Vec<policy::PolicyFile>,
+    /// Hot-reloadable via `POST /admin/v1/policies/reload`.
+    policies: std::sync::RwLock<Vec<policy::PolicyFile>>,
     audit: Mutex<AuditLog>,
     tokens: TokenIssuer,
     connectors: ConnectorRegistry,
@@ -124,6 +129,8 @@ struct AppState {
     github_jwks: Mutex<Option<(SystemTime, serde_json::Value)>>,
     /// Registered webhook endpoints (API.md §4).
     webhooks: Mutex<keyden_core::webhooks::WebhookStore>,
+    /// Disabled principal ids — the kill switch (API.md §3).
+    disabled: Mutex<admin_api::DisabledStore>,
 }
 
 // ---------- Rate limiting (API.md §9) ----------
@@ -532,12 +539,15 @@ async fn main() -> anyhow::Result<()> {
             )
         })?;
     tracing::info!("webhooks: {}", config.webhooks_file.display());
+    let disabled = admin_api::DisabledStore::load(&config.disabled_file)
+        .map_err(|e| anyhow::anyhow!("cannot load disabled principals: {e}"))?;
+    tracing::info!("disabled principals: {}", config.disabled_file.display());
     let proxy_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let state = Arc::new(AppState {
         config: config.clone(),
-        policies,
+        policies: std::sync::RwLock::new(policies),
         audit: Mutex::new(audit),
         tokens,
         connectors,
@@ -547,6 +557,7 @@ async fn main() -> anyhow::Result<()> {
         proxy_client,
         github_jwks: Mutex::new(None),
         webhooks: Mutex::new(webhooks),
+        disabled: Mutex::new(disabled),
     });
 
     let app = Router::new()
@@ -554,6 +565,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/policy/status", get(policy_status))
+        .route("/admin/v1/explain", axum::routing::post(explain_access))
         .route("/v1/whoami", get(whoami))
         .route("/v1/token", axum::routing::post(issue_token))
         .route("/v1/token/github", axum::routing::post(issue_github_token))
@@ -589,6 +601,35 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/admin/v1/webhooks/{id}/test",
             axum::routing::post(webhooks::test_webhook),
+        )
+        // ---- Admin plane (API.md §3) ----
+        .route("/admin/v1/audit", get(admin_api::list_audit))
+        .route("/admin/v1/audit/verify", get(admin_api::verify_audit))
+        .route("/admin/v1/policies", get(admin_api::list_policies))
+        .route(
+            "/admin/v1/policies/reload",
+            axum::routing::post(admin_api::reload_policies),
+        )
+        .route(
+            "/admin/v1/policies/lint",
+            axum::routing::post(admin_api::lint_policy),
+        )
+        .route("/admin/v1/connectors", get(admin_api::list_connectors))
+        .route(
+            "/admin/v1/principals/disabled",
+            get(admin_api::list_disabled),
+        )
+        .route(
+            "/admin/v1/principals/{id}/disable",
+            axum::routing::post(admin_api::disable_principal),
+        )
+        .route(
+            "/admin/v1/principals/{id}/enable",
+            axum::routing::post(admin_api::enable_principal),
+        )
+        .route(
+            "/admin/v1/breakglass",
+            axum::routing::post(admin_api::breakglass),
         )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -950,7 +991,7 @@ async fn healthz() -> &'static str {
 async fn readyz(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ready",
-        "policies": state.policies.len(),
+        "policies": state.policies.read().unwrap().len(),
         "audit_log": state.config.audit_log.display().to_string(),
         "mtls": state.config.tls_enabled(),
     }))
@@ -974,6 +1015,7 @@ async fn issue_token(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let principal = &ctx.principal;
+    ensure_principal_active(&state, &ctx, None).await?;
 
     // Optional idempotent replay — token issuance is a POST mutation.
     if let Some(key) = headers
@@ -1160,16 +1202,143 @@ async fn issue_github_token(
     }
 }
 
+// ---------- Admin: policy explain ----------
+
+#[derive(Deserialize)]
+struct ExplainRequest {
+    principal_id: String,
+    #[serde(default = "default_workload")]
+    principal_type: PrincipalType,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
+    secret_ref: String,
+    #[serde(default = "default_read_op")]
+    operation: String,
+    delivery_mode: Option<String>,
+}
+
+fn default_workload() -> PrincipalType {
+    PrincipalType::Workload
+}
+fn default_read_op() -> String {
+    "read".to_string()
+}
+
+/// POST /admin/v1/explain — dry-run policy evaluation with a full
+/// per-rule trace (API.md §3: "why was this denied?"). The principal
+/// is synthetic — callers describe the identity they want to test.
+async fn explain_access(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    headers: HeaderMap,
+    Json(body): Json<ExplainRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+
+    let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            e.to_string(),
+        )
+    })?;
+    let operation = Operation::parse(&body.operation).ok_or_else(|| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            format!("unknown operation '{}'", body.operation),
+        )
+    })?;
+    let delivery = match body.delivery_mode.as_deref() {
+        Some(m) => Some(Delivery::parse(m).ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                format!("unknown delivery mode '{m}'"),
+            )
+        })?),
+        None => None,
+    };
+    let principal = Principal {
+        id: body.principal_id.clone(),
+        principal_type: body.principal_type,
+        attributes: body.attributes.clone(),
+    };
+    let eval = EvalContext {
+        source_ip: ctx.source_ip,
+        timestamp: ctx.timestamp,
+    };
+    let (decision, trace) = {
+        let policies = state.policies.read().unwrap();
+        policy::explain(
+            &policies,
+            &principal,
+            &secret_ref,
+            operation,
+            delivery,
+            &eval,
+        )
+    };
+
+    let mut event = AuditEvent::new("policy.explain");
+    event.request_id = Some(ctx.request_id.clone());
+    event.principal_id = Some(ctx.principal.id.clone());
+    event
+        .extra
+        .insert("explain_principal".into(), principal.id.clone());
+    event
+        .extra
+        .insert("secret_ref".into(), secret_ref.as_full());
+    event
+        .extra
+        .insert("decision".into(), format!("{:?}", decision.kind));
+    let _ = state.audit.lock().await.append(event);
+
+    fn kind_str(k: &policy::DecisionKind) -> &'static str {
+        use policy::DecisionKind::*;
+        match k {
+            Allow => "ALLOW",
+            Deny => "DENY",
+            RequireApproval => "REQUIRE_APPROVAL",
+        }
+    }
+    Ok(Json(json!({
+        "object": "policy_explain",
+        "principal": {
+            "id": principal.id,
+            "type": serde_json::to_value(principal.principal_type)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            "attributes": principal.attributes,
+        },
+        "secret_ref": secret_ref.as_full(),
+        "operation": operation.as_str(),
+        "delivery_mode": delivery.map(|d| d.as_str()),
+        "decision": {
+            "kind": kind_str(&decision.kind),
+            "reason": decision.reason,
+            "matched_rule": decision.matched_rule,
+            "policy_file": decision.policy_file,
+        },
+        "rules": trace,
+    })))
+}
+
 async fn metrics() -> &'static str {
     // Sprint 9+: real Prometheus exposition.
     "# keyden placeholder metrics\n"
 }
 
 async fn policy_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let policies = state.policies.read().unwrap();
     Json(json!({
         "policy_dir": state.config.policy_dir.display().to_string(),
-        "files_loaded": state.policies.len(),
-        "file_names": state.policies.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+        "files_loaded": policies.len(),
+        "file_names": policies.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
     }))
 }
 
@@ -1238,6 +1407,40 @@ fn api_error(
     message: impl Into<String>,
 ) -> ApiError {
     ApiError::new(request_id, status, code, message)
+}
+
+/// Kill-switch check (API.md §3 `principals/{id}/disable`): a disabled
+/// principal is denied before policy evaluation. Denies are audited
+/// and fire the `access.denied` webhook exactly like policy denies.
+pub(crate) async fn ensure_principal_active(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    secret_ref: Option<&SecretRef>,
+) -> Result<(), ApiError> {
+    if !state.disabled.lock().await.contains(&ctx.principal.id) {
+        return Ok(());
+    }
+    let reason = format!("principal '{}' is disabled", ctx.principal.id);
+    match secret_ref {
+        Some(r) => {
+            let decision = policy::Decision::deny(reason.clone());
+            audit_decision(state, ctx, "access.denied", r, &decision).await;
+        }
+        None => {
+            let mut ev = AuditEvent::new("access.denied");
+            ev.request_id = Some(ctx.request_id.clone());
+            ev.principal_id = Some(ctx.principal.id.clone());
+            ev.decision = Some("deny".into());
+            ev.extra.insert("reason".into(), reason.clone());
+            let _ = state.audit.lock().await.append(ev);
+        }
+    }
+    Err(api_error(
+        &ctx.request_id,
+        StatusCode::FORBIDDEN,
+        "PRINCIPAL_DISABLED",
+        reason,
+    ))
 }
 
 /// Map a policy Decision to an HTTP error, or `None` to proceed.
@@ -1390,27 +1593,60 @@ async fn inject(
             format!("unknown format '{format}' — expected json|raw|env"),
         ));
     }
+    ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
 
-    let (decision, grant_used) = decision_with_grant(
-        &state.policies,
-        &ctx.principal,
-        &secret_ref,
-        Operation::Read,
-        Some(Delivery::Inject),
-        &EvalContext {
-            source_ip: ctx.source_ip,
-            timestamp: ctx.timestamp,
-        },
-        grant.as_ref(),
-    );
+    let (decision, grant_used) = {
+        let policies = state.policies.read().unwrap();
+        decision_with_grant(
+            &policies,
+            &ctx.principal,
+            &secret_ref,
+            Operation::Read,
+            Some(Delivery::Inject),
+            &EvalContext {
+                source_ip: ctx.source_ip,
+                timestamp: ctx.timestamp,
+            },
+            grant.as_ref(),
+        )
+    };
     if grant_used {
-        let mut ev = AuditEvent::new("access.grant_used");
+        // Break-glass uses get their own hyper-audited event name
+        // (API.md §10); approval grants stay `access.grant_used`.
+        let kind = grant.as_ref().map(|g| g.kind);
+        let mut ev = AuditEvent::new(match kind {
+            Some(GrantKind::Breakglass) => "access.breakglass",
+            _ => "access.grant_used",
+        });
         ev.request_id = Some(ctx.request_id.clone());
         ev.principal_id = Some(ctx.principal.id.clone());
         ev.extra
             .insert("secret_ref".into(), secret_ref.as_full_with_version());
         ev.extra.insert("delivery".into(), "inject".into());
+        if let Some(k) = kind {
+            ev.extra.insert(
+                "grant_kind".into(),
+                match k {
+                    GrantKind::Approval => "approval",
+                    GrantKind::Breakglass => "breakglass",
+                }
+                .into(),
+            );
+        }
         let _ = state.audit.lock().await.append(ev);
+        if kind == Some(GrantKind::Breakglass) {
+            webhooks::emit(
+                &state,
+                "access.breakglass",
+                json!({
+                    "principal": { "id": ctx.principal.id, "type": format!("{:?}", ctx.principal.principal_type) },
+                    "secret_ref": secret_ref.as_full_with_version(),
+                    "delivery": "inject",
+                    "request_id": ctx.request_id.as_str(),
+                }),
+            )
+            .await;
+        }
     }
     if let Some(err) = decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.inject.denied", &secret_ref, &decision).await;
@@ -1509,18 +1745,22 @@ async fn list_secrets(
         path: path.to_string(),
         version: None,
     };
+    ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
 
-    let decision = policy::evaluate(
-        &state.policies,
-        &ctx.principal,
-        &secret_ref,
-        Operation::List,
-        None,
-        &EvalContext {
-            source_ip: ctx.source_ip,
-            timestamp: ctx.timestamp,
-        },
-    );
+    let decision = {
+        let policies = state.policies.read().unwrap();
+        policy::evaluate(
+            &policies,
+            &ctx.principal,
+            &secret_ref,
+            Operation::List,
+            None,
+            &EvalContext {
+                source_ip: ctx.source_ip,
+                timestamp: ctx.timestamp,
+            },
+        )
+    };
     if let Some(err) = decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.list.denied", &secret_ref, &decision).await;
         return Err(err);

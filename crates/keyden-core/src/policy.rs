@@ -476,6 +476,57 @@ pub fn parse_duration_secs(spec: &str) -> Option<u64> {
     Some(total)
 }
 
+/// One rule's verdict in an `explain` trace (API.md §3
+/// `/admin/v1/explain`): which clauses matched or the first reason
+/// the rule did not apply.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RuleTrace {
+    pub policy_file: String,
+    pub rule: String,
+    /// "allow" | "deny" | "require_approval"
+    pub effect: String,
+    pub matched: bool,
+    /// "matched" or the first failing clause, e.g.
+    /// "secret 'aws-sm/prod/*' did not match 'static/dev/test'".
+    pub reason: String,
+}
+
+/// Dry-run evaluation with a full per-rule trace — powers
+/// `/admin/v1/explain` ("why was this denied?"). The final `Decision`
+/// is identical to [`evaluate`].
+pub fn explain(
+    policies: &[PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    operation: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
+) -> (Decision, Vec<RuleTrace>) {
+    let trace: Vec<RuleTrace> = policies
+        .iter()
+        .flat_map(|file| {
+            file.rules.iter().map(move |rule| {
+                let reason =
+                    rule_match_reason(rule, principal, secret_ref, operation, delivery, eval);
+                let effect = match rule.effect {
+                    Effect::Allow => "allow",
+                    Effect::Deny => "deny",
+                    Effect::RequireApproval => "require_approval",
+                };
+                RuleTrace {
+                    policy_file: file.name.clone(),
+                    rule: rule.name.clone(),
+                    effect: effect.to_string(),
+                    matched: reason.is_none(),
+                    reason: reason.unwrap_or_else(|| "matched".to_string()),
+                }
+            })
+        })
+        .collect();
+    let decision = evaluate(policies, principal, secret_ref, operation, delivery, eval);
+    (decision, trace)
+}
+
 fn find_match<'a>(
     policies: &'a [PolicyFile],
     principal: &Principal,
@@ -506,6 +557,19 @@ fn rule_matches(
     delivery: Option<Delivery>,
     eval: &EvalContext,
 ) -> bool {
+    rule_match_reason(rule, principal, secret_ref, op, delivery, eval).is_none()
+}
+
+/// `None` when the rule matches; `Some(reason)` naming the first
+/// failing clause otherwise. Order mirrors `rule_matches`.
+fn rule_match_reason(
+    rule: &Rule,
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    op: Operation,
+    delivery: Option<Delivery>,
+    eval: &EvalContext,
+) -> Option<String> {
     // Secret + operation match
     let full = secret_ref.as_full();
     let secret_ok = rule
@@ -514,7 +578,10 @@ fn rule_matches(
         .iter()
         .any(|pat| wildcard_match(pat, &full) || wildcard_match(pat, &secret_ref.path));
     if !secret_ok {
-        return false;
+        return Some(format!(
+            "no secret pattern matched '{}'",
+            secret_ref.as_full()
+        ));
     }
     let op_ok = rule
         .access
@@ -522,7 +589,11 @@ fn rule_matches(
         .iter()
         .any(|o| o == "*" || Operation::parse(o) == Some(op));
     if !op_ok {
-        return false;
+        return Some(format!(
+            "operation '{}' not in [{}]",
+            op.as_str(),
+            rule.access.operations.join(", ")
+        ));
     }
 
     // Delivery mode: empty list = any mode; "any" = wildcard.
@@ -535,28 +606,47 @@ fn rule_matches(
                 .iter()
                 .any(|m| m == "any" || Delivery::parse(m) == Some(d));
         if !delivery_ok {
-            return false;
+            return Some(format!(
+                "delivery '{}' not in [{}]",
+                d.as_str(),
+                rule.access.delivery.join(", ")
+            ));
         }
     }
 
     // `when` clause (optional)
     match &rule.when {
-        None => true,
-        Some(w) => when_matches(w, principal, eval),
+        None => None,
+        Some(w) => when_match_reason(w, principal, eval),
     }
 }
 
-fn when_matches(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> bool {
+/// `None` when the `when` clause passes; `Some(reason)` for the first
+/// failing condition.
+fn when_match_reason(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> Option<String> {
     if let Some(wp) = &w.principal {
         if let Some(t) = wp.principal_type {
             if principal.principal_type != t {
-                return false;
+                return Some(format!(
+                    "principal type {:?} != required {:?}",
+                    principal.principal_type, t
+                ));
             }
         }
         for (key, allowed) in &wp.attributes {
             match principal.attributes.get(key) {
                 Some(v) if allowed.iter().any(|pat| wildcard_match(pat, v)) => {}
-                _ => return false,
+                _ => {
+                    return Some(format!(
+                        "attribute '{}' = '{}' did not match [{}]",
+                        key,
+                        principal
+                            .attributes
+                            .get(key)
+                            .map_or("<unset>", String::as_str),
+                        allowed.join(", ")
+                    ))
+                }
             }
         }
     }
@@ -564,14 +654,23 @@ fn when_matches(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> bo
     if let Some(env) = &w.env {
         match principal.attributes.get("env") {
             Some(v) if v == env => {}
-            _ => return false,
+            _ => {
+                return Some(format!(
+                    "env '{}' != required '{}'",
+                    principal
+                        .attributes
+                        .get("env")
+                        .map_or("<unset>", String::as_str),
+                    env
+                ))
+            }
         }
     }
     // source_cidr: client IP must fall inside at least one listed CIDR.
     // Unknown source IP never matches a CIDR clause (fail-closed).
     if !w.source_cidr.is_empty() {
         let Some(ip) = eval.source_ip else {
-            return false;
+            return Some("source_ip unknown, cannot satisfy source_cidr".to_string());
         };
         let cidr_ok = w
             .source_cidr
@@ -579,16 +678,16 @@ fn when_matches(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> bo
             .filter_map(|c| c.parse::<ipnet::IpNet>().ok())
             .any(|net| net.contains(&ip));
         if !cidr_ok {
-            return false;
+            return Some(format!("source_ip {ip} outside source_cidr"));
         }
     }
     // time: "HH:MM-HH:MM" UTC daily window; wraps past midnight.
     if let Some(spec) = &w.time {
         if !time_window_matches(spec, eval.timestamp) {
-            return false;
+            return Some(format!("outside time window '{spec}' (UTC)"));
         }
     }
-    true
+    None
 }
 
 /// Parse `"HH:MM-HH:MM"` into (start_minute, end_minute) UTC.
@@ -1010,5 +1109,68 @@ rules:
             Effect::Allow,
         )
         .is_none());
+    }
+
+    #[test]
+    fn explain_traces_every_rule_with_reasons() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: workload-static
+    effect: allow
+    when:
+      principal:
+        type: workload
+    access:
+      secrets: ["static/*"]
+      operations: ["read"]
+      delivery: ["inject"]
+  - name: agent-approval
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["aws-sm/prod/*"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      approvers: ["role:lead"]
+      min_approvals: 1
+"#,
+        );
+        let agent = Principal {
+            id: "agent:ci".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: Default::default(),
+        };
+        let r = SecretRef::parse("aws-sm/prod/key").unwrap();
+        let (decision, trace) = explain(
+            &files,
+            &agent,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext::now(),
+        );
+        assert_eq!(decision.kind, DecisionKind::RequireApproval);
+        assert_eq!(trace.len(), 2);
+        assert!(!trace[0].matched);
+        assert!(trace[0].reason.contains("no secret pattern"));
+        assert!(trace[1].matched);
+        assert_eq!(trace[1].reason, "matched");
+        assert_eq!(trace[1].effect, "require_approval");
+
+        // Same inputs through evaluate() must agree.
+        let direct = evaluate(
+            &files,
+            &agent,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext::now(),
+        );
+        assert_eq!(direct.kind, decision.kind);
     }
 }

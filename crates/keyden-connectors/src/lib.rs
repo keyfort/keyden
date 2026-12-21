@@ -83,6 +83,11 @@ impl ConnectorRegistry {
             .find(|c| c.name() == backend)
             .map(|c| c.as_ref())
     }
+
+    /// All configured connectors — powers `GET /admin/v1/connectors`.
+    pub fn iter(&self) -> impl Iterator<Item = &dyn Connector> {
+        self.connectors.iter().map(|c| c.as_ref())
+    }
 }
 
 // ---------- Static connector (dev/test/bootstrap) ----------

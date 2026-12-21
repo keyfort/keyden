@@ -77,6 +77,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for loopback only. Admin API + `keyden webhook list/add/remove/test`
 - Stripe-style API conventions: `object` field, `Request-Id`,
   idempotency-key spec, cursor pagination spec, error envelope
+- Admin plane (API.md §3): `POST /admin/v1/explain` dry-run policy
+  evaluation with a per-rule match trace ("why was this denied?");
+  `GET /admin/v1/audit` filterable cursor-paginated query
+  (event/principal/decision/secret/since) + `GET
+  /admin/v1/audit/verify` hash-chain check; `GET /admin/v1/policies`
+  + `POST .../reload` (hot-swap, lint warnings returned) +
+  `POST .../lint` (validate YAML without loading); `GET
+  /admin/v1/connectors` live health probes; `GET/POST
+  /admin/v1/principals[/disabled|/{id}/disable|/{id}/enable]`
+  kill-switch — disabled principals are denied on every data-plane
+  path before policy evaluation, audited + webhook-alerted like any
+  deny; `POST /admin/v1/breakglass` dual-approved (caller +
+  `second_approver`), justification-required, ≤4h non-renewable
+  grant scoped to one secret_ref + delivery modes — refuses to mint
+  when policy denies outright (deny stays absolute). Grant tokens
+  carry `grant_kind` so uses audit as `access.breakglass` + fire the
+  webhook alert
+- CLI admin commands: `keyden explain`, `keyden breakglass`,
+  `keyden principal disable|enable|disabled`, `keyden audit query`
+  (`--since/--event/--principal/--decision/--secret/--limit`) and
+  `keyden audit verify-remote` — all via `KEYDEN_ADMIN_TOKEN`
 - CLI: `whoami`, `get`, `list`, `request`, `approvals`, `approve`,
   `deny`, `run`, `auth github`, `webhook`, `ca init/issue`,
   `audit verify`,
