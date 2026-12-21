@@ -42,11 +42,25 @@ struct Claims {
     exp: u64,
     jti: String,
     /// Approval-grant scope: present only on grant tokens minted after
-    /// an approval decision. Scoped to exactly one secret_ref.
+    /// an approval decision (or break-glass). Scoped to exactly one
+    /// secret_ref.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant_secret_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant_deliveries: Option<Vec<String>>,
+    /// "approval" (default) or "breakglass" — distinguishes emergency
+    /// grants for audit (`access.breakglass` on use, API.md §10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_kind: Option<String>,
+}
+
+/// Where a scoped grant came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantKind {
+    /// Minted by an approval quorum (`POST .../decision`).
+    Approval,
+    /// Minted directly by an admin via `/admin/v1/breakglass`.
+    Breakglass,
 }
 
 /// The narrowed scope carried by an approval-grant token.
@@ -56,6 +70,8 @@ pub struct GrantScope {
     pub secret_ref: String,
     /// Delivery modes the grant permits (`inject`/`proxy`).
     pub deliveries: Vec<String>,
+    /// Approval quorum vs. admin break-glass.
+    pub kind: GrantKind,
 }
 
 impl GrantScope {
@@ -168,7 +184,7 @@ impl TokenIssuer {
 
     /// Issue a signed JWT for the given principal.
     pub fn issue(&self, principal: &Principal) -> Result<String, TokenError> {
-        self.issue_inner(principal, None, None, self.ttl_secs)
+        self.issue_inner(principal, None, None, None, self.ttl_secs)
     }
 
     /// Issue an approval-grant token: same signature/claims as a
@@ -186,7 +202,28 @@ impl TokenIssuer {
             principal,
             Some(secret_ref.to_string()),
             Some(deliveries.to_vec()),
+            Some("approval"),
             ttl_secs.min(3600),
+        )
+    }
+
+    /// Issue a break-glass grant (API.md §10): same scoped shape as an
+    /// approval grant but minted directly by an admin, capped at 4h.
+    /// Non-renewable by construction — callers must request a new
+    /// dual-approved grant to extend.
+    pub fn issue_breakglass(
+        &self,
+        principal: &Principal,
+        secret_ref: &str,
+        deliveries: &[String],
+        ttl_secs: u64,
+    ) -> Result<String, TokenError> {
+        self.issue_inner(
+            principal,
+            Some(secret_ref.to_string()),
+            Some(deliveries.to_vec()),
+            Some("breakglass"),
+            ttl_secs.min(4 * 3600),
         )
     }
 
@@ -195,6 +232,7 @@ impl TokenIssuer {
         principal: &Principal,
         grant_secret_ref: Option<String>,
         grant_deliveries: Option<Vec<String>>,
+        grant_kind: Option<&str>,
         ttl_secs: u64,
     ) -> Result<String, TokenError> {
         let now = SystemTime::now()
@@ -212,6 +250,7 @@ impl TokenIssuer {
             jti: uuid::Uuid::now_v7().to_string(),
             grant_secret_ref,
             grant_deliveries,
+            grant_kind: grant_kind.map(str::to_string),
         };
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
         header.kid = Some(self.kid.clone());
@@ -259,6 +298,10 @@ impl TokenIssuer {
             (Some(secret_ref), Some(deliveries)) => Some(GrantScope {
                 secret_ref,
                 deliveries,
+                kind: match c.grant_kind.as_deref() {
+                    Some("breakglass") => GrantKind::Breakglass,
+                    _ => GrantKind::Approval,
+                },
             }),
             _ => None,
         };
@@ -371,6 +414,40 @@ mod tests {
         // Plain principal tokens carry no grant scope.
         let plain = issuer.issue(&p).unwrap();
         assert!(issuer.verify_scoped(&plain).unwrap().grant.is_none());
+    }
+
+    #[test]
+    fn breakglass_grant_kind_and_cap() {
+        let issuer = TokenIssuer::from_env().unwrap();
+        let p = Principal {
+            id: "dev".into(),
+            principal_type: PrincipalType::Workload,
+            attributes: Default::default(),
+        };
+        // Approval grants default to kind=approval; break-glass caps at 4h.
+        let approval = issuer
+            .issue_grant(&p, "static/x", &["inject".to_string()], 600)
+            .unwrap();
+        assert_eq!(
+            issuer.verify_scoped(&approval).unwrap().grant.unwrap().kind,
+            GrantKind::Approval
+        );
+        let bg = issuer
+            .issue_breakglass(
+                &p,
+                "static/x",
+                &["inject".to_string(), "proxy".to_string()],
+                99999,
+            )
+            .unwrap();
+        let scope = issuer.verify_scoped(&bg).unwrap().grant.unwrap();
+        assert_eq!(scope.kind, GrantKind::Breakglass);
+        assert!(scope.covers("static/x", "proxy"));
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[AUDIENCE]);
+        let data = jsonwebtoken::decode::<Claims>(&bg, &issuer.verifying_key, &validation).unwrap();
+        assert!(data.claims.exp - data.claims.iat <= 4 * 3600);
     }
 
     #[test]

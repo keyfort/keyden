@@ -126,6 +126,7 @@ pub async fn proxy(
             "upstream scheme must be http or https",
         ));
     }
+    crate::ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
     if body.upstream.host.is_empty()
         || body.upstream.host.contains('/')
         || body.upstream.host.contains('@')
@@ -157,45 +158,51 @@ pub async fn proxy(
     }
 
     // ---- Policy: read + proxy delivery; grant upgrades approval ----
-    let (decision, grant_used) = decision_with_grant(
-        &state.policies,
-        &ctx.principal,
-        &secret_ref,
-        Operation::Read,
-        Some(Delivery::Proxy),
-        &EvalContext {
-            source_ip: ctx.source_ip,
-            timestamp: ctx.timestamp,
-        },
-        grant.as_ref(),
-    );
+    // The RwLock guard must not live across `.await` — compute the
+    // decision and the egress verdict inside one scope.
+    let (decision, grant_used, permitted) = {
+        let policies = state.policies.read().unwrap();
+        let (decision, grant_used) = decision_with_grant(
+            &policies,
+            &ctx.principal,
+            &secret_ref,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext {
+                source_ip: ctx.source_ip,
+                timestamp: ctx.timestamp,
+            },
+            grant.as_ref(),
+        );
+
+        // ---- Egress allowlist from the governing rule ----
+        // Allow path → allow-rule upstreams; grant path → the
+        // require_approval rule that was satisfied by the grant.
+        let governing_effect = if grant_used {
+            policy::Effect::RequireApproval
+        } else {
+            policy::Effect::Allow
+        };
+        let allowlist = policy::governing_upstreams(
+            &policies,
+            &ctx.principal,
+            &secret_ref,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &EvalContext {
+                source_ip: ctx.source_ip,
+                timestamp: ctx.timestamp,
+            },
+            governing_effect,
+        );
+        let permitted =
+            allowlist.is_none_or(|list| policy::upstream_allowed(list, &body.upstream.host, port));
+        (decision, grant_used, permitted)
+    };
     if let Some(err) = crate::decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.proxy.denied", &secret_ref, &decision).await;
         return Err(err);
     }
-
-    // ---- Egress allowlist from the governing rule ----
-    // Allow path → allow-rule upstreams; grant path → the
-    // require_approval rule that was satisfied by the grant.
-    let governing_effect = if grant_used {
-        policy::Effect::RequireApproval
-    } else {
-        policy::Effect::Allow
-    };
-    let allowlist = policy::governing_upstreams(
-        &state.policies,
-        &ctx.principal,
-        &secret_ref,
-        Operation::Read,
-        Some(Delivery::Proxy),
-        &EvalContext {
-            source_ip: ctx.source_ip,
-            timestamp: ctx.timestamp,
-        },
-        governing_effect,
-    );
-    let permitted =
-        allowlist.is_none_or(|list| policy::upstream_allowed(list, &body.upstream.host, port));
     if !permitted {
         let mut d = decision.clone();
         d.kind = policy::DecisionKind::Deny;
@@ -366,6 +373,16 @@ pub async fn proxy(
     event.extra.insert("latency_ms".into(), elapsed.to_string());
     if grant_used {
         event.extra.insert("grant".into(), "true".into());
+        if let Some(g) = grant.as_ref() {
+            event.extra.insert(
+                "grant_kind".into(),
+                match g.kind {
+                    keyden_core::token::GrantKind::Approval => "approval",
+                    keyden_core::token::GrantKind::Breakglass => "breakglass",
+                }
+                .into(),
+            );
+        }
     }
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());

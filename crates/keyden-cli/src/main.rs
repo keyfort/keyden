@@ -116,6 +116,54 @@ enum Command {
     /// Policy tooling
     #[command(subcommand)]
     Policy(PolicyCmd),
+    /// Dry-run policy evaluation against the broker — "would
+    /// principal X be allowed secret Y?" with a per-rule trace
+    /// (admin token required)
+    Explain {
+        /// Principal id to simulate
+        principal_id: String,
+        /// Secret ref to test
+        secret_ref: String,
+        /// Principal type: workload|agent|human
+        #[arg(long, default_value = "workload")]
+        principal_type: String,
+        /// Attribute as key=value (repeatable)
+        #[arg(long = "attr")]
+        attrs: Vec<String>,
+        /// Operation: read|list
+        #[arg(long, default_value = "read")]
+        op: String,
+        /// Delivery mode: inject|proxy
+        #[arg(long)]
+        delivery: Option<String>,
+    },
+    /// Mint a dual-approved, time-boxed break-glass grant
+    /// (admin token required; API.md §10)
+    Breakglass {
+        /// Principal the grant is minted for
+        principal_id: String,
+        /// Secret ref the grant covers
+        secret_ref: String,
+        /// Principal type: workload|agent|human
+        #[arg(long, default_value = "workload")]
+        principal_type: String,
+        /// Delivery mode: inject|proxy (default both)
+        #[arg(long)]
+        delivery: Option<String>,
+        /// Grant TTL, e.g. 30m, 1h (default 1h, hard cap 4h)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Written justification (required, lands in audit)
+        #[arg(long)]
+        justification: String,
+        /// Second admin identity co-approving (required, must differ
+        /// from the caller)
+        #[arg(long)]
+        second_approver: String,
+    },
+    /// Principal kill-switch management (admin token required)
+    #[command(subcommand)]
+    Principal(PrincipalCmd),
 }
 
 #[derive(Subcommand)]
@@ -188,6 +236,48 @@ enum AuditCmd {
         #[arg(default_value = "audit.jsonl")]
         path: PathBuf,
     },
+    /// Query the broker's audit log (admin token required)
+    Query {
+        /// Only events at/after this time — RFC3339 or duration
+        /// like 30m, 1h, 7d
+        #[arg(long)]
+        since: Option<String>,
+        /// Exact event name filter, e.g. access.denied
+        #[arg(long)]
+        event: Option<String>,
+        /// Principal id filter
+        #[arg(long)]
+        principal: Option<String>,
+        /// Decision filter: allow|deny|require_approval
+        #[arg(long)]
+        decision: Option<String>,
+        /// Secret ref substring filter
+        #[arg(long)]
+        secret: Option<String>,
+        /// Page size (default 50, max 1000)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Verify the broker's audit hash chain via the admin API
+    /// (admin token required)
+    VerifyRemote,
+}
+
+#[derive(Subcommand)]
+enum PrincipalCmd {
+    /// Disable a principal — denies all data-plane access
+    /// regardless of policy
+    Disable {
+        /// Principal id
+        id: String,
+    },
+    /// Re-enable a previously disabled principal
+    Enable {
+        /// Principal id
+        id: String,
+    },
+    /// List disabled principal ids
+    Disabled,
 }
 
 #[derive(Subcommand)]
@@ -267,9 +357,52 @@ async fn main() -> anyhow::Result<()> {
         } => cmd_run(cli.url.as_deref(), secrets, workdir, command).await,
         Command::Auth(a) => cmd_auth(cli.url.as_deref(), a).await,
         Command::Webhook(w) => cmd_webhook(cli.url.as_deref(), w).await,
-        Command::Audit(a) => cmd_audit(a),
+        Command::Audit(a) => cmd_audit(cli.url.as_deref(), a).await,
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
+        Command::Explain {
+            principal_id,
+            secret_ref,
+            principal_type,
+            attrs,
+            op,
+            delivery,
+        } => {
+            cmd_explain(
+                cli.url.as_deref(),
+                &principal_id,
+                &secret_ref,
+                &principal_type,
+                &attrs,
+                &op,
+                delivery.as_deref(),
+            )
+            .await
+        }
+        Command::Breakglass {
+            principal_id,
+            secret_ref,
+            principal_type,
+            delivery,
+            ttl,
+            justification,
+            second_approver,
+        } => {
+            cmd_breakglass(
+                cli.url.as_deref(),
+                BreakglassArgs {
+                    principal_id: &principal_id,
+                    secret_ref: &secret_ref,
+                    principal_type: &principal_type,
+                    delivery: delivery.as_deref(),
+                    ttl: ttl.as_deref(),
+                    justification: &justification,
+                    second_approver: &second_approver,
+                },
+            )
+            .await
+        }
+        Command::Principal(p) => cmd_principal(cli.url.as_deref(), p).await,
     }
 }
 
@@ -981,7 +1114,7 @@ fn cmd_ca(c: CaCmd) -> anyhow::Result<()> {
     }
 }
 
-fn cmd_audit(a: AuditCmd) -> anyhow::Result<()> {
+async fn cmd_audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> {
     match a {
         AuditCmd::Verify { path } => {
             let n =
@@ -989,7 +1122,276 @@ fn cmd_audit(a: AuditCmd) -> anyhow::Result<()> {
             println!("OK — {} event(s), hash chain intact", n);
             Ok(())
         }
+        AuditCmd::Query {
+            since,
+            event,
+            principal,
+            decision,
+            secret,
+            limit,
+        } => {
+            let base = require_url(url)?;
+            let client = BrokerClient::new(base)?;
+            require_admin(&client, "query the audit log")?;
+            let mut qs = vec![format!("limit={limit}")];
+            if let Some(s) = &since {
+                qs.push(format!("since={}", urlencode(s)));
+            }
+            if let Some(e) = &event {
+                qs.push(format!("event={}", urlencode(e)));
+            }
+            if let Some(p) = &principal {
+                qs.push(format!("principal_id={}", urlencode(p)));
+            }
+            if let Some(d) = &decision {
+                qs.push(format!("decision={}", urlencode(d)));
+            }
+            if let Some(s) = &secret {
+                qs.push(format!("secret_ref={}", urlencode(s)));
+            }
+            let resp = client
+                .get(&format!("/admin/v1/audit?{}", qs.join("&")))
+                .await?;
+            let data = resp
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if data.is_empty() {
+                println!("no audit events match");
+                return Ok(());
+            }
+            for ev in &data {
+                println!(
+                    "{}  {:<28} {:<22} {}",
+                    ev["ts"].as_str().unwrap_or("?"),
+                    ev["event"].as_str().unwrap_or("?"),
+                    ev["principal_id"].as_str().unwrap_or("-"),
+                    ev["decision"].as_str().unwrap_or(""),
+                );
+            }
+            if resp["has_more"].as_bool() == Some(true) {
+                println!("... more events (has_more=true)");
+            }
+            Ok(())
+        }
+        AuditCmd::VerifyRemote => {
+            let base = require_url(url)?;
+            let client = BrokerClient::new(base)?;
+            require_admin(&client, "verify the audit chain")?;
+            let resp = client.get("/admin/v1/audit/verify").await?;
+            if resp["valid"].as_bool() == Some(true) {
+                println!(
+                    "OK — {} event(s), hash chain intact",
+                    resp["events"].as_u64().unwrap_or(0)
+                );
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "audit chain BROKEN: {}",
+                    resp["error"].as_str().unwrap_or("unknown")
+                )
+            }
+        }
     }
+}
+
+fn require_admin(client: &BrokerClient, what: &str) -> anyhow::Result<()> {
+    if client.admin_token.is_none() {
+        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to {what}");
+    }
+    Ok(())
+}
+
+/// Minimal percent-encoding for query values (alphanumerics and a few
+/// safe chars pass through; everything else becomes %XX).
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn cmd_explain(
+    url: Option<&str>,
+    principal_id: &str,
+    secret_ref: &str,
+    principal_type: &str,
+    attrs: &[String],
+    op: &str,
+    delivery: Option<&str>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    require_admin(&client, "run policy explain")?;
+    let mut attributes = serde_json::Map::new();
+    for a in attrs {
+        let (k, v) = a
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--attr must be key=value"))?;
+        attributes.insert(k.to_string(), serde_json::json!(v));
+    }
+    let mut body = serde_json::json!({
+        "principal_id": principal_id,
+        "principal_type": principal_type,
+        "attributes": attributes,
+        "secret_ref": secret_ref,
+        "operation": op,
+    });
+    if let Some(d) = delivery {
+        body["delivery_mode"] = serde_json::json!(d);
+    }
+    let resp = client.post("/admin/v1/explain", body).await?;
+    let d = &resp["decision"];
+    println!(
+        "decision: {} — {}",
+        d["kind"].as_str().unwrap_or("?"),
+        d["reason"].as_str().unwrap_or("")
+    );
+    if let Some(rule) = d["matched_rule"].as_str() {
+        println!("matched rule: {rule}");
+    }
+    if let Some(rules) = resp["rules"].as_array() {
+        println!();
+        for r in rules {
+            println!(
+                "  {:<20} {:<18} {:<5} {}",
+                r["rule"].as_str().unwrap_or("?"),
+                r["effect"].as_str().unwrap_or("?"),
+                if r["matched"].as_bool() == Some(true) {
+                    "HIT"
+                } else {
+                    "-"
+                },
+                r["reason"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
+struct BreakglassArgs<'a> {
+    principal_id: &'a str,
+    secret_ref: &'a str,
+    principal_type: &'a str,
+    delivery: Option<&'a str>,
+    ttl: Option<&'a str>,
+    justification: &'a str,
+    second_approver: &'a str,
+}
+
+async fn cmd_breakglass(url: Option<&str>, a: BreakglassArgs<'_>) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    require_admin(&client, "issue break-glass grants")?;
+    let ttl_secs = a
+        .ttl
+        .map(|t| {
+            keyden_core::policy::parse_duration_secs(t)
+                .ok_or_else(|| anyhow::anyhow!("--ttl must look like 30m, 1h, 2h"))
+        })
+        .transpose()?;
+    let mut body = serde_json::json!({
+        "principal_id": a.principal_id,
+        "principal_type": a.principal_type,
+        "secret_ref": a.secret_ref,
+        "justification": a.justification,
+        "second_approver": a.second_approver,
+    });
+    if let Some(d) = a.delivery {
+        body["delivery_mode"] = serde_json::json!(d);
+    }
+    if let Some(s) = ttl_secs {
+        body["ttl_secs"] = serde_json::json!(s);
+    }
+    let resp = client.post("/admin/v1/breakglass", body).await?;
+    println!("break-glass grant issued");
+    println!(
+        "  principal:   {}",
+        resp["principal_id"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  secret_ref:  {}",
+        resp["secret_ref"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  deliveries:  {}",
+        resp["delivery_modes"]
+            .as_array()
+            .map(|a| a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_default()
+    );
+    println!("  ttl_secs:    {}", resp["ttl_secs"].as_u64().unwrap_or(0));
+    println!(
+        "  expires_at:  {}",
+        resp["expires_at"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "grant_token: {}",
+        resp["grant_token"].as_str().unwrap_or("?")
+    );
+    eprintln!("use as: KEYDEN_TOKEN=<grant_token> keyden get <secret_ref>");
+    Ok(())
+}
+
+async fn cmd_principal(url: Option<&str>, cmd: PrincipalCmd) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    require_admin(&client, "manage principals")?;
+    match cmd {
+        PrincipalCmd::Disable { id } => {
+            let resp = client
+                .post(
+                    &format!("/admin/v1/principals/{id}/disable"),
+                    serde_json::json!({}),
+                )
+                .await?;
+            println!(
+                "principal {} disabled (changed={})",
+                resp["id"].as_str().unwrap_or(&id),
+                resp["changed"].as_bool().unwrap_or(false)
+            );
+        }
+        PrincipalCmd::Enable { id } => {
+            let resp = client
+                .post(
+                    &format!("/admin/v1/principals/{id}/enable"),
+                    serde_json::json!({}),
+                )
+                .await?;
+            println!(
+                "principal {} enabled (changed={})",
+                resp["id"].as_str().unwrap_or(&id),
+                resp["changed"].as_bool().unwrap_or(false)
+            );
+        }
+        PrincipalCmd::Disabled => {
+            let resp = client.get("/admin/v1/principals/disabled").await?;
+            let data = resp
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if data.is_empty() {
+                println!("no disabled principals");
+            } else {
+                for id in data {
+                    println!("{}", id.as_str().unwrap_or("?"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_policy(global_dir: Option<PathBuf>, p: PolicyCmd) -> anyhow::Result<()> {

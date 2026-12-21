@@ -14,6 +14,7 @@ pub const KNOWN_EVENTS: &[&str] = &[
     "approval.requested",
     "approval.decided",
     "access.denied",
+    "access.breakglass",
     "webhook.test",
 ];
 

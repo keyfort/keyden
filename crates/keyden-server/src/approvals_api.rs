@@ -139,64 +139,74 @@ pub async fn request_approval(
         source_ip: ctx.source_ip,
         timestamp: ctx.timestamp,
     };
-    let mut approvable: Vec<Delivery> = Vec::new();
     // Approver metadata unions across modes: any listed approver may
     // vote, quorum is the strictest rule's, TTL cap is the tightest.
-    let mut approvers: Vec<String> = Vec::new();
-    let mut min_approvals = 1u32;
-    let mut ttl_cap: Option<u64> = None;
-
-    for d in &modes {
-        let decision = policy::evaluate(
-            &state.policies,
-            &ctx.principal,
-            &secret_ref,
-            Operation::Read,
-            Some(*d),
-            &eval,
-        );
-        match decision.kind {
-            policy::DecisionKind::RequireApproval => {
-                approvable.push(*d);
-                if let Some(rule) = policy::matching_rule(
-                    &state.policies,
-                    &ctx.principal,
-                    &secret_ref,
-                    Operation::Read,
-                    Some(*d),
-                    &eval,
-                    policy::Effect::RequireApproval,
-                ) {
-                    for a in &rule.access.approvers {
-                        if !approvers.contains(a) {
-                            approvers.push(a.clone());
+    // The RwLock guard must not live across `.await` — the whole scan
+    // runs inside one scope; a deny is recorded and handled after.
+    let mut denied: Option<policy::Decision> = None;
+    let (approvable, approvers, min_approvals, ttl_cap) = {
+        let policies = state.policies.read().unwrap();
+        let mut approvable: Vec<Delivery> = Vec::new();
+        let mut approvers: Vec<String> = Vec::new();
+        let mut min_approvals = 1u32;
+        let mut ttl_cap: Option<u64> = None;
+        for d in &modes {
+            let decision = policy::evaluate(
+                &policies,
+                &ctx.principal,
+                &secret_ref,
+                Operation::Read,
+                Some(*d),
+                &eval,
+            );
+            match decision.kind {
+                policy::DecisionKind::RequireApproval => {
+                    approvable.push(*d);
+                    if let Some(rule) = policy::matching_rule(
+                        &policies,
+                        &ctx.principal,
+                        &secret_ref,
+                        Operation::Read,
+                        Some(*d),
+                        &eval,
+                        policy::Effect::RequireApproval,
+                    ) {
+                        for a in &rule.access.approvers {
+                            if !approvers.contains(a) {
+                                approvers.push(a.clone());
+                            }
+                        }
+                        min_approvals = min_approvals.max(rule.access.min_approvals.unwrap_or(1));
+                        if let Some(cap) = rule
+                            .access
+                            .ttl
+                            .as_deref()
+                            .and_then(policy::parse_duration_secs)
+                        {
+                            ttl_cap = Some(ttl_cap.map_or(cap, |c| c.min(cap)));
                         }
                     }
-                    min_approvals = min_approvals.max(rule.access.min_approvals.unwrap_or(1));
-                    if let Some(cap) = rule
-                        .access
-                        .ttl
-                        .as_deref()
-                        .and_then(policy::parse_duration_secs)
-                    {
-                        ttl_cap = Some(ttl_cap.map_or(cap, |c| c.min(cap)));
-                    }
+                }
+                policy::DecisionKind::Allow => {}
+                policy::DecisionKind::Deny => {
+                    denied = Some(decision);
+                    break;
                 }
             }
-            policy::DecisionKind::Allow => {}
-            policy::DecisionKind::Deny => {
-                audit_decision_denied(&state, &ctx, "approval.request.denied", &secret_ref).await;
-                return Err(api_error(
-                    &ctx.request_id,
-                    StatusCode::FORBIDDEN,
-                    "PERMISSION_DENIED",
-                    format!(
-                        "{} — cannot request approval for a denied access",
-                        decision.reason
-                    ),
-                ));
-            }
         }
+        (approvable, approvers, min_approvals, ttl_cap)
+    };
+    if let Some(decision) = denied {
+        audit_decision_denied(&state, &ctx, "approval.request.denied", &secret_ref).await;
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            format!(
+                "{} — cannot request approval for a denied access",
+                decision.reason
+            ),
+        ));
     }
 
     if approvable.is_empty() {
