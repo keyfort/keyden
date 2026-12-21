@@ -1,0 +1,78 @@
+# Prometheus alert rules for keyden (scrape /metrics).
+# Copy into your PrometheusRule / alertmanager config.
+groups:
+  - name: keyden.availability
+    rules:
+      - alert: KeydenDown
+        expr: up{job="keyden"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "keyden broker is down"
+          runbook: "docs/RUNBOOK.md#keydendown"
+
+      - alert: KeydenHighErrorRate
+        expr: |
+          sum(rate(keyden_http_requests_total{status="5xx"}[5m]))
+            / sum(rate(keyden_http_requests_total[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "keyden 5xx rate above 5%"
+          runbook: "docs/RUNBOOK.md#keydenhigherrorrate"
+
+      - alert: KeydenAuditExportFailing
+        # DLQ files growing = sinks unreachable; check audit-dlq-*.jsonl
+        expr: absent(keyden_http_requests_total{path="/metrics"})
+        for: 0m
+        labels: {severity: info}
+        annotations:
+          summary: "keyden /metrics missing — broker likely down or scrape broken"
+
+  - name: keyden.security
+    rules:
+      - alert: KeydenDenySpike
+        expr: |
+          sum(rate(keyden_secret_requests_total{decision="deny"}[15m]))
+            > 5 * sum(rate(keyden_secret_requests_total{decision="allow"}[15m]))
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "denied secret requests vastly outnumber allowed — possible probing"
+          runbook: "docs/RUNBOOK.md#keydendenyspike"
+
+      - alert: KeydenApprovalsBacklog
+        expr: keyden_approvals_pending > 50
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "approval queue backing up — approvers may be offline"
+          runbook: "docs/RUNBOOK.md#keydenapprovalbacklog"
+
+      - alert: KeydenTokenIssueSpike
+        expr: sum(rate(keyden_tokens_issued_total[5m])) > 1
+        for: 10m
+        labels: {severity: info}
+        annotations:
+          summary: "unusual token issuance rate — check /v1/token/oidc abuse"
+          runbook: "docs/RUNBOOK.md#keydentokenissuespike"
+
+  - name: keyden.data-plane
+    rules:
+      - alert: KeydenProxyLatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(keyden_proxy_duration_seconds_bucket[5m])) by (le)) > 10
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 proxy latency above 10s — upstream or broker overload"
+          runbook: "docs/RUNBOOK.md#keydenproxylatencyhigh"
+
+      - alert: KeydenRateLimited
+        expr: sum(rate(keyden_http_requests_total{status="429"}[5m])) > 0.5
+        for: 10m
+        labels: {severity: info}
+        annotations:
+          summary: "sustained 429s — a principal is hitting rate limits"
+          runbook: "docs/RUNBOOK.md#keydenratelimited"

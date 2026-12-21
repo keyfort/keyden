@@ -45,6 +45,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
+use tracing::Instrument;
 
 /// Validated server configuration. TLS is required for production;
 /// plaintext is allowed only for local dev (logs a loud warning).
@@ -617,11 +618,18 @@ fn load_tls(config: &Config) -> anyhow::Result<ServerConfig> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let env_filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    // KEYDEN_LOG_FORMAT=json emits one JSON object per line for
+    // Loki/ELK ingestion; default is the human-readable fmt layer.
+    if std::env::var("KEYDEN_LOG_FORMAT").is_ok_and(|v| v == "json") {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(env_filter)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
 
     let config = Config::from_env()?;
 
@@ -951,10 +959,33 @@ fn resolve_principal(
     }
 }
 
+/// Per-request tracing span (method/path/status/elapsed) around the
+/// auth + rate-limit middleware.
+async fn request_id_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let span = tracing::info_span!(
+        "http_request",
+        method = %req.method(),
+        path = %req.uri().path(),
+        status = tracing::field::Empty,
+        elapsed_ms = tracing::field::Empty,
+    );
+    let start = std::time::Instant::now();
+    let resp = request_id_middleware_inner(State(state), req, next)
+        .instrument(span.clone())
+        .await;
+    span.record("status", resp.status().as_u16());
+    span.record("elapsed_ms", start.elapsed().as_millis() as u64);
+    resp
+}
+
 /// Attach a request ID, resolve peer identity (mTLS cert → bearer
 /// JWT → dev principal), enforce per-principal rate limits, audit,
 /// and echo the ID + rate-limit headers back.
-async fn request_id_middleware(
+async fn request_id_middleware_inner(
     State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
