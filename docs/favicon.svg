@@ -1,8 +1,0 @@
-<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="32" height="32" rx="8" fill="#245447"/>
-  <g transform="translate(2.5121 1.4912) scale(0.177472)">
-    <path d="M97.6542 23.997L130.135 42.75L76.0001 74.005L21.8648 42.75L54.346 23.997L66.7971 31.1856L46.767 42.75L76.0001 59.6277L105.233 42.75L85.2031 31.1856L97.6542 23.997Z" fill-rule="evenodd" clip-rule="evenodd" fill="#F5F4EE"/>
-    <path d="M20.1371 45.7425L74.2723 76.9975V139.508L20.1371 108.253V45.7425ZM32.5882 67.3085L61.8212 84.1862V117.942L32.5882 101.064V67.3085Z" fill-rule="evenodd" clip-rule="evenodd" fill="#F5F4EE"/>
-    <path d="M131.863 81.9983V45.7425L77.7278 76.9975V139.508L109.126 121.38V107.002L90.1789 117.942V84.1862L119.412 67.3085V89.187L131.863 81.9983Z" fill-rule="evenodd" clip-rule="evenodd" fill="#F5F4EE"/>
-  </g>
-</svg>
