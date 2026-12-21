@@ -12,6 +12,7 @@ mod proxy;
 mod receipt;
 mod rotator;
 mod services;
+mod slack;
 mod webhooks;
 
 use axum::{
@@ -803,6 +804,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/token/github", axum::routing::post(issue_github_token))
         .route("/v1/token/oidc", axum::routing::post(issue_oidc_token))
         .route("/.well-known/jwks.json", get(jwks))
+        .route(
+            "/slack/interactions",
+            axum::routing::post(slack::handle_interactions),
+        )
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
         .route("/v1/proxy", axum::routing::post(proxy::proxy))
@@ -1069,7 +1074,10 @@ async fn request_id_middleware_inner(
     // the provider signature is the credential — so principal
     // resolution is skipped and the request is rate-limited by source
     // IP instead.
-    if req.uri().path() == "/v1/token/github" || req.uri().path() == "/v1/token/oidc" {
+    if req.uri().path() == "/v1/token/github"
+        || req.uri().path() == "/v1/token/oidc"
+        || req.uri().path() == "/slack/interactions"
+    {
         let ip = peer
             .as_ref()
             .map(|(a, _)| a.ip())

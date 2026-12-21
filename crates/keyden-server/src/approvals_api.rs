@@ -594,7 +594,21 @@ pub async fn admin_decision(
             ))
         }
     };
+    decide_approval(&state, &ctx, id, approve, &body.decision, body.note).await
+}
 
+/// Shared approval-decision core used by the admin endpoint and the
+/// Slack interactions endpoint. `ctx.principal` is recorded as the
+/// approver; quorum handling (grant mint vs bound single-use) is
+/// identical for both channels.
+pub(crate) async fn decide_approval(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    id: String,
+    approve: bool,
+    decision: &str,
+    note: Option<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let mut store = state.approvals.lock().await;
     store
         .expire_if_needed(&id)
@@ -622,7 +636,7 @@ pub async fn admin_decision(
 
     let quorum_reached = {
         let a = store.get_mut(&id).unwrap();
-        a.record_decision(&ctx.principal, approve, body.note.clone(), unix_now())
+        a.record_decision(&ctx.principal, approve, note.clone(), unix_now())
             .map_err(|e| match e {
                 ApprovalError::NotFound(m) => {
                     api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
@@ -664,8 +678,8 @@ pub async fn admin_decision(
     event.request_id = Some(ctx.request_id.clone());
     event.principal_id = Some(ctx.principal.id.clone());
     event.extra.insert("approval_id".into(), id.clone());
-    event.extra.insert("decision".into(), body.decision.clone());
-    crate::record_audit(&state, event).await;
+    event.extra.insert("decision".into(), decision.to_string());
+    crate::record_audit(state, event).await;
 
     // Quorum reached → for secret-scoped approvals, mint a scoped
     // grant JWT. For `exact_request` bound approvals, NEVER mint a
@@ -695,7 +709,7 @@ pub async fn admin_decision(
         ev.extra.insert("approval_id".into(), id.clone());
         ev.extra.insert("secret_ref".into(), secret_ref.clone());
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::record_audit(&state, ev).await;
+        crate::record_audit(state, ev).await;
         tracing::info!(approval = %id, "approval grant issued");
     } else if quorum_reached && is_bound {
         store.save().map_err(store_err(&ctx.request_id))?;
@@ -709,7 +723,7 @@ pub async fn admin_decision(
             ev.extra.insert("request_hash".into(), h.clone());
         }
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::record_audit(&state, ev).await;
+        crate::record_audit(state, ev).await;
         tracing::info!(approval = %id, "bound single-use approval granted");
     } else {
         store.save().map_err(store_err(&ctx.request_id))?;
@@ -731,7 +745,7 @@ pub async fn admin_decision(
     drop(store);
     state.approval_notify.notify_waiters();
 
-    crate::webhooks::emit(&state, "approval.decided", requester_view).await;
+    crate::webhooks::emit(state, "approval.decided", requester_view).await;
 
     Ok(Json(out))
 }

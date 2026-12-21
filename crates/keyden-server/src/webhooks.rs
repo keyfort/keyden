@@ -83,6 +83,11 @@ pub(crate) fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
 /// Fire `event_type` with `data` to every subscribed endpoint.
 /// Cheap and non-blocking — safe to call on hot request paths.
 pub async fn emit(state: &Arc<AppState>, event_type: &str, data: Value) {
+    // Slack approvals are independent of webhook subscribers — fire
+    // before the early return so they work with zero webhooks configured.
+    if event_type == "approval.requested" {
+        crate::slack::notify_approval(state, &data);
+    }
     let subscribers = state.webhooks.lock().await.subscribers(event_type);
     if subscribers.is_empty() {
         return;
