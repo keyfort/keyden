@@ -44,12 +44,12 @@ jobs:
               for grp in tab["groups"]:
                   pages.extend(grp["pages"])
           for p in pages:
-              if not (os.path.exists(p + ".mdx") or os.path.exists(p + ".md")):
-                  missing.append(f"page:{p}")
+              if not os.path.exists(p + ".mdx"):
+                  missing.append(f"page:{p} (public docs must be curated .mdx files)")
           if missing:
               print("Missing targets in docs.json:", missing)
               sys.exit(1)
-          print(f"Validated {len(pages)} pages and all assets.")
+          print(f"Validated {len(pages)} public .mdx pages and all assets.")
           PY
 
       - name: Checkout keyfort/docs (mirror target)
@@ -61,12 +61,16 @@ jobs:
           token: ${{ secrets.DOCS_SYNC_TOKEN }}
           persist-credentials: true
 
-      - name: Mirror docs/ and docs.json to keyfort/docs
+      - name: Mirror public docs/ and docs.json to keyfort/docs (excluding internal RFCs/ADRs/drafts)
         env:
           SRC_SHA: ${{ github.sha }}
         run: |
           mkdir -p target/docs
-          rsync -a --delete source/docs/ target/docs/
+          rsync -a --delete --delete-excluded \
+            --exclude='adr/' \
+            --exclude='rfc/' \
+            --exclude='*.md' \
+            source/docs/ target/docs/
           cp source/docs.json target/docs.json
 
           cd target

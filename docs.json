@@ -138,32 +138,6 @@
             ]
           }
         ]
-      },
-      {
-        "tab": "Architecture & RFCs",
-        "icon": "layers",
-        "groups": [
-          {
-            "group": "RFCs & ADRs",
-            "icon": "landmark",
-            "pages": [
-              "docs/rfc/0001-action-bound-gateway",
-              "docs/adr/0001-language-rust",
-              "docs/adr/0008-mtls-first-workload-identity",
-              "docs/adr/0009-broker-backend-identity"
-            ]
-          },
-          {
-            "group": "Security & Runbooks",
-            "icon": "shield-ban",
-            "pages": [
-              "docs/THREAT-MODEL",
-              "docs/RUNBOOK",
-              "docs/TESTING",
-              "docs/attribute-mapping"
-            ]
-          }
-        ]
       }
     ]
   },
@@ -213,11 +187,11 @@
         ]
       },
       {
-        "header": "Architecture & Trust",
+        "header": "Security & Operations",
         "items": [
-          { "label": "RFC-0001 Gateway", "href": "/docs/rfc/0001-action-bound-gateway" },
-          { "label": "Threat Model", "href": "/docs/THREAT-MODEL" },
-          { "label": "Operations Runbook", "href": "/docs/RUNBOOK" },
+          { "label": "mTLS & SPIFFE", "href": "/docs/auth/mtls" },
+          { "label": "OIDC & GitHub", "href": "/docs/auth/oidc" },
+          { "label": "Audit & Webhooks", "href": "/docs/audit-webhooks" },
           { "label": "GitHub", "href": "https://github.com/keyfort/keyden" }
         ]
       }

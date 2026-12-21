@@ -17,7 +17,7 @@ When TLS is enabled (`KEYDEN_TLS_CERT`, `KEYDEN_TLS_KEY`, `KEYDEN_TLS_CLIENT_CA`
    - Sets `principal_type` to `agent` when the service account or path indicates an agent, otherwise `workload`.
 2. **DNS SAN fallback**: used when no SPIFFE URI SAN is present.
 
-See [Attribute Mapping](/docs/attribute-mapping) and [ADR-0008: mTLS-First Workload Identity](/docs/adr/0008-mtls-first-workload-identity) for the complete derivation rules.
+See [Policy Language](/docs/policy-language) for matching derived `principal.attributes` (`trust_domain`, `namespace`, `service_account`) in YAML policy rules.
 
 ## Bootstrapping a local CA with `keyden ca`
 
