@@ -9,6 +9,7 @@ mod admin_api;
 mod approvals_api;
 mod audit_export;
 mod proxy;
+mod rotator;
 mod webhooks;
 
 use axum::{
@@ -696,6 +697,11 @@ async fn main() -> anyhow::Result<()> {
     let proxy_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let rotation_jobs = rotator::jobs_from_env()?;
+    if !rotation_jobs.is_empty() {
+        tracing::info!(count = rotation_jobs.len(), "rotation jobs configured");
+    }
+    let rotation_locks = Arc::new(rotator::RotationLocks::default());
     let state = Arc::new(AppState {
         config: config.clone(),
         policies: std::sync::RwLock::new(policies),
@@ -714,6 +720,7 @@ async fn main() -> anyhow::Result<()> {
         revocations: std::sync::Mutex::new(revocations),
         metrics: Metrics::default(),
     });
+    rotator::spawn(state.clone(), rotation_jobs, rotation_locks);
 
     let app = Router::new()
         .route("/healthz", get(healthz))

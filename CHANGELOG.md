@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `file:PATH[:max-bytes]` (rotating), `webhook:URL` (HMAC-signed
   `audit.batch` posts). At-least-once delivery: bounded queues,
   4-attempt backoff, `audit-dlq-*.jsonl` dead letters replayed on boot
+- Scheduled secret rotation (issue #4): `KEYDEN_ROTATION_JOBS` JSON
+  env declares `{secret_ref, interval_secs}` jobs; per-secret in-flight
+  locks prevent overlap; every attempt audited as `secret.rotate`
 - Generic OIDC token exchange (issue #3): `POST /v1/token/oidc`
   verifies JWTs from configured issuers (`KEYDEN_OIDC_ISSUERS`) —
   K8s projected SA tokens map to `k8s:<ns>/<sa>` principals
