@@ -190,7 +190,7 @@ pub async fn proxy(
         host: body.upstream.host.clone(),
         path: clean_path.clone(),
     };
-    let (decision, grant_used, permitted) = {
+    let (decision, grant_used, permitted, egress_permitted) = {
         let policies = state.policies.read().unwrap();
         let (decision, grant_used) = decision_with_grant(
             &policies,
@@ -229,7 +229,11 @@ pub async fn proxy(
         );
         let permitted =
             allowlist.is_none_or(|list| policy::upstream_allowed(list, &body.upstream.host, port));
-        (decision, grant_used, permitted)
+        // Global egress allowlist (policy file `egress.allow`) —
+        // applies to every proxied upstream regardless of rules.
+        let egress_permitted = policy::global_egress_allowlist(&policies)
+            .is_none_or(|list| policy::upstream_allowed(&list, &body.upstream.host, port));
+        (decision, grant_used, permitted, egress_permitted)
     };
     state
         .metrics
@@ -243,6 +247,21 @@ pub async fn proxy(
         d.kind = policy::DecisionKind::Deny;
         d.reason = format!(
             "upstream '{}:{}' not permitted by policy upstreams",
+            body.upstream.host, port
+        );
+        audit_decision(&state, &ctx, "secret.proxy.denied", &secret_ref, &d).await;
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            d.reason,
+        ));
+    }
+    if !egress_permitted {
+        let mut d = decision.clone();
+        d.kind = policy::DecisionKind::Deny;
+        d.reason = format!(
+            "upstream '{}:{}' blocked by global egress policy",
             body.upstream.host, port
         );
         audit_decision(&state, &ctx, "secret.proxy.denied", &secret_ref, &d).await;
@@ -374,6 +393,9 @@ pub async fn proxy(
     })?;
 
     // ---- Read response, capped at 1MB ----
+    // Scrub credential material: an upstream that echoes the injected
+    // secret must never hand it back to the agent.
+    let needles = scrub_needles(&value, &credential_headers);
     let status = upstream_resp.status().as_u16();
     let mut resp_headers = Vec::new();
     for (k, v) in upstream_resp.headers() {
@@ -381,7 +403,7 @@ pub async fn proxy(
             continue;
         }
         if let Ok(s) = v.to_str() {
-            resp_headers.push((k.as_str().to_string(), s.to_string()));
+            resp_headers.push((k.as_str().to_string(), scrub_response_header(s, &needles)));
         }
     }
     let mut bytes = Vec::new();
@@ -409,6 +431,10 @@ pub async fn proxy(
                 ))
             }
         }
+    }
+    if scrub_response_body(&mut bytes, &needles) {
+        // Body changed length — the upstream Content-Length is now wrong.
+        resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
     }
     let elapsed = started.elapsed().as_millis() as u64;
     state.metrics.observe_proxy(elapsed);
@@ -576,6 +602,74 @@ pub(crate) fn render_credential(
     }
 }
 
+/// Redact credential material from an upstream response body.
+/// Needles are matched literally at byte level and replaced with
+/// `[REDACTED]` — an upstream that echoes the injected secret (error
+/// messages, reflection endpoints) must never hand it back to the
+/// agent. Needles shorter than 8 bytes are ignored: scrubbing a tiny
+/// string would corrupt legitimate content. Returns `true` if the
+/// body was modified (callers must drop `Content-Length`).
+pub(crate) fn scrub_response_body(body: &mut Vec<u8>, needles: &[String]) -> bool {
+    let mut needles: Vec<&[u8]> = needles
+        .iter()
+        .map(|s| s.as_bytes())
+        .filter(|n| n.len() >= 8)
+        .collect();
+    if needles.is_empty() {
+        return false;
+    }
+    // Longer needles first so overlapping secrets redact cleanly.
+    needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let mut changed = false;
+    for needle in needles {
+        let mut out = Vec::with_capacity(body.len());
+        let mut i = 0;
+        while i < body.len() {
+            if body[i..].starts_with(needle) {
+                out.extend_from_slice(b"[REDACTED]");
+                i += needle.len();
+                changed = true;
+            } else {
+                out.push(body[i]);
+                i += 1;
+            }
+        }
+        *body = out;
+    }
+    changed
+}
+
+/// Redact credential material from an upstream response header value.
+pub(crate) fn scrub_response_header(value: &str, needles: &[String]) -> String {
+    let mut v = value.to_string();
+    for n in needles.iter().filter(|n| n.len() >= 8) {
+        if v.contains(n.as_str()) {
+            v = v.replace(n.as_str(), "[REDACTED]");
+        }
+    }
+    v
+}
+
+/// Collect every string form of the injected credential for
+/// response scrubbing: the raw secret plus each rendered header /
+/// query-param value (e.g. `Bearer sk_…` as well as `sk_…`).
+pub(crate) fn scrub_needles(
+    value: &keyden_types::SecretValue,
+    credential_headers: &RenderedCredential,
+) -> Vec<String> {
+    let mut needles = Vec::new();
+    if let Some(s) = value.expose_str() {
+        needles.push(s.to_string());
+    }
+    for (_, v) in &credential_headers.headers {
+        needles.push(v.clone());
+    }
+    if let Some((_, v)) = &credential_headers.query_param {
+        needles.push(v.clone());
+    }
+    needles
+}
+
 fn build_url(
     upstream: &Upstream,
     port: u16,
@@ -605,4 +699,40 @@ fn build_url(
         qp.append_pair(name, value);
     }
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_response_body_redacts_secret_forms() {
+        let needles = vec![
+            "sk_live_1234567890abcdef".to_string(),
+            "Bearer sk_live_1234567890abcdef".to_string(),
+        ];
+        let mut body = br#"{"error":"invalid key Bearer sk_live_1234567890abcdef","key":"sk_live_1234567890abcdef"}"#.to_vec();
+        assert!(scrub_response_body(&mut body, &needles));
+        let s = String::from_utf8(body).unwrap();
+        assert!(!s.contains("sk_live"));
+        assert_eq!(s.matches("[REDACTED]").count(), 2);
+    }
+
+    #[test]
+    fn scrub_response_body_ignores_short_needles() {
+        let needles = vec!["abc".to_string()];
+        let mut body = b"abc abc abc".to_vec();
+        assert!(!scrub_response_body(&mut body, &needles));
+        assert_eq!(body, b"abc abc abc");
+    }
+
+    #[test]
+    fn scrub_response_header_redacts() {
+        let needles = vec!["sk_live_1234567890abcdef".to_string()];
+        assert_eq!(
+            scrub_response_header("key=sk_live_1234567890abcdef", &needles),
+            "key=[REDACTED]"
+        );
+        assert_eq!(scrub_response_header("text/plain", &needles), "text/plain");
+    }
 }

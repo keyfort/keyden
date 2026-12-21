@@ -466,12 +466,30 @@ async fn build_registry() -> anyhow::Result<ConnectorRegistry> {
 struct MtlsConnectInfo {
     addr: SocketAddr,
     principal: Option<Principal>,
+    /// RFC 8705 `cnf.x5t#S256` — SHA-256 thumbprint (base64url, no
+    /// pad) of the peer's DER certificate, when one was presented.
+    cert_thumbprint: Option<String>,
 }
+
+/// SHA-256 thumbprint of a DER certificate, base64url-encoded without
+/// padding — the `x5t#S256` value defined by RFC 8705.
+fn cert_thumbprint_s256(der: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(der);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Request extension carrying the peer cert thumbprint (mTLS only) so
+/// handlers like `/v1/token` can issuer sender-constrained tokens.
+#[derive(Debug, Clone)]
+pub(crate) struct CertThumbprint(pub String);
 
 /// A TLS stream tagged with the authenticated peer principal.
 struct MtlsConn {
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     principal: Option<Principal>,
+    cert_thumbprint: Option<String>,
 }
 
 impl AsyncRead for MtlsConn {
@@ -509,6 +527,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Mtls
         Self {
             addr: *stream.remote_addr(),
             principal: stream.io().principal.clone(),
+            cert_thumbprint: stream.io().cert_thumbprint.clone(),
         }
     }
 }
@@ -546,17 +565,31 @@ impl axum::serve::Listener for MtlsListener {
             let acceptor = self.acceptor.clone();
             match acceptor.accept(stream).await {
                 Ok(tls) => {
-                    // Extract peer identity from the verified client cert.
-                    let principal = tls
+                    // Extract peer identity + cert thumbprint (RFC 8705
+                    // sender-constraining) from the verified client cert.
+                    let (principal, cert_thumbprint) = tls
                         .get_ref()
                         .1
                         .peer_certificates()
                         .and_then(|certs| certs.first())
-                        .and_then(|der| identity::principal_from_cert_der(der.as_ref()));
+                        .map(|der| {
+                            (
+                                identity::principal_from_cert_der(der.as_ref()),
+                                Some(cert_thumbprint_s256(der.as_ref())),
+                            )
+                        })
+                        .unwrap_or((None, None));
                     if principal.is_none() {
                         tracing::warn!("mtls peer {addr} presented no usable identity");
                     }
-                    return (MtlsConn { tls, principal }, addr);
+                    return (
+                        MtlsConn {
+                            tls,
+                            principal,
+                            cert_thumbprint,
+                        },
+                        addr,
+                    );
                 }
                 Err(e) => {
                     // Handshake failures (no cert, wrong CA, expired) are
@@ -920,7 +953,7 @@ async fn shutdown_signal() {
 /// is configured, or a workload could dodge cert identity.
 fn resolve_principal(
     state: &AppState,
-    peer: &Option<(SocketAddr, Option<Principal>)>,
+    peer: &Option<(SocketAddr, Option<Principal>, Option<String>)>,
     headers: &HeaderMap,
     request_id: &str,
 ) -> Result<(Principal, Option<GrantScope>), ApiError> {
@@ -933,7 +966,7 @@ fn resolve_principal(
     // connection contributes only grant scope — and only when it was
     // issued to this same principal (grants are bound to their
     // requester; a mismatched token is rejected, not ignored).
-    if let Some((_, Some(p))) = peer {
+    if let Some((_, Some(p), thumbprint)) = peer {
         let grant = match bearer {
             Some(token) => match state.tokens.verify_scoped(token) {
                 Ok(v) if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) => {
@@ -942,6 +975,14 @@ fn resolve_principal(
                         StatusCode::UNAUTHORIZED,
                         "UNAUTHENTICATED",
                         "token has been revoked",
+                    ))
+                }
+                Ok(v) if !cnf_matches(&v, thumbprint.as_deref()) => {
+                    return Err(api_error(
+                        request_id,
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHENTICATED",
+                        "token is sender-constrained to a different client certificate",
                     ))
                 }
                 Ok(v) if v.principal.id == p.id => v.grant,
@@ -971,11 +1012,17 @@ fn resolve_principal(
         return Ok((p.clone(), grant));
     }
 
+    let peer_thumbprint = peer.as_ref().and_then(|(_, _, t)| t.as_deref());
     match bearer {
         Some(token) => state
             .tokens
             .verify_scoped(token)
             .and_then(|v| {
+                if !cnf_matches(&v, peer_thumbprint) {
+                    return Err(keyden_core::token::TokenError::Invalid(
+                        "token is sender-constrained to a different client certificate".into(),
+                    ));
+                }
                 if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) {
                     Err(keyden_core::token::TokenError::Invalid(
                         "token has been revoked".into(),
@@ -1067,7 +1114,14 @@ async fn request_id_middleware_inner(
     let peer = req
         .extensions()
         .get::<ConnectInfo<MtlsConnectInfo>>()
-        .map(|c| (c.0.addr, c.0.principal.clone()));
+        .map(|c| (c.0.addr, c.0.principal.clone(), c.0.cert_thumbprint.clone()));
+    // Expose the peer cert thumbprint to handlers (e.g. /v1/token
+    // issues sender-constrained JWTs over mTLS connections).
+    req.extensions_mut().insert(
+        peer.as_ref()
+            .and_then(|(_, _, t)| t.clone())
+            .map(CertThumbprint),
+    );
 
     // Unauthenticated bootstrap: OIDC token exchanges (GitHub Actions,
     // generic OIDC issuers). The caller has no keyden identity yet —
@@ -1080,7 +1134,7 @@ async fn request_id_middleware_inner(
     {
         let ip = peer
             .as_ref()
-            .map(|(a, _)| a.ip())
+            .map(|(a, _, _)| a.ip())
             .or_else(|| {
                 req.extensions()
                     .get::<ConnectInfo<SocketAddr>>()
@@ -1195,7 +1249,7 @@ async fn request_id_middleware_inner(
         };
 
     // Source IP: mTLS peer addr, else plaintext ConnectInfo<SocketAddr>.
-    let source_ip = peer.as_ref().map(|(a, _)| a.ip()).or_else(|| {
+    let source_ip = peer.as_ref().map(|(a, _, _)| a.ip()).or_else(|| {
         req.extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip())
@@ -1220,7 +1274,7 @@ async fn request_id_middleware_inner(
     event
         .extra
         .insert("path".into(), req.uri().path().to_string());
-    if let Some((addr, _)) = peer {
+    if let Some((addr, _, _)) = peer {
         event.extra.insert("remote".into(), addr.to_string());
     }
     record_audit(&state, event).await;
@@ -1299,6 +1353,7 @@ async fn whoami(
 async fn issue_token(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    axum::extract::Extension(cert): axum::extract::Extension<Option<CertThumbprint>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let principal = &ctx.principal;
@@ -1315,7 +1370,13 @@ async fn issue_token(
         }
     }
 
-    match state.tokens.issue(principal) {
+    // Over an mTLS connection, bind the token to the client cert
+    // (RFC 8705 cnf.x5t#S256) so a leaked JWT is useless without it.
+    let issued = match &cert {
+        Some(CertThumbprint(thumb)) => state.tokens.issue_with_cnf(principal, thumb),
+        None => state.tokens.issue(principal),
+    };
+    match issued {
         Ok(token) => {
             state.metrics.inc("keyden_tokens_issued_total", &[]);
             let mut event = AuditEvent::new("token.issue");
@@ -2004,6 +2065,15 @@ pub(crate) fn decision_with_grant(
         }
     }
     (d, false)
+}
+
+/// RFC 8705 check: a token carrying `cnf.x5t#S256` is only valid on a
+/// connection whose client-cert thumbprint matches. Tokens without
+/// `cnf` are unaffected.
+fn cnf_matches(v: &keyden_core::token::VerifiedToken, thumbprint: Option<&str>) -> bool {
+    v.cnf_x5t_s256
+        .as_deref()
+        .is_none_or(|cnf| thumbprint == Some(cnf))
 }
 
 fn connector_err(e: ConnectorError, request_id: &str) -> ApiError {
@@ -2808,7 +2878,10 @@ services:
         assert_eq!(body["method"], "GET");
         assert_eq!(body["path"], "/v1/customers/cus_123");
         assert_eq!(body["query"], "limit=5");
-        assert_eq!(body["authorization"], "Bearer sk_live_secret_999");
+        // The upstream received the injected credential (that's what it
+        // echoed), but response scrubbing redacts it before it reaches
+        // the agent — the secret must never come back over the wire.
+        assert_eq!(body["authorization"], "[REDACTED]");
 
         // Offline receipt verification against /.well-known/jwks.json
         let jwks: serde_json::Value = h
@@ -2842,7 +2915,9 @@ services:
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(body["x_api_key"], "custom_key_777");
+        // Injected credential reached upstream but is scrubbed from the
+        // response — never echoed back to the agent.
+        assert_eq!(body["x_api_key"], "[REDACTED]");
 
         let hits_before_denied = h.upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
 

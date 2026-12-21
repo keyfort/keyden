@@ -438,7 +438,7 @@ pub async fn handle(
     );
     let body_sha256 = crate::receipt::sha256_hex(&body);
 
-    let (decision, grant_used, permitted, approval_meta) = {
+    let (decision, grant_used, permitted, egress_permitted, approval_meta) = {
         let eval = EvalContext {
             source_ip: ctx.source_ip,
             timestamp: ctx.timestamp,
@@ -470,6 +470,10 @@ pub async fn handle(
         );
         let permitted = allowlist
             .is_none_or(|list| policy::upstream_allowed(list, &service.host, service.port));
+        // Global egress allowlist (policy file `egress.allow`) —
+        // applies to every service upstream regardless of rules.
+        let egress_permitted = policy::global_egress_allowlist(&policies)
+            .is_none_or(|list| policy::upstream_allowed(&list, &service.host, service.port));
 
         let approval_meta = if decision.kind == policy::DecisionKind::RequireApproval {
             policy::matching_rule(
@@ -496,7 +500,13 @@ pub async fn handle(
         } else {
             None
         };
-        (decision, grant_used, permitted, approval_meta)
+        (
+            decision,
+            grant_used,
+            permitted,
+            egress_permitted,
+            approval_meta,
+        )
     };
 
     state
@@ -553,6 +563,35 @@ pub async fn handle(
             &ctx,
             &d,
             "deny_upstream",
+        );
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            d.reason,
+        )
+        .with_details(json!({ "receipt": receipt })));
+    }
+    if !egress_permitted {
+        let mut d = decision.clone();
+        d.kind = policy::DecisionKind::Deny;
+        d.reason = format!(
+            "upstream '{}:{}' blocked by global egress policy",
+            service.host, service.port
+        );
+        audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
+        let receipt = deny_receipt(
+            &state,
+            service_name,
+            &service,
+            &method_str,
+            &full_path,
+            raw_query,
+            &request_hash,
+            &body_sha256,
+            &ctx,
+            &d,
+            "deny_egress",
         );
         return Err(api_error(
             &ctx.request_id,
@@ -752,6 +791,9 @@ pub async fn handle(
     })?;
 
     // ---- Stream response, capped at MAX_RESP_BODY ----
+    // Scrub credential material: an upstream that echoes the injected
+    // secret must never hand it back to the agent.
+    let needles = crate::proxy::scrub_needles(&value, &credential_headers);
     let upstream_status = upstream_resp.status();
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream_resp.headers() {
@@ -763,9 +805,17 @@ pub async fn handle(
         {
             continue;
         }
+        let scrubbed;
+        let v_bytes: &[u8] = match std::str::from_utf8(v.as_bytes()) {
+            Ok(s) => {
+                scrubbed = crate::proxy::scrub_response_header(s, &needles);
+                scrubbed.as_bytes()
+            }
+            Err(_) => v.as_bytes(),
+        };
         if let (Ok(hn), Ok(hv)) = (
             axum::http::header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(v.as_bytes()),
+            HeaderValue::from_bytes(v_bytes),
         ) {
             resp_headers.append(hn, hv);
         }
@@ -795,6 +845,8 @@ pub async fn handle(
             }
         }
     }
+    // Content-Length was already stripped above — safe to rewrite.
+    crate::proxy::scrub_response_body(&mut resp_bytes, &needles);
     let elapsed = started.elapsed().as_millis() as u64;
     state.metrics.observe_proxy(elapsed);
 

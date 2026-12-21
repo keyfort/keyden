@@ -52,6 +52,18 @@ struct Claims {
     /// grants for audit (`access.breakglass` on use, API.md §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant_kind: Option<String>,
+    /// RFC 8705 sender-constraining: when present, the token is only
+    /// valid on requests bearing the mTLS client certificate whose
+    /// SHA-256 thumbprint (base64url, no pad) matches `x5t#S256`.
+    #[serde(rename = "cnf", default, skip_serializing_if = "Option::is_none")]
+    cnf: Option<Cnf>,
+}
+
+/// `cnf` claim (RFC 8705) — proof-of-possession binding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cnf {
+    #[serde(rename = "x5t#S256")]
+    pub x5t_s256: String,
 }
 
 /// Where a scoped grant came from.
@@ -90,6 +102,10 @@ pub struct VerifiedToken {
     pub grant: Option<GrantScope>,
     /// JWT id — revocation lists match on this (API.md §2.6).
     pub jti: String,
+    /// RFC 8705 `cnf.x5t#S256` — `Some` means the token is bound to a
+    /// specific mTLS client certificate and MUST NOT be accepted on
+    /// any other (or no) certificate.
+    pub cnf_x5t_s256: Option<String>,
 }
 
 /// Issues and describes broker access tokens.
@@ -187,7 +203,28 @@ impl TokenIssuer {
 
     /// Issue a signed JWT for the given principal.
     pub fn issue(&self, principal: &Principal) -> Result<String, TokenError> {
-        self.issue_inner(principal, None, None, None, self.ttl_secs)
+        self.issue_inner(principal, None, None, None, None, self.ttl_secs)
+    }
+
+    /// Issue a sender-constrained token (RFC 8705): the JWT carries
+    /// `cnf.x5t#S256` and is only accepted on requests presenting the
+    /// mTLS client certificate with that SHA-256 thumbprint. Used when
+    /// `/v1/token` is called over an mTLS-authenticated connection.
+    pub fn issue_with_cnf(
+        &self,
+        principal: &Principal,
+        x5t_s256: &str,
+    ) -> Result<String, TokenError> {
+        self.issue_inner(
+            principal,
+            None,
+            None,
+            None,
+            Some(Cnf {
+                x5t_s256: x5t_s256.to_string(),
+            }),
+            self.ttl_secs,
+        )
     }
 
     /// Issue an approval-grant token: same signature/claims as a
@@ -206,6 +243,7 @@ impl TokenIssuer {
             Some(secret_ref.to_string()),
             Some(deliveries.to_vec()),
             Some("approval"),
+            None,
             ttl_secs.min(3600),
         )
     }
@@ -226,6 +264,7 @@ impl TokenIssuer {
             Some(secret_ref.to_string()),
             Some(deliveries.to_vec()),
             Some("breakglass"),
+            None,
             ttl_secs.min(4 * 3600),
         )
     }
@@ -236,6 +275,7 @@ impl TokenIssuer {
         grant_secret_ref: Option<String>,
         grant_deliveries: Option<Vec<String>>,
         grant_kind: Option<&str>,
+        cnf: Option<Cnf>,
         ttl_secs: u64,
     ) -> Result<String, TokenError> {
         let now = SystemTime::now()
@@ -254,6 +294,7 @@ impl TokenIssuer {
             grant_secret_ref,
             grant_deliveries,
             grant_kind: grant_kind.map(str::to_string),
+            cnf,
         };
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
         header.kid = Some(self.kid.clone());
@@ -316,6 +357,7 @@ impl TokenIssuer {
                 attributes: c.attributes,
             },
             grant,
+            cnf_x5t_s256: c.cnf.map(|c| c.x5t_s256),
         })
     }
 
@@ -566,5 +608,29 @@ mod tests {
         // A foreign JWKS key must fail verification.
         let other = TokenIssuer::from_env().unwrap();
         assert!(verify_receipt_with_jwks(&jws, &other.jwks()).is_err());
+    }
+
+    #[test]
+    fn cnf_sender_constraining_round_trip() {
+        let issuer = TokenIssuer::from_env().unwrap();
+        let p = Principal {
+            id: "agent:x".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: Default::default(),
+        };
+        // Unconstrained token: no cnf claim.
+        let plain = issuer.issue(&p).unwrap();
+        assert!(issuer.verify_scoped(&plain).unwrap().cnf_x5t_s256.is_none());
+
+        // Bound token carries cnf.x5t#S256 through the round trip.
+        let bound = issuer.issue_with_cnf(&p, "thumbprint123").unwrap();
+        let v = issuer.verify_scoped(&bound).unwrap();
+        assert_eq!(v.cnf_x5t_s256.as_deref(), Some("thumbprint123"));
+
+        // Grants never carry cnf (they're minted server-side).
+        let grant = issuer
+            .issue_grant(&p, "static/prod/x", &["proxy".into()], 300)
+            .unwrap();
+        assert!(issuer.verify_scoped(&grant).unwrap().cnf_x5t_s256.is_none());
     }
 }

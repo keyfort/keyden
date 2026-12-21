@@ -30,6 +30,36 @@ pub struct PolicyFile {
     pub principals: Vec<PrincipalSelector>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Optional global egress allowlist — when any policy file
+    /// declares a non-empty `egress.allow`, EVERY proxied upstream
+    /// host must match it, regardless of which rules allow the
+    /// secret. This is the literal "agent can only reach these
+    /// hosts" firewall guarantee.
+    #[serde(default)]
+    pub egress: Option<EgressPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EgressPolicy {
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+/// Union of all `egress.allow` lists across policy files.
+/// `None` = no file declares egress (unrestricted); `Some(list)` =
+/// every proxied upstream host:port must satisfy `upstream_allowed`.
+pub fn global_egress_allowlist(policies: &[PolicyFile]) -> Option<Vec<String>> {
+    let lists: Vec<&[String]> = policies
+        .iter()
+        .filter_map(|p| p.egress.as_ref())
+        .map(|e| e.allow.as_slice())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lists.is_empty() {
+        None
+    } else {
+        Some(lists.concat())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1028,6 +1058,7 @@ rules:
             globals: Default::default(),
             principals: vec![],
             rules: vec![],
+            egress: None,
         }];
         let p = Principal {
             id: "w1".into(),
@@ -1629,5 +1660,39 @@ rules:
             errs2.iter().any(|e| e.contains("requires proxy delivery")),
             "expected proxy delivery lint error, got: {errs2:?}"
         );
+    }
+
+    #[test]
+    fn global_egress_allowlist_unions_across_files() {
+        let yaml1 = r#"
+policyVersion: 1
+name: p1
+egress:
+  allow: ["api.stripe.com", "api.github.com:443"]
+rules: []
+"#;
+        let yaml2 = r#"
+policyVersion: 1
+name: p2
+egress:
+  allow: ["*.example.com"]
+rules: []
+"#;
+        let yaml3 = r#"
+policyVersion: 1
+name: p3
+rules: []
+"#;
+        let p1: PolicyFile = serde_yaml::from_str(yaml1).unwrap();
+        let p2: PolicyFile = serde_yaml::from_str(yaml2).unwrap();
+        let p3: PolicyFile = serde_yaml::from_str(yaml3).unwrap();
+
+        let p3b: PolicyFile = serde_yaml::from_str(yaml3).unwrap();
+        assert_eq!(global_egress_allowlist(&[p3b]), None);
+        let list = global_egress_allowlist(&[p1, p2, p3]).unwrap();
+        assert!(upstream_allowed(&list, "api.stripe.com", 443));
+        assert!(upstream_allowed(&list, "api.github.com", 443));
+        assert!(upstream_allowed(&list, "x.example.com", 8443));
+        assert!(!upstream_allowed(&list, "evil.com", 443));
     }
 }
