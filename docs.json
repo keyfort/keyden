@@ -5,14 +5,14 @@
   "name": "Keyden",
   "description": "Action-bound credential firewall for workloads and autonomous AI agents — zero raw credentials, request-bound live approvals, and Ed25519-signed receipts.",
   "colors": {
-    "primary": "#0F766E",
-    "light": "#2DD4BF",
-    "dark": "#115E59"
+    "primary": "#245447",
+    "light": "#D8ED92",
+    "dark": "#1C4439"
   },
   "background": {
     "color": {
-      "light": "#FCFDFF",
-      "dark": "#090C0C"
+      "light": "#F5F4EE",
+      "dark": "#171E1B"
     }
   },
   "appearance": {
@@ -20,11 +20,11 @@
   },
   "fonts": {
     "heading": {
-      "family": "Geist",
-      "weight": 600
+      "family": "Inter",
+      "weight": 500
     },
     "body": {
-      "family": "Geist",
+      "family": "Inter",
       "weight": 400
     }
   },
@@ -35,10 +35,16 @@
     "eyebrows": "breadcrumbs",
     "codeblocks": {
       "theme": {
-        "light": "vitesse-light",
-        "dark": "vitesse-dark"
+        "light": "everforest-light",
+        "dark": "everforest-dark"
       }
     }
+  },
+  "search": {
+    "prompt": "Search Keyden docs, APIs, policies..."
+  },
+  "interaction": {
+    "drilldown": true
   },
   "thumbnails": {
     "preset": "ruled",
@@ -50,15 +56,17 @@
     "dark": "/docs/logo/dark.svg"
   },
   "contextual": {
-    "options": ["copy", "view", "chatgpt", "claude"]
+    "options": ["copy", "view", "chatgpt", "claude", "cursor", "mcp"]
   },
   "navigation": {
     "tabs": [
       {
         "tab": "Documentation",
+        "icon": "book-open",
         "groups": [
           {
             "group": "Get Started",
+            "icon": "compass",
             "pages": [
               "docs/introduction",
               "docs/quickstart",
@@ -67,6 +75,7 @@
           },
           {
             "group": "Action-Bound Gateway",
+            "icon": "shield-check",
             "pages": [
               "docs/gateway/service-aliases",
               "docs/gateway/actions",
@@ -76,6 +85,7 @@
           },
           {
             "group": "Identity & Backends",
+            "icon": "fingerprint",
             "pages": [
               "docs/auth/mtls",
               "docs/auth/oidc",
@@ -84,6 +94,7 @@
           },
           {
             "group": "Policy & Operations",
+            "icon": "sliders-horizontal",
             "pages": [
               "docs/policy-language",
               "docs/audit-webhooks",
@@ -94,15 +105,18 @@
       },
       {
         "tab": "API Reference",
+        "icon": "braces",
         "groups": [
           {
             "group": "Conventions",
+            "icon": "book-marked",
             "pages": [
               "docs/api-reference/overview"
             ]
           },
           {
             "group": "Data Plane",
+            "icon": "arrow-left-right",
             "pages": [
               "docs/api-reference/tokens",
               "docs/api-reference/data-plane",
@@ -112,6 +126,7 @@
           },
           {
             "group": "Control Plane",
+            "icon": "settings",
             "pages": [
               "docs/api-reference/admin"
             ]
@@ -120,9 +135,11 @@
       },
       {
         "tab": "CLI & SDKs",
+        "icon": "terminal",
         "groups": [
           {
             "group": "Developer Tools",
+            "icon": "wrench",
             "pages": [
               "docs/cli",
               "docs/sdks"
@@ -132,9 +149,11 @@
       },
       {
         "tab": "Architecture & RFCs",
+        "icon": "layers",
         "groups": [
           {
             "group": "RFCs & ADRs",
+            "icon": "landmark",
             "pages": [
               "docs/rfc/0001-action-bound-gateway",
               "docs/adr/0001-language-rust",
@@ -144,6 +163,7 @@
           },
           {
             "group": "Security & Runbooks",
+            "icon": "shield-alert",
             "pages": [
               "docs/THREAT-MODEL",
               "docs/RUNBOOK",
@@ -171,6 +191,44 @@
   "footer": {
     "socials": {
       "github": "https://github.com/keyfort/keyden"
-    }
+    },
+    "links": [
+      {
+        "header": "Product",
+        "items": [
+          { "label": "Introduction", "href": "/docs/introduction" },
+          { "label": "Quickstart", "href": "/docs/quickstart" },
+          { "label": "Core Concepts", "href": "/docs/concepts" },
+          { "label": "Deployment", "href": "/docs/deployment" }
+        ]
+      },
+      {
+        "header": "Action-Bound Gateway",
+        "items": [
+          { "label": "Service Aliases", "href": "/docs/gateway/service-aliases" },
+          { "label": "Capability Actions", "href": "/docs/gateway/actions" },
+          { "label": "Live Approvals", "href": "/docs/gateway/live-approvals" },
+          { "label": "Signed Receipts", "href": "/docs/gateway/receipts" }
+        ]
+      },
+      {
+        "header": "Developers",
+        "items": [
+          { "label": "API Reference", "href": "/docs/api-reference/overview" },
+          { "label": "CLI Reference", "href": "/docs/cli" },
+          { "label": "SDKs", "href": "/docs/sdks" },
+          { "label": "Policy Language", "href": "/docs/policy-language" }
+        ]
+      },
+      {
+        "header": "Architecture & Trust",
+        "items": [
+          { "label": "RFC-0001 Gateway", "href": "/docs/rfc/0001-action-bound-gateway" },
+          { "label": "Threat Model", "href": "/docs/THREAT-MODEL" },
+          { "label": "Operations Runbook", "href": "/docs/RUNBOOK" },
+          { "label": "GitHub", "href": "https://github.com/keyfort/keyden" }
+        ]
+      }
+    ]
   }
 }

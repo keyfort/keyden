@@ -1,4 +1,9 @@
-# Threat Model — Keyden Broker (v0.1)
+---
+title: "Threat Model"
+sidebarTitle: "Threat Model"
+description: "Assets, trust boundaries, attack vectors, and mitigations for the Keyden credential broker."
+icon: "shield-alert"
+---
 
 **Status**: Living document — update every release.
 **Scope**: Phase 1 broker (connectors, policy engine, delivery, audit).

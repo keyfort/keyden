@@ -1,4 +1,9 @@
-# ADR-0008: mTLS-first workload identity
+---
+title: "ADR-0008: mTLS-First Workload Identity"
+sidebarTitle: "ADR-0008: mTLS-First Identity"
+description: "Why X.509 client certificates and SPIFFE IDs are the primary workload identity mechanism over bearer tokens."
+icon: "lock"
+---
 
 - Status: Accepted
 - Date: 2026-12-21

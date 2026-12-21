@@ -1,4 +1,9 @@
-# RFC-0001: Action-Bound Credential Firewall (`/p/{service}/*`, Live Approvals, Signed Receipts)
+---
+title: "RFC-0001: Action-Bound Credential Firewall"
+sidebarTitle: "RFC-0001: Action-Bound Gateway"
+description: "Zero-rewrite /p/{service}/* aliases, HTTP capability attenuation, live request-hash-bound approvals, and Ed25519 signed receipts."
+icon: "file-check-2"
+---
 
 - **Status**: Implemented
 - **Author**: Keyden Engineering

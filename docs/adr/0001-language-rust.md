@@ -1,4 +1,9 @@
-# ADR-0001: Implementation language — Rust
+---
+title: "ADR-0001: Implementation Language — Rust"
+sidebarTitle: "ADR-0001: Rust Runtime"
+description: "Why Keyden is implemented in Rust for memory-safe credential handling and static binary distribution."
+icon: "cpu"
+---
 
 - **Status**: Accepted
 - **Date**: 2026-12-20

@@ -1,14 +1,35 @@
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap');
 
-/* Keyden — Obsidian & Signal Teal Design System */
+/* Keyden — Docket 02 Design System (Pine, Leaf, Clay & Chalk) */
 :root {
   --kd-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --kd-teal-600: #0F766E;
-  --kd-teal-400: #2DD4BF;
-  --kd-border-light: #E2ECEA;
-  --kd-border-dark: #182322;
-  --kd-surface-light: #F4F9F8;
-  --kd-surface-dark: #0F1515;
+
+  /* Docket 02 brand palette */
+  --kd-pine: #245447;
+  --kd-pine-hover: #1C4439;
+  --kd-pine-pressed: #15362D;
+  --kd-leaf: #D8ED92;
+  --kd-clay: #B96349;
+  --kd-chalk: #F5F4EE;
+  --kd-carbon: #171E1B;
+  --kd-mineral: #242F29;
+  --kd-ink: #202A25;
+  --kd-stone: #5C6961;
+  --kd-sage: #B6C3B9;
+
+  /* Light surfaces & hairlines */
+  --kd-panel-light: #FFFFFF;
+  --kd-subtle-light: #EEF1E9;
+  --kd-border-light: #DCE3D9;
+  --kd-border-strong-light: #C6D1C6;
+  --kd-selection-bg-light: #E5EEE7;
+
+  /* Dark surfaces & hairlines */
+  --kd-panel-dark: #242F29;
+  --kd-subtle-dark: #1E2823;
+  --kd-border-dark: #303F37;
+  --kd-border-strong-dark: #41554A;
+  --kd-selection-bg-dark: #344638;
 }
 
 html {
@@ -17,29 +38,68 @@ html {
   text-rendering: optimizeLegibility;
 }
 
-/* Precision heading tracking (Stripe / Linear / Vercel cadence) */
+/* Text selection honors Docket 02 selection tokens */
+::selection {
+  background-color: var(--kd-selection-bg-light);
+  color: var(--kd-pine);
+}
+
+.dark ::selection {
+  background-color: var(--kd-selection-bg-dark);
+  color: var(--kd-leaf);
+}
+
+/* Editorial Inter typography hierarchy (Docket 02 scale + Stripe clarity) */
 [data-layout-item="page-title"],
 [data-layout-item="content"] h1 {
-  letter-spacing: -0.03em;
-  font-weight: 600;
+  letter-spacing: -0.025em;
+  font-weight: 500;
+  color: var(--kd-ink);
+}
+
+.dark [data-layout-item="page-title"],
+.dark [data-layout-item="content"] h1 {
+  color: var(--kd-chalk);
 }
 
 [data-layout-item="content"] h2 {
-  letter-spacing: -0.024em;
-  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-weight: 500;
 }
 
 [data-layout-item="content"] h3 {
-  letter-spacing: -0.016em;
+  letter-spacing: -0.012em;
   font-weight: 600;
 }
 
 [data-layout-item="eyebrow"] {
-  letter-spacing: 0.04em;
-  font-weight: 500;
+  font-size: 0.72rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-weight: 600;
 }
 
-/* Monospace discipline: JetBrains Mono with ligatures off so operators (!=, <=, ->) stay unambiguous */
+/* Docket 02 icon discipline (1.75px rounded strokes) */
+[data-layout-item="sidebar"] svg,
+[data-layout-item="tabs"] svg,
+[data-component-item="icon"] svg {
+  stroke-width: 1.75;
+}
+
+/* Dark-mode primary CTA contrast: Carbon ink on luminous Leaf fill */
+.dark [data-layout-item="navbar-primary"],
+.dark [data-layout-item="navbar-primary"] * {
+  color: var(--kd-carbon) !important;
+  font-weight: 600;
+}
+
+/* Frosted sticky navbar with hairline Docket divider */
+[data-layout-item="navbar"] {
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Monospace discipline: JetBrains Mono with ligatures off for unambiguous security operators */
 code,
 pre,
 kbd,
@@ -51,51 +111,65 @@ samp,
   font-feature-settings: "liga" 0, "calt" 0;
 }
 
-/* Crisp inline code pills */
+/* Crisp inline code pills resting on Chalk / Carbon */
 [data-layout-item="content"] :not(pre) > code {
   font-size: 0.84em;
   font-weight: 500;
-  padding: 0.14rem 0.38rem;
+  padding: 0.14rem 0.4rem;
   border-radius: 5px;
   border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-surface-light);
+  background-color: var(--kd-subtle-light);
+  color: var(--kd-ink);
 }
 
 .dark [data-layout-item="content"] :not(pre) > code {
   border-color: var(--kd-border-dark);
-  background-color: var(--kd-surface-dark);
+  background-color: var(--kd-panel-dark);
+  color: var(--kd-chalk);
 }
 
-/* Elevated code block framing */
+/* Elevated Docket 02 panel framing for code blocks */
 [data-component-item="code-block"] {
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--kd-border-light);
+  box-shadow: 0 1px 2px rgba(32, 42, 37, 0.04);
 }
 
 .dark [data-component-item="code-block"] {
   border-color: var(--kd-border-dark);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
-/* Architectural documentation tables with tabular numbers */
+/* Elevated documentation tables with tabular numbers */
 [data-component-item="docs-table"] {
   font-variant-numeric: tabular-nums;
+  border-radius: 12px;
+  border: 1px solid var(--kd-border-light);
+  background-color: var(--kd-panel-light);
+  overflow: hidden;
+}
+
+.dark [data-component-item="docs-table"] {
+  border-color: var(--kd-border-dark);
+  background-color: var(--kd-panel-dark);
 }
 
 [data-component-item="docs-table-header-cell"] {
-  font-size: 0.75rem;
-  letter-spacing: 0.04em;
+  font-size: 0.72rem;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   font-weight: 600;
+  color: var(--kd-stone);
+  background-color: var(--kd-subtle-light);
+}
+
+.dark [data-component-item="docs-table-header-cell"] {
+  color: var(--kd-sage);
+  background-color: var(--kd-subtle-dark);
 }
 
 [data-component-item="docs-table-cell"] {
   line-height: 1.55;
-}
-
-/* Subtle frosted header chrome */
-[data-layout-item="navbar"] {
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
 }
 
 /* Crisp API endpoint bars */
@@ -103,17 +177,35 @@ samp,
   font-family: var(--kd-font-mono);
   font-variant-numeric: tabular-nums;
   border-radius: 10px;
+  border: 1px solid var(--kd-border-light);
+  background-color: var(--kd-panel-light);
 }
 
-/* Clean breathing room around Mermaid architecture diagrams */
+.dark [data-component-item="api-endpoint"] {
+  border-color: var(--kd-border-dark);
+  background-color: var(--kd-panel-dark);
+}
+
+/* Elevated Mermaid architecture diagram container */
 [data-component-item="mermaid"] {
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-surface-light);
-  padding: 1.25rem;
+  background-color: var(--kd-panel-light);
+  padding: 1.5rem;
+  box-shadow: 0 1px 2px rgba(32, 42, 37, 0.04);
 }
 
 .dark [data-component-item="mermaid"] {
   border-color: var(--kd-border-dark);
-  background-color: var(--kd-surface-dark);
+  background-color: var(--kd-panel-dark);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+/* Callouts with crisp Docket 02 radii and semantic Clay/Pine warmth */
+[data-component-item="alert"] {
+  border-radius: 12px;
+}
+
+[data-component-item="alert"][data-variant="warning"] {
+  border-color: rgba(185, 99, 73, 0.35);
 }

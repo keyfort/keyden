@@ -1,4 +1,9 @@
-# ADR-0009: Broker-to-backend identity & credential lifecycle
+---
+title: "ADR-0009: Broker-to-Backend Identity & Lifecycle"
+sidebarTitle: "ADR-0009: Backend Identity"
+description: "How the Keyden broker authenticates to AWS Secrets Manager, HashiCorp Vault, GCP, and Azure backends."
+icon: "key-round"
+---
 
 - **Status**: Accepted
 - **Date**: 2026-12-21

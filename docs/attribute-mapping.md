@@ -1,4 +1,9 @@
-# Attribute Mapping
+---
+title: "Attribute Mapping"
+sidebarTitle: "Attribute Mapping"
+description: "How mTLS SPIFFE SANs, Kubernetes ServiceAccounts, cloud IAM, and OIDC claims map to policy Principal attributes."
+icon: "tags"
+---
 
 How external identity claims become policy-matchable `Principal.attributes`.
 POLICY.md §4 references this doc — keep it in sync with the identity plane.

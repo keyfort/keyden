@@ -1,4 +1,9 @@
-# Testing
+---
+title: "Testing Guide"
+sidebarTitle: "Testing Guide"
+description: "Unit tests, property tests, clippy/fmt checks, and live connector integration suites."
+icon: "flask-conical"
+---
 
 ## Unit + property tests
 

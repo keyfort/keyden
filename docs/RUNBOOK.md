@@ -1,4 +1,9 @@
-# keyden Runbook
+---
+title: "Operations Runbook"
+sidebarTitle: "Operations Runbook"
+description: "Production triage, Prometheus metrics, readiness checks, and incident recovery procedures for Keyden."
+icon: "activity"
+---
 
 Operational guide for the keyden credential broker. Metrics are exposed
 at `GET /metrics` (Prometheus text); audit events at `GET /admin/v1/audit`;
