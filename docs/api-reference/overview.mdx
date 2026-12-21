@@ -1,0 +1,47 @@
+---
+title: "API Overview & Conventions"
+description: "Authentication, error envelopes, idempotency, rate limits, and pagination across Keyden REST APIs."
+icon: "book-open"
+---
+
+Keyden exposes a Stripe-aligned HTTP API split into two planes:
+
+- **Data plane**: `/v1/*` and `/p/{service}/*` — authenticated by mTLS client certificate (primary) or short-lived Ed25519 bearer JWT (`Authorization: Bearer <token>`).
+- **Control plane**: `/admin/v1/*` — gated by `X-Admin-Token` (constant-time compared against `KEYDEN_ADMIN_TOKEN`; unset disables the entire admin plane).
+
+## Error envelope
+
+Every non-2xx response returns a uniform JSON body that **never** includes secret material:
+
+```json
+{
+  "error": {
+    "code": "PERMISSION_DENIED",
+    "message": "no matching allow rule",
+    "request_id": "01948b12-7c90-7000-8000-...",
+    "details": {}
+  }
+}
+```
+
+### Standard error codes
+
+| HTTP | Code | Meaning |
+| --- | --- | --- |
+| `400` | `VALIDATION` | Invalid secret ref, bad HTTP method, path traversal sequence, missing `Idempotency-Key`, or invalid approval exchange. |
+| `401` | `UNAUTHENTICATED` / `TOKEN_EXPIRED` | Missing/invalid bearer JWT, expired token, or bad `X-Admin-Token`. |
+| `403` | `PERMISSION_DENIED` | Policy denied the request (explicit `deny`, default-deny, or `access.upstreams` mismatch). |
+| `403` | `APPROVAL_REQUIRED` | Matched `require_approval`. For `exact_request`, `error.details` carries `approval_id`, `request_hash`, and `retry_header`. |
+| `403` | `APPROVAL_DENIED` / `APPROVAL_EXPIRED` / `APPROVAL_INVALID` | Bound approval denied, expired, mismatched digest, or already consumed. |
+| `403` | `PRINCIPAL_DISABLED` / `SECRET_REVOKED` | Kill switch active for caller principal or target secret ref. |
+| `404` | `NOT_FOUND` | Unknown service alias, backend, secret, or approval ID. |
+| `413` | `VALIDATION` | Request body exceeded `1 MiB`. |
+| `429` | `RATE_LIMITED` | Rate limit exceeded; inspect `Retry-After` header. |
+| `502` / `504` | `BACKEND_ERROR` / `UPSTREAM_TIMEOUT` | Secret backend or upstream API error/timeout. |
+
+## Conventions
+
+- **Request IDs**: Send `X-Request-Id` or let Keyden mint a UUIDv7; echoed in `X-Request-Id` response headers and `error.request_id`.
+- **Idempotency**: `POST /v1/inject`, `/v1/list`, `/v1/proxy`, `/v1/approvals`, and `/v1/approvals/{id}/use` require `Idempotency-Key` (≤ 255 chars). Non-secret responses replay with `Idempotent-Replayed: true`; secret responses (`/v1/inject`) are deliberately never cached broker-side.
+- **Rate limits**: Every response includes `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`. Defaults: `600 req/min/principal`, `1000 secret fetches/hour/principal`, `20 approvals/day/principal`.
+- **Health & discovery**: `GET /healthz`, `GET /readyz`, `GET /metrics`, and `GET /.well-known/jwks.json`.

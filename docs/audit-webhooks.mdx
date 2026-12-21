@@ -1,0 +1,70 @@
+---
+title: "Audit Log & Webhooks"
+description: "Tamper-evident SHA-256 hash-chained audit logs, real-time export sinks, and HMAC-signed webhooks."
+icon: "scroll"
+---
+
+Every data-plane decision, secret access, approval vote, revocation, and policy reload is written to an append-only JSONL audit log (`KEYDEN_AUDIT_LOG`, default `audit.jsonl`) before the broker finishes processing the request.
+
+## Hash-chained audit log
+
+Each line is a JSON `AuditEvent` containing `prev_hash` and `hash = sha256(canonical_event_without_hash + prev_hash)`. Modifying, reordering, or deleting a single historical line breaks the chain immediately.
+
+Verify integrity locally or remotely:
+
+<CodeGroup>
+  ```bash Local file verification
+  keyden audit verify ./audit.jsonl
+  ```
+
+  ```bash Remote broker verification
+  KEYDEN_URL=https://keyden.internal:8400 \
+  KEYDEN_ADMIN_TOKEN=$KEYDEN_ADMIN_TOKEN \
+  keyden audit verify-remote
+  ```
+
+  ```bash Filterable audit query
+  keyden audit query --principal-id agent:support-bot --since 1h --limit 50
+  ```
+</CodeGroup>
+
+## Near-real-time export sinks (`KEYDEN_AUDIT_EXPORT`)
+
+Stream sealed audit events asynchronously to SIEMs and log pipelines using a comma-separated `KEYDEN_AUDIT_EXPORT` spec (at-least-once delivery with bounded retries and dead-letter file replay):
+
+| Sink spec | Behavior |
+| --- | --- |
+| `stdout` | Writes each sealed JSON event line to stdout (ideal for Kubernetes / Datadog / Fluent Bit log collectors). |
+| `file:<path>` | Appends to a rotating JSONL file (`10 MiB` rotation). |
+| `webhook:<https-url>` | POSTs sealed events signed with HMAC-SHA256 using `KEYDEN_AUDIT_WEBHOOK_SECRET`. |
+
+```bash
+export KEYDEN_AUDIT_EXPORT="stdout,webhook:https://siem.internal/ingest/keyden"
+export KEYDEN_AUDIT_WEBHOOK_SECRET="whsec_..."
+```
+
+## Event webhooks
+
+Register webhook endpoints via the admin plane to drive Slack approval bots, PagerDuty alerts, or SIEM triggers:
+
+| Event | When emitted |
+| --- | --- |
+| `approval.requested` | New secret-scoped or `exact_request` bound approval opened (includes `bound_request` and `request_hash`). |
+| `approval.decided` | Approval reaches quorum or is denied. |
+| `access.denied` | Policy denial, disabled principal, or revocation event. |
+| `access.breakglass` | Dual-approved emergency break-glass grant issued. |
+| `webhook.test` | Synthetic test event from `POST /admin/v1/webhooks/{id}/test`. |
+
+### Verifying webhook signatures
+
+Every delivery carries an `X-Broker-Signature` header (`t=<unix>,v1=<hex-hmac-sha256>`). Compute `HMAC-SHA256(signing_secret, "{t}.{raw_body}")` and compare in constant time before trusting the payload.
+
+```bash
+# Register a webhook (prints the signing secret once)
+keyden webhook add https://bot.internal/keyden-events \
+  --event approval.requested \
+  --event access.denied
+
+# Send a test delivery
+keyden webhook test whk_019...
+```

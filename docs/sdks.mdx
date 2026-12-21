@@ -1,0 +1,42 @@
+---
+title: "TypeScript & Rust SDKs"
+description: "First-party zero-dependency TypeScript client and native Rust SDK."
+icon: "code"
+---
+
+For standard HTTP APIs, we recommend routing existing vendor SDKs through [Service Aliases (`/p/{service}/*`)](/docs/gateway/service-aliases) so you write zero Keyden-specific boilerplate. When your application needs programmatic secret injection, OIDC exchange, or explicit proxy calls, use the official TypeScript or Rust SDKs.
+
+## TypeScript SDK (`sdks/typescript`)
+
+Zero runtime dependencies — uses native `fetch` (Node ≥ 18, Deno, Bun, Cloudflare Workers, browsers). Every `POST` automatically attaches a fresh `Idempotency-Key`.
+
+```ts
+import { KeydenClient, exchangeGithubOidc, exchangeOidcToken } from "keyden";
+
+// Bootstrap from Kubernetes projected ServiceAccount token or GitHub OIDC
+const { access_token } = await exchangeOidcToken(
+  saToken,
+  "https://keyden.internal:8400",
+);
+
+const keyden = new KeydenClient("https://keyden.internal:8400", access_token);
+
+// Inspect resolved identity
+const { principal } = await keyden.whoami();
+
+// Fetch a secret (audited; never cached broker-side)
+const secret = await keyden.inject("aws-sm/prod/api/key");
+
+// Paginate secret metadata (never returns values)
+for await (const meta of keyden.listAll("aws-sm/prod/")) {
+  console.log(meta.name, meta.last_rotated_at);
+}
+```
+
+### Handling errors
+
+Non-2xx responses throw a typed `KeydenError` exposing `status`, `code` (`PERMISSION_DENIED`, `APPROVAL_REQUIRED`, `TOKEN_EXPIRED`, `RATE_LIMITED`, …), `requestId`, and `details` (including `approval_id` and `request_hash` for exact-request approvals).
+
+## Rust SDK (`crates/keyden-sdk`)
+
+Add `keyden-sdk` from the workspace to call Keyden natively over mTLS or bearer JWT from Rust services and agents, and import `keyden_core::token::verify_receipt_with_jwks` to verify `X-Keyden-Receipt` JWS headers offline in your own services.

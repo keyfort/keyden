@@ -1,0 +1,82 @@
+---
+title: "Production Deployment"
+description: "Container image, Helm chart, Prometheus observability, and complete server environment reference."
+icon: "server"
+---
+
+Keyden deploys as a single stateless-plus-PVC Rust binary (`keyden-server`). The repository ships a multi-stage non-root `Dockerfile`, a Kubernetes Helm chart (`deploy/helm/keyden`), and Prometheus alert rules (`deploy/prometheus/keyden-alerts.yaml`).
+
+## Production checklist
+
+<AccordionGroup>
+  <Accordion title="1. Enable mTLS and persist the Ed25519 signing key">
+    Set `KEYDEN_TLS_CERT`, `KEYDEN_TLS_KEY`, `KEYDEN_TLS_CLIENT_CA`, and `KEYDEN_SIGNING_KEY`. Never run production in plaintext dev mode or with an ephemeral signing key (restarts would invalidate active JWTs and `X-Keyden-Receipt` verification).
+  </Accordion>
+  <Accordion title="2. Isolate state files on encrypted persistent storage">
+    Mount a `0700` volume for `KEYDEN_AUDIT_LOG`, `KEYDEN_APPROVALS_FILE`, `KEYDEN_WEBHOOKS_FILE`, `KEYDEN_DISABLED_FILE`, and `KEYDEN_REVOCATIONS_FILE`. Keyden writes state files atomically with `0600` permissions.
+  </Accordion>
+  <Accordion title="3. Pin OIDC audiences & strong admin token">
+    Set `KEYDEN_GITHUB_AUDIENCE` when using GitHub Actions OIDC, and generate a high-entropy `KEYDEN_ADMIN_TOKEN` (at least 32 random bytes). Leaving `KEYDEN_ADMIN_TOKEN` unset disables the admin plane completely (fail-closed).
+  </Accordion>
+  <Accordion title="4. Export audit logs off-box">
+    Enable `KEYDEN_AUDIT_EXPORT=stdout` (or a webhook SIEM sink) so audit events leave the pod immediately in addition to the local hash-chained JSONL file.
+  </Accordion>
+</AccordionGroup>
+
+## Docker & Helm
+
+<CodeGroup>
+  ```bash Docker build & run
+  docker build -t keyden:latest .
+  docker run -p 8400:8400 \
+    -v /etc/keyden/policies:/etc/keyden/policies:ro \
+    -v /etc/keyden/services.yaml:/etc/keyden/services.yaml:ro \
+    -v /var/lib/keyden:/var/lib/keyden \
+    -e KEYDEN_BIND=0.0.0.0 \
+    -e KEYDEN_POLICY_DIR=/etc/keyden/policies \
+    -e KEYDEN_SERVICES_FILE=/etc/keyden/services.yaml \
+    -e KEYDEN_AUDIT_LOG=/var/lib/keyden/audit.jsonl \
+    -e KEYDEN_LOG_FORMAT=json \
+    keyden:latest
+  ```
+
+  ```bash Helm install
+  helm upgrade --install keyden ./deploy/helm/keyden \
+    --namespace keyden-system --create-namespace \
+    -f values.prod.yaml
+  ```
+</CodeGroup>
+
+## Observability (`GET /metrics`)
+
+Keyden exposes Prometheus text exposition at `/metrics` with bounded cardinality (all `/p/{service}/...` routes normalize to `/p/{service}`):
+
+- `keyden_http_requests_total{path,status}` — HTTP request volume by normalized path and status class.
+- `keyden_secret_requests_total{op,decision}` — Policy outcomes (`allow`, `deny`, `require_approval`) across `inject`, `proxy`, and `list`.
+- `keyden_proxy_latency_seconds` — Fixed-bucket histogram for upstream proxy latency.
+- `keyden_approvals_pending` — Current pending approval queue depth.
+- `keyden_tokens_issued_total` / `keyden_webhook_deliveries_total` — Auth and webhook counters.
+
+## Environment variables reference
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KEYDEN_BIND` / `KEYDEN_PORT` | `127.0.0.1` / `8400` | Listen address and port. |
+| `KEYDEN_POLICY_DIR` | `policies` | Directory of YAML policy files. |
+| `KEYDEN_SERVICES_FILE` | *(unset)* | YAML service alias registry for `/p/{service}/*`. |
+| `KEYDEN_SIGNING_KEY` | *(ephemeral)* | PKCS8 Ed25519 PEM for JWTs & `X-Keyden-Receipt`. |
+| `KEYDEN_TOKEN_TTL_SECS` | `900` | Issued bearer JWT lifetime (seconds). |
+| `KEYDEN_TLS_CERT` / `KEYDEN_TLS_KEY` / `KEYDEN_TLS_CLIENT_CA` | *(unset)* | Enables mTLS server and client-cert verification. |
+| `KEYDEN_ADMIN_TOKEN` | *(disabled)* | Constant-time `X-Admin-Token` secret for `/admin/v1/*`. |
+| `KEYDEN_AUDIT_LOG` | `audit.jsonl` | Hash-chained JSONL audit log path. |
+| `KEYDEN_AUDIT_EXPORT` | *(unset)* | Comma-separated export sinks (`stdout`, `file:...`, `webhook:...`). |
+| `KEYDEN_AUDIT_WEBHOOK_SECRET` | *(unset)* | HMAC-SHA256 secret for audit webhook sink. |
+| `KEYDEN_APPROVALS_FILE` | `approvals.json` | Persistent approval store path. |
+| `KEYDEN_WEBHOOKS_FILE` | `webhooks.json` | Registered webhook subscriptions path. |
+| `KEYDEN_DISABLED_FILE` | `disabled.json` | Disabled principal kill-switch store path. |
+| `KEYDEN_REVOCATIONS_FILE` | `revocations.json` | Revoked secret refs and grant JTIs store path. |
+| `KEYDEN_PROXY_TIMEOUT_SECS` | `30` | Upstream HTTP request timeout for `/v1/proxy` and `/p/*`. |
+| `KEYDEN_GITHUB_AUDIENCE` | *(any)* | Expected `aud` claim on GitHub Actions OIDC tokens. |
+| `KEYDEN_OIDC_ISSUERS` | `[]` | JSON array of trusted generic OIDC issuers. |
+| `KEYDEN_ROTATION_JOBS` | `[]` | JSON array of scheduled secret rotation jobs. |
+| `KEYDEN_LOG_FORMAT` | `pretty` | Set to `json` for structured JSON server logs. |

@@ -1,0 +1,83 @@
+---
+title: "Policy Language"
+description: "Complete YAML schema, evaluation order, static linter rules, and dry-run tooling."
+icon: "file-code"
+---
+
+Keyden policies are versioned YAML files stored in Git (`KEYDEN_POLICY_DIR`, default `./policies`). Every `*.yaml` and `*.yml` file under the policy directory is loaded recursively, statically linted, and compiled in memory.
+
+## Evaluation order (fail-closed)
+
+For every request `(principal, secret_ref, operation, delivery, eval_context)`:
+
+1. **Pre-policy kill switch**: if `principal.id` is disabled or `secret_ref` is revoked → **DENY**.
+2. **Explicit `deny` rules**: if *any* `effect: deny` rule matches → **DENY** (absolute — never overridden by grants or break-glass).
+3. **`require_approval` rules**: if *any* `effect: require_approval` rule matches → **REQUIRE_APPROVAL** (upgraded to ALLOW only by a matching grant or `exact_request` bound approval).
+4. **`allow` rules**: if *any* `effect: allow` rule matches → **ALLOW**.
+5. **Default**: **DENY**.
+
+## Schema reference
+
+```yaml
+policyVersion: 1
+name: payments-policy
+
+rules:
+  - name: allow-readonly-customers
+    effect: allow                      # allow | deny | require_approval
+    when:
+      principal:
+        type: agent                    # workload | agent | human
+        attributes:
+          team: ["support", "ops-*"]   # glob match; any value in list matches (OR)
+      env: prod                        # matches principal.attributes["env"]
+      source_cidr: ["10.0.0.0/8"]      # client IP must fall within at least one CIDR
+      time: "09:00-17:00 UTC"          # UTC window; overnight windows (22:00-06:00) wrap cleanly
+    access:
+      secrets: ["aws-sm/prod/stripe*"] # glob patterns against backend/path
+      operations: ["read"]             # read | list | write | rotate | *
+      delivery: ["proxy"]              # inject | proxy | any
+      upstreams: ["api.stripe.com"]    # egress allowlist (host or host:port globs)
+      actions:                         # HTTP capability patterns ("METHOD host/path-glob")
+        - "GET api.stripe.com/v1/customers/*"
+      ttl: 15m                         # max grant TTL for require_approval (e.g. 5m, 1h)
+      approvers: ["role:lead"]         # exact principal id or role:<value>
+      min_approvals: 2                 # M-of-N distinct approvers required
+      approval_binding: exact_request  # secret (default) | exact_request
+```
+
+### Field semantics
+
+| Field | Matching semantics |
+| --- | --- |
+| `when.principal.type` | Exact match against `workload`, `agent`, or `human`. |
+| `when.principal.attributes` | Every listed key must match (AND); within a key's list, any glob pattern matches (OR). |
+| `when.env` | Exact match against `principal.attributes["env"]`. |
+| `when.source_cidr` | Request IP must fall inside at least one CIDR; unknown IP fails closed. |
+| `when.time` | `HH:MM-HH:MM UTC` (optional weekday prefix). Overnight ranges like `22:00-06:00 UTC` wrap across midnight. |
+| `access.secrets` | `*` wildcard glob matched against `backend/path` (version suffix stripped). |
+| `access.operations` | `read`, `list`, `write`, `rotate`, or `*`. |
+| `access.delivery` | `inject`, `proxy`, or `any` (required on `read` rules). |
+| `access.upstreams` | Egress allowlist for `proxy` delivery (`host` or `host:port` globs). Empty = unrestricted. |
+| `access.actions` | `"METHOD host[/path-glob]"` matched against canonicalized proxy actions. Empty = unrestricted. |
+| `access.approval_binding` | `"secret"` (reusable time-boxed grant JWT) or `"exact_request"` (single-use request-hash bound). |
+
+## Static linter (`keyden policy lint`)
+
+Keyden treats any invalid or unenforceable policy construct as a **hard lint error**, refusing to load or hot-reload broken policies:
+
+- Unsupported `policyVersion` (must be `1`).
+- Duplicate rule names within a policy file.
+- `require_approval` rule missing `approvers`.
+- `approval_binding` set on a rule whose `effect` is not `require_approval`.
+- `approval_binding: exact_request` on a rule whose `delivery` excludes `proxy`/`any`.
+- Malformed `source_cidr`, `time`, `ttl`, or `actions` patterns.
+
+```bash
+# Validate in CI before merge
+keyden policy lint ./policies
+
+# Hot-reload without restarting keyden-server
+curl -X POST https://keyden.internal:8400/admin/v1/policies/reload \
+  -H "X-Admin-Token: $KEYDEN_ADMIN_TOKEN"
+```

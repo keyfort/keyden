@@ -1,0 +1,66 @@
+---
+title: "Admin Control Plane"
+description: "Policy reload & explain, audit query & verification, services, connectors, kill switch, break-glass, and webhooks."
+icon: "sliders"
+---
+
+All `/admin/v1/*` routes require `X-Admin-Token` matching `KEYDEN_ADMIN_TOKEN` (constant-time comparison). Leaving `KEYDEN_ADMIN_TOKEN` unset disables the entire admin plane.
+
+## Services & connectors
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/v1/services` | Lists configured `/p/{service}` aliases, upstream bases, `secret_ref` names, and credential types (never values). |
+| `GET /admin/v1/connectors` | Lists compiled secret backends and health status. |
+
+## Policy management & dry-run
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/v1/policies` | Lists loaded policy files and rule counts. |
+| `POST /admin/v1/policies/lint` | Validates a YAML policy payload without loading it. |
+| `POST /admin/v1/policies/reload` | Atomically reloads and lints `KEYDEN_POLICY_DIR` with zero downtime (fails closed on lint errors). |
+| `POST /admin/v1/explain` | Dry-runs policy evaluation for a synthetic principal + secret + optional `action` (`"METHOD host/path"`), returning a full per-rule decision trace. |
+
+```bash
+curl -s -X POST https://keyden.internal:8400/admin/v1/explain \
+  -H "X-Admin-Token: $KEYDEN_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "principal_id": "agent:support-bot",
+    "principal_type": "agent",
+    "attributes": { "team": "support" },
+    "secret_ref": "aws-sm/prod/stripe-secret-key",
+    "operation": "read",
+    "delivery_mode": "proxy",
+    "action": "POST api.stripe.com/v1/refunds"
+  }' | jq
+```
+
+## Audit & principals
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/v1/audit` | Cursor-paginated audit query (`?event=`, `?principal_id=`, `?decision=`, `?secret_ref=`, `?since=1h`, `?limit=100`, `?starting_after=`). |
+| `GET /admin/v1/audit/verify` | Walks the on-disk JSONL audit chain and verifies every SHA-256 link. |
+| `GET /admin/v1/agents` | Lists principals observed in the audit log with first/last seen timestamps and request counts. |
+
+## Kill switch, revocation & break-glass
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/v1/principals/disabled` | Lists disabled principal IDs. |
+| `POST /admin/v1/principals/{id}/disable` | Disables a principal immediately and aborts any paused live approval waits. |
+| `POST /admin/v1/principals/{id}/enable` | Re-enables a disabled principal. |
+| `POST /admin/v1/revoke` | Unified kill switch (`target: { type: "principal" \| "approval" \| "secret_ref", value: "..." }`); wakes paused waits immediately. |
+| `GET /admin/v1/revocations` | Lists quarantined `secret_ref`s and revoked grant JTIs. |
+| `POST /admin/v1/breakglass` | Dual-approved emergency grant (requires distinct `second_approver`, capped at `4h`, audited as `access.breakglass`; still cannot override `effect: deny`). |
+
+## Webhooks
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /admin/v1/webhooks` | Lists registered webhooks (signing secrets hidden). |
+| `POST /admin/v1/webhooks` | Registers a webhook URL + event filter; returns signing secret once. |
+| `DELETE /admin/v1/webhooks/{id}` | Removes a webhook subscription. |
+| `POST /admin/v1/webhooks/{id}/test` | Sends a signed `webhook.test` delivery. |

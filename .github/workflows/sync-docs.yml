@@ -1,0 +1,83 @@
+name: Sync Docs to keyfort/docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "docs.json"
+      - ".github/workflows/sync-docs.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-docs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout keyfort/keyden (source)
+        uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Validate docs.json links and assets
+        working-directory: source
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          cfg = json.load(open("docs.json"))
+          missing = []
+          for asset in [
+              cfg.get("favicon"),
+              cfg.get("logo", {}).get("light"),
+              cfg.get("logo", {}).get("dark"),
+          ]:
+              if asset and not os.path.exists(asset.lstrip("/")):
+                  missing.append(f"asset:{asset}")
+          pages = []
+          for tab in cfg["navigation"]["tabs"]:
+              for grp in tab["groups"]:
+                  pages.extend(grp["pages"])
+          for p in pages:
+              if not (os.path.exists(p + ".mdx") or os.path.exists(p + ".md")):
+                  missing.append(f"page:{p}")
+          if missing:
+              print("Missing targets in docs.json:", missing)
+              sys.exit(1)
+          print(f"Validated {len(pages)} pages and all assets.")
+          PY
+
+      - name: Checkout keyfort/docs (mirror target)
+        uses: actions/checkout@v4
+        with:
+          repository: keyfort/docs
+          ref: main
+          path: target
+          token: ${{ secrets.DOCS_SYNC_TOKEN }}
+          persist-credentials: true
+
+      - name: Mirror docs/ and docs.json to keyfort/docs
+        env:
+          SRC_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p target/docs
+          rsync -a --delete source/docs/ target/docs/
+          cp source/docs.json target/docs.json
+
+          cd target
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No documentation changes to publish."
+            exit 0
+          fi
+
+          git config user.name "keyden-docs-sync"
+          git config user.email "docs-sync@keyfort.dev"
+          git add docs docs.json
+          SHORT_SHA="${SRC_SHA:0:7}"
+          git commit -m "docs: sync from keyfort/keyden@${SHORT_SHA}"
+          git push origin main
