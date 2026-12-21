@@ -570,6 +570,9 @@ async fn set_disabled(
             e,
         )
     })?;
+    if disabled {
+        state.approval_notify.notify_waiters();
+    }
     let mut ev = AuditEvent::new(if disabled {
         "principal.disabled"
     } else {
@@ -714,10 +717,7 @@ pub async fn breakglass(
                 &secret_ref,
                 Operation::Read,
                 delivery,
-                &policy::EvalContext {
-                    source_ip: None,
-                    timestamp: ctx.timestamp,
-                },
+                &policy::EvalContext::at(ctx.timestamp, None),
             );
             if decision.kind == policy::DecisionKind::Deny {
                 return Err(api_error(
@@ -937,39 +937,54 @@ pub async fn revoke(
                     })?;
                 }
                 keyden_core::approvals::ApprovalStatus::Approved => {
-                    // The grant JWT is already minted — denylist its
-                    // jti so the bearer token dies on next use.
-                    let token = approval.grant_token.clone().ok_or_else(|| {
-                        api_error(
-                            &ctx.request_id,
-                            StatusCode::CONFLICT,
-                            "CONFLICT",
-                            "approved approval has no stored grant token",
-                        )
-                    })?;
-                    drop(approvals);
-                    let jti = jwt_jti(&token).ok_or_else(|| {
-                        api_error(
-                            &ctx.request_id,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "STORE_ERROR",
-                            "could not read jti from stored grant token",
-                        )
-                    })?;
-                    state
-                        .revocations
-                        .lock()
-                        .unwrap()
-                        .revoke_grant_jti(&jti)
-                        .map_err(|e| {
+                    if approval.is_bound() {
+                        // Exact-request bound approvals have no grant JWT;
+                        // mark denied + burn uses so any replay fails closed.
+                        approval.status = keyden_core::approvals::ApprovalStatus::Denied;
+                        approval.uses = approval.max_uses.max(1);
+                        approvals.save().map_err(|e| {
                             api_error(
                                 &ctx.request_id,
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "STORE_ERROR",
-                                e,
+                                e.to_string(),
                             )
                         })?;
-                    ev.extra.insert("grant_jti".into(), jti);
+                    } else {
+                        // The grant JWT is already minted — denylist its
+                        // jti so the bearer token dies on next use.
+                        let token = approval.grant_token.clone().ok_or_else(|| {
+                            api_error(
+                                &ctx.request_id,
+                                StatusCode::CONFLICT,
+                                "CONFLICT",
+                                "approved approval has no stored grant token",
+                            )
+                        })?;
+                        drop(approvals);
+                        let jti = jwt_jti(&token).ok_or_else(|| {
+                            api_error(
+                                &ctx.request_id,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "STORE_ERROR",
+                                "could not read jti from stored grant token",
+                            )
+                        })?;
+                        state
+                            .revocations
+                            .lock()
+                            .unwrap()
+                            .revoke_grant_jti(&jti)
+                            .map_err(|e| {
+                                api_error(
+                                    &ctx.request_id,
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "STORE_ERROR",
+                                    e,
+                                )
+                            })?;
+                        ev.extra.insert("grant_jti".into(), jti);
+                    }
                 }
                 other => {
                     return Err(api_error(
@@ -993,6 +1008,7 @@ pub async fn revoke(
         }
     }
 
+    state.approval_notify.notify_waiters();
     crate::record_audit(&state, ev).await;
     crate::webhooks::emit(
         &state,

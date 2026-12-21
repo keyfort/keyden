@@ -32,8 +32,11 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 const MAX_GRANT_TTL_SECS: u64 = 3600;
+/// Approval requests per principal per 24h (API.md §9 — prevents a
+/// runaway agent from flooding human approvers).
+const APPROVALS_PER_DAY: u32 = 20;
 
-fn rfc3339(unix_secs: u64) -> String {
+pub(crate) fn rfc3339(unix_secs: u64) -> String {
     time::OffsetDateTime::from_unix_timestamp(unix_secs as i64)
         .ok()
         .and_then(|t| {
@@ -43,6 +46,37 @@ fn rfc3339(unix_secs: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Enforce the per-principal daily approval creation limit.
+pub(crate) async fn check_approval_limit(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<(), ApiError> {
+    let key = format!("apr:{}", ctx.principal.id);
+    match state.rate.lock().await.hit(
+        &key,
+        APPROVALS_PER_DAY,
+        std::time::Duration::from_secs(86_400),
+    ) {
+        Ok(_) => Ok(()),
+        Err(retry_after) => {
+            let mut event = keyden_core::audit::AuditEvent::new("rate_limit.exceeded");
+            event.request_id = Some(ctx.request_id.clone());
+            event.principal_id = Some(ctx.principal.id.clone());
+            event
+                .extra
+                .insert("scope".into(), "approvals_per_day".into());
+            crate::record_audit(state, event).await;
+            Err(api_error(
+                &ctx.request_id,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "approval request rate limit exceeded (20/day)",
+            )
+            .retry_after(retry_after))
+        }
+    }
+}
+
 fn approval_json(a: &Approval, viewer: &Principal) -> serde_json::Value {
     let is_requester = viewer.id == a.requester.id;
     let mut v = serde_json::json!({
@@ -50,6 +84,7 @@ fn approval_json(a: &Approval, viewer: &Principal) -> serde_json::Value {
         "id": a.id,
         "secret_ref": a.secret_ref,
         "status": a.effective_status(unix_now()).as_str(),
+        "approval_binding": if a.is_bound() { "exact_request" } else { "secret" },
         "justification": a.justification,
         "delivery_modes": a.delivery_modes,
         "grant_ttl_secs": a.grant_ttl_secs,
@@ -69,6 +104,16 @@ fn approval_json(a: &Approval, viewer: &Principal) -> serde_json::Value {
     });
     if let Some(t) = &a.decided_at {
         v["decided_at"] = serde_json::json!(rfc3339(*t));
+    }
+    if let Some(hash) = &a.request_hash {
+        v["request_hash"] = serde_json::json!(hash);
+    }
+    if let Some(bound) = &a.bound_request {
+        v["bound_request"] = serde_json::json!(bound);
+    }
+    if a.max_uses > 0 {
+        v["max_uses"] = serde_json::json!(a.max_uses);
+        v["uses"] = serde_json::json!(a.uses);
     }
     // Grant tokens are credentials — only the requester sees them.
     if is_requester {
@@ -138,12 +183,14 @@ pub async fn request_approval(
     let eval = EvalContext {
         source_ip: ctx.source_ip,
         timestamp: ctx.timestamp,
+        action: None,
     };
     // Approver metadata unions across modes: any listed approver may
     // vote, quorum is the strictest rule's, TTL cap is the tightest.
     // The RwLock guard must not live across `.await` — the whole scan
     // runs inside one scope; a deny is recorded and handled after.
     let mut denied: Option<policy::Decision> = None;
+    let mut requires_exact_request = false;
     let (approvable, approvers, min_approvals, ttl_cap) = {
         let policies = state.policies.read().unwrap();
         let mut approvable: Vec<Delivery> = Vec::new();
@@ -171,6 +218,9 @@ pub async fn request_approval(
                         &eval,
                         policy::Effect::RequireApproval,
                     ) {
+                        if rule.access.is_exact_request_binding() {
+                            requires_exact_request = true;
+                        }
                         for a in &rule.access.approvers {
                             if !approvers.contains(a) {
                                 approvers.push(a.clone());
@@ -208,6 +258,14 @@ pub async fn request_approval(
             ),
         ));
     }
+    if requires_exact_request {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "policy requires approval_binding: exact_request — invoke the action through /p/{service}/*",
+        ));
+    }
 
     if approvable.is_empty() {
         return Err(api_error(
@@ -225,6 +283,8 @@ pub async fn request_approval(
             "matched approval rule has no approvers (lint should have caught this)",
         ));
     }
+
+    check_approval_limit(&state, &ctx).await?;
 
     let requested_ttl = body.ttl_seconds.unwrap_or(MAX_GRANT_TTL_SECS);
     let grant_ttl = [
@@ -363,6 +423,14 @@ pub async fn use_approval(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             "approval not found",
+        ));
+    }
+    if approval.is_bound() {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "exact_request approvals are single-use and cannot be exchanged for reusable grant tokens — replay the exact request with X-Keyden-Approval-Id",
         ));
     }
     if approval.status != ApprovalStatus::Approved {
@@ -533,7 +601,7 @@ pub async fn admin_decision(
         .map_err(store_err(&ctx.request_id))?;
 
     // Clone what we need, then mutate + persist.
-    let (requester, secret_ref, deliveries, grant_ttl) = {
+    let (requester, secret_ref, deliveries, grant_ttl, is_bound, request_hash) = {
         let a = store.get(&id).ok_or_else(|| {
             api_error(
                 &ctx.request_id,
@@ -547,6 +615,8 @@ pub async fn admin_decision(
             a.secret_ref.clone(),
             a.delivery_modes.clone(),
             a.grant_ttl_secs,
+            a.is_bound(),
+            a.request_hash.clone(),
         )
     };
 
@@ -597,8 +667,11 @@ pub async fn admin_decision(
     event.extra.insert("decision".into(), body.decision.clone());
     crate::record_audit(&state, event).await;
 
-    // Quorum reached → mint the scoped grant JWT.
-    if quorum_reached {
+    // Quorum reached → for secret-scoped approvals, mint a scoped
+    // grant JWT. For `exact_request` bound approvals, NEVER mint a
+    // reusable grant JWT — the waiting `/p/{service}/*` request (or a
+    // single-use `X-Keyden-Approval-Id` replay) consumes it directly.
+    if quorum_reached && !is_bound {
         let grant = state
             .tokens
             .issue_grant(&requester, &secret_ref, &deliveries, grant_ttl)
@@ -624,20 +697,42 @@ pub async fn admin_decision(
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
         crate::record_audit(&state, ev).await;
         tracing::info!(approval = %id, "approval grant issued");
+    } else if quorum_reached && is_bound {
+        store.save().map_err(store_err(&ctx.request_id))?;
+
+        let mut ev = keyden_core::audit::AuditEvent::new("approval.bound_granted");
+        ev.request_id = Some(ctx.request_id.clone());
+        ev.principal_id = Some(requester.id.clone());
+        ev.extra.insert("approval_id".into(), id.clone());
+        ev.extra.insert("secret_ref".into(), secret_ref.clone());
+        if let Some(h) = &request_hash {
+            ev.extra.insert("request_hash".into(), h.clone());
+        }
+        ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
+        crate::record_audit(&state, ev).await;
+        tracing::info!(approval = %id, "bound single-use approval granted");
     } else {
         store.save().map_err(store_err(&ctx.request_id))?;
     }
 
-    let approval = store.get(&id).unwrap();
-    // Requester-view JSON carries grant_token once minted (API.md §4:
-    // the decided event includes it so the requester learns without
-    // polling — the webhook endpoint is admin-registered/trusted).
-    let requester_view = approval_json(approval, &approval.requester);
+    let (requester_view, out) = {
+        let approval = store.get(&id).unwrap();
+        // Requester-view JSON carries grant_token once minted (API.md §4:
+        // the decided event includes it so the requester learns without
+        // polling — the webhook endpoint is admin-registered/trusted).
+        let requester_view = approval_json(approval, &approval.requester);
+        let mut out = approval_json(approval, &ctx.principal);
+        // Admin sees the token too — they minted the decision.
+        out["grant_token"] = serde_json::json!(approval.grant_token);
+        (requester_view, out)
+    };
+    // Release the store lock BEFORE notifying live-waiters and emitting
+    // webhooks so any waiting `/p/{service}/*` request resumes immediately.
+    drop(store);
+    state.approval_notify.notify_waiters();
+
     crate::webhooks::emit(&state, "approval.decided", requester_view).await;
 
-    let mut out = approval_json(approval, &ctx.principal);
-    // Admin sees the token too — they minted the decision.
-    out["grant_token"] = serde_json::json!(approval.grant_token);
     Ok(Json(out))
 }
 

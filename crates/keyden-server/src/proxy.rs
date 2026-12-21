@@ -22,7 +22,7 @@ use axum::{
 };
 use keyden_connectors::ConnectorError;
 use keyden_core::{
-    policy::{self, Delivery, EvalContext},
+    policy::{self, Action, Delivery, EvalContext},
     token::GrantScope,
 };
 use keyden_types::{Operation, RequestContext, SecretRef};
@@ -31,7 +31,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const ALLOWED_METHODS: &[&str] =
+    &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+/// Hop-by-hop headers never forwarded in either direction (RFC 9110 §7.6.1).
+pub(crate) const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 #[derive(Deserialize)]
 pub struct ProxyRequest {
@@ -60,9 +73,9 @@ pub struct Upstream {
     credential: Credential,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Credential {
+pub(crate) enum Credential {
     /// `{ "type": "header", "name": "Authorization", "template": "Bearer {secret}" }`
     Header {
         name: String,
@@ -76,19 +89,6 @@ pub enum Credential {
     /// HTTP Basic from a JSON secret `{"username","password"}`.
     Basic,
 }
-
-const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-/// Hop-by-hop headers never forwarded in either direction (RFC 9110 §7.6.1).
-const HOP_BY_HOP: &[&str] = &[
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// POST /v1/proxy
 pub async fn proxy(
@@ -128,8 +128,11 @@ pub async fn proxy(
     }
     crate::ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
     if body.upstream.host.is_empty()
-        || body.upstream.host.contains('/')
-        || body.upstream.host.contains('@')
+        || body
+            .upstream
+            .host
+            .bytes()
+            .any(|b| b <= 0x20 || matches!(b, b'/' | b'@' | b':' | b'?' | b'#' | b'\\'))
     {
         return Err(api_error(
             &ctx.request_id,
@@ -157,9 +160,36 @@ pub async fn proxy(
         }
     }
 
+    // Split optional query string and canonicalize the path before
+    // policy evaluation so traversal sequences (`..`, `%2e%2e`, `%2f`)
+    // can never bypass `access.actions` globs.
+    let raw_target = body.upstream.path.as_deref().unwrap_or("/");
+    if !raw_target.starts_with('/') {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "upstream path must start with '/'",
+        ));
+    }
+    let (raw_path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, if q.is_empty() { None } else { Some(q) }),
+        None => (raw_target, None),
+    };
+    let clean_path = policy::canonicalize_action_path(raw_path)
+        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+
     // ---- Policy: read + proxy delivery; grant upgrades approval ----
     // The RwLock guard must not live across `.await` — compute the
     // decision and the egress verdict inside one scope.
+    // The upstream method+host+path form the `access.actions` context —
+    // capability rules can distinguish e.g. GET customers from
+    // POST refunds even through the JSON envelope.
+    let action = Action {
+        method: method.clone(),
+        host: body.upstream.host.clone(),
+        path: clean_path.clone(),
+    };
     let (decision, grant_used, permitted) = {
         let policies = state.policies.read().unwrap();
         let (decision, grant_used) = decision_with_grant(
@@ -171,6 +201,7 @@ pub async fn proxy(
             &EvalContext {
                 source_ip: ctx.source_ip,
                 timestamp: ctx.timestamp,
+                action: Some(action.clone()),
             },
             grant.as_ref(),
         );
@@ -192,6 +223,7 @@ pub async fn proxy(
             &EvalContext {
                 source_ip: ctx.source_ip,
                 timestamp: ctx.timestamp,
+                action: Some(action),
             },
             governing_effect,
         );
@@ -257,8 +289,14 @@ pub async fn proxy(
         .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
     // ---- Build + send upstream request ----
-    let url = build_url(&body.upstream, port, &credential_headers.query_param)
-        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+    let url = build_url(
+        &body.upstream,
+        port,
+        &clean_path,
+        raw_query,
+        &credential_headers.query_param,
+    )
+    .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
     let mut req = state
         .proxy_client
@@ -279,11 +317,26 @@ pub async fn proxy(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
         ));
+    let injected_headers: Vec<String> = credential_headers
+        .headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
     for (k, v) in &body.headers {
         let name = k.to_ascii_lowercase();
-        // Never let the caller smuggle credential headers or framing.
+        // Never let the caller smuggle credential headers, broker
+        // control headers, or hop-by-hop framing.
         if HOP_BY_HOP.contains(&name.as_str())
-            || matches!(name.as_str(), "host" | "content-length" | "authorization")
+            || matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "authorization"
+                    | "x-keyden-receipt"
+                    | "x-keyden-approval-id"
+                    | "x-admin-token"
+            )
+            || injected_headers.iter().any(|h| h == &name)
         {
             continue;
         }
@@ -372,7 +425,7 @@ pub async fn proxy(
         "upstream".into(),
         format!("{}://{}:{}", body.upstream.scheme, body.upstream.host, port),
     );
-    event.extra.insert("method".into(), method);
+    event.extra.insert("method".into(), method.clone());
     event.extra.insert("status".into(), status.to_string());
     event.extra.insert("latency_ms".into(), elapsed.to_string());
     if grant_used {
@@ -391,8 +444,48 @@ pub async fn proxy(
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());
     }
-    crate::record_audit(&state, event).await;
+    let sealed = crate::record_audit(&state, event).await;
     audit_decision(&state, &ctx, "secret.proxy", &secret_ref, &decision).await;
+
+    // ---- Signed action receipt (X-Keyden-Receipt) ----
+    let body_bytes = body.body.as_deref().unwrap_or("").as_bytes();
+    let request_hash = crate::receipt::action_request_hash(
+        &method,
+        &body.upstream.host,
+        &clean_path,
+        raw_query,
+        body_bytes,
+    );
+    let receipt = crate::receipt::issue(
+        &state,
+        crate::receipt::ReceiptInput {
+            service: None,
+            secret_ref: &secret_ref.as_full(),
+            method: &method,
+            upstream: &format!(
+                "{}://{}:{}{}",
+                body.upstream.scheme, body.upstream.host, port, clean_path
+            ),
+            query_sha256: raw_query.map(|q| crate::receipt::sha256_hex(q.as_bytes())),
+            request_hash,
+            body_sha256: crate::receipt::sha256_hex(body_bytes),
+            principal: &ctx.principal,
+            decision: if grant_used { "grant" } else { "allow" },
+            matched_rule: decision.matched_rule.as_deref(),
+            policy_file: decision.policy_file.as_deref(),
+            approvals: Vec::new(),
+            grant_kind: grant.as_ref().map(|g| match g.kind {
+                keyden_core::token::GrantKind::Approval => "approval",
+                keyden_core::token::GrantKind::Breakglass => "breakglass",
+            }),
+            audit_hash: sealed
+                .as_ref()
+                .and_then(|e| e.hash.clone())
+                .unwrap_or_default(),
+            upstream_status: status,
+            latency_ms: elapsed,
+        },
+    );
 
     // ---- Response envelope ----
     let mut out = serde_json::json!({
@@ -414,18 +507,24 @@ pub async fn proxy(
         out["body"] = out["body"]["_base64"].clone();
         out["encoding"] = serde_json::json!("base64");
     }
-    Ok(Json(out).into_response())
+    let mut resp = Json(out).into_response();
+    if let Some(r) = receipt {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&r) {
+            resp.headers_mut().insert(crate::receipt::RECEIPT_HEADER, v);
+        }
+    }
+    Ok(resp)
 }
 
-struct RenderedCredential {
-    headers: Vec<(String, String)>,
-    query_param: Option<(String, String)>,
+pub(crate) struct RenderedCredential {
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) query_param: Option<(String, String)>,
 }
 
 /// Render `{secret}` templates against the fetched secret value.
 /// The secret string is used verbatim; binary secrets are rejected
 /// for header/query credentials (they can't be represented safely).
-fn render_credential(
+pub(crate) fn render_credential(
     cred: &Credential,
     value: &keyden_types::SecretValue,
 ) -> Result<RenderedCredential, String> {
@@ -480,19 +579,30 @@ fn render_credential(
 fn build_url(
     upstream: &Upstream,
     port: u16,
+    clean_path: &str,
+    raw_query: Option<&str>,
     query_param: &Option<(String, String)>,
 ) -> Result<reqwest::Url, String> {
-    let path = upstream.path.as_deref().unwrap_or("/");
-    if !path.starts_with('/') {
-        return Err("upstream path must start with '/'".into());
-    }
     let mut url = reqwest::Url::parse(&format!(
         "{}://{}:{}{}",
-        upstream.scheme, upstream.host, port, path
+        upstream.scheme, upstream.host, port, clean_path
     ))
     .map_err(|e| format!("invalid upstream URL: {e}"))?;
+    if let Some(q) = raw_query {
+        url.set_query(Some(q));
+    }
     if let Some((name, value)) = query_param {
-        url.query_pairs_mut().append_pair(name, value);
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair(name, value);
     }
     Ok(url)
 }

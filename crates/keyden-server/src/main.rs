@@ -9,7 +9,9 @@ mod admin_api;
 mod approvals_api;
 mod audit_export;
 mod proxy;
+mod receipt;
 mod rotator;
+mod services;
 mod webhooks;
 
 use axum::{
@@ -70,6 +72,9 @@ struct Config {
     webhooks_file: PathBuf,
     disabled_file: PathBuf,
     revocations_file: PathBuf,
+    /// Optional YAML registry of service aliases for `/p/{service}/*`
+    /// (`KEYDEN_SERVICES_FILE`).
+    services_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -121,6 +126,7 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("disabled.json")),
             revocations_file: path("KEYDEN_REVOCATIONS_FILE")
                 .unwrap_or_else(|| PathBuf::from("revocations.json")),
+            services_file: path("KEYDEN_SERVICES_FILE").filter(|p| !p.as_os_str().is_empty()),
         })
     }
 
@@ -157,8 +163,20 @@ struct AppState {
     /// Revoked secret refs + grant-token jtis (API.md §2.6).
     /// std Mutex — read synchronously inside `resolve_principal`.
     revocations: std::sync::Mutex<admin_api::Revocations>,
+    /// Service alias registry for `/p/{service}/*`.
+    services: std::sync::RwLock<services::ServiceRegistry>,
+    /// Broadcast wakeup for `/p/{service}/*` live-approval waiters
+    /// whenever an approval is decided, a principal is disabled, or a
+    /// target is revoked.
+    approval_notify: tokio::sync::Notify,
+    /// Bounds concurrent paused live-approval HTTP requests so a
+    /// runaway agent cannot exhaust sockets/tasks.
+    approval_wait_sem: Arc<tokio::sync::Semaphore>,
     metrics: Metrics,
 }
+
+/// Maximum concurrent live-paused `/p/{service}/*` approval waits.
+const MAX_CONCURRENT_APPROVAL_WAITS: usize = 64;
 
 // ---------- Rate limiting (API.md §9) ----------
 
@@ -702,6 +720,15 @@ async fn main() -> anyhow::Result<()> {
     let revocations = admin_api::Revocations::load(&config.revocations_file)
         .map_err(|e| anyhow::anyhow!("cannot load revocations: {e}"))?;
     tracing::info!("revocations: {}", config.revocations_file.display());
+    let services = services::ServiceRegistry::load(config.services_file.as_deref())
+        .map_err(|e| anyhow::anyhow!("cannot load services registry: {e}"))?;
+    if !services.is_empty() {
+        tracing::info!(
+            count = services.names().len(),
+            services = ?services.names(),
+            "service aliases loaded (/p/{{service}}/*)"
+        );
+    }
     let proxy_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -726,11 +753,46 @@ async fn main() -> anyhow::Result<()> {
         webhooks: Mutex::new(webhooks),
         disabled: Mutex::new(disabled),
         revocations: std::sync::Mutex::new(revocations),
+        services: std::sync::RwLock::new(services),
+        approval_notify: tokio::sync::Notify::new(),
+        approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
         metrics: Metrics::default(),
     });
     rotator::spawn(state.clone(), rotation_jobs, rotation_locks);
 
-    let app = Router::new()
+    let app = build_router(state);
+
+    let listener = TcpListener::bind(config.bind).await?;
+    tracing::info!("keyden-server listening on {}", config.bind);
+
+    if config.tls_enabled() {
+        let tls = load_tls(&config)?;
+        let mtls = MtlsListener::bind(listener, tls).await;
+        tracing::info!("mTLS enabled — client certs required");
+        axum::serve(
+            mtls,
+            app.into_make_service_with_connect_info::<MtlsConnectInfo>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    } else {
+        tracing::warn!(
+            "TLS not configured — PLAINTEXT DEV MODE. \
+             Set KEYDEN_TLS_CERT/KEY/CLIENT_CA for mTLS (ADR-0008)."
+        );
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    }
+    tracing::info!("shutdown complete");
+    Ok(())
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
@@ -744,6 +806,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
         .route("/v1/proxy", axum::routing::post(proxy::proxy))
+        .route(
+            "/p/{*rest}",
+            axum::routing::any(services::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_BODY_BYTES)),
+        )
         .route(
             "/v1/approvals",
             get(approvals_api::list_my_approvals).post(approvals_api::request_approval),
@@ -774,6 +841,7 @@ async fn main() -> anyhow::Result<()> {
             axum::routing::post(webhooks::test_webhook),
         )
         // ---- Admin plane (API.md §3) ----
+        .route("/admin/v1/services", get(services::admin_list_services))
         .route("/admin/v1/audit", get(admin_api::list_audit))
         .route("/admin/v1/agents", get(admin_api::list_agents))
         .route("/admin/v1/audit/verify", get(admin_api::verify_audit))
@@ -809,35 +877,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&state),
             request_id_middleware,
         ))
-        .with_state(state);
-
-    let listener = TcpListener::bind(config.bind).await?;
-    tracing::info!("keyden-server listening on {}", config.bind);
-
-    if config.tls_enabled() {
-        let tls = load_tls(&config)?;
-        let mtls = MtlsListener::bind(listener, tls).await;
-        tracing::info!("mTLS enabled — client certs required");
-        axum::serve(
-            mtls,
-            app.into_make_service_with_connect_info::<MtlsConnectInfo>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    } else {
-        tracing::warn!(
-            "TLS not configured — PLAINTEXT DEV MODE. \
-             Set KEYDEN_TLS_CERT/KEY/CLIENT_CA for mTLS (ADR-0008)."
-        );
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    }
-    tracing::info!("shutdown complete");
-    Ok(())
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -990,7 +1030,21 @@ async fn request_id_middleware_inner(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let metric_path = req.uri().path().to_string();
+    // Collapse `/p/{service}/...` to `/p/{service}` so arbitrary
+    // upstream paths never explode Prometheus label cardinality.
+    let metric_path = {
+        let p = req.uri().path();
+        if let Some(rest) = p.strip_prefix("/p/") {
+            let svc = rest.split('/').next().unwrap_or("");
+            if svc.is_empty() {
+                "/p".to_string()
+            } else {
+                format!("/p/{svc}")
+            }
+        } else {
+            p.to_string()
+        }
+    };
     let request_id = req
         .headers()
         .get("x-request-id")
@@ -1212,6 +1266,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ready",
         "policies": state.policies.read().unwrap().len(),
+        "services": state.services.read().unwrap().names().len(),
         "audit_log": state.config.audit_log.display().to_string(),
         "mtls": state.config.tls_enabled(),
     }))
@@ -1590,6 +1645,9 @@ struct ExplainRequest {
     #[serde(default = "default_read_op")]
     operation: String,
     delivery_mode: Option<String>,
+    /// Optional HTTP action string (`"POST api.stripe.com/v1/refunds"`)
+    /// for testing `access.actions` capability rules.
+    action: Option<String>,
 }
 
 fn default_workload() -> PrincipalType {
@@ -1637,6 +1695,17 @@ async fn explain_access(
         })?),
         None => None,
     };
+    let action = match body.action.as_deref() {
+        Some(raw) => Some(policy::parse_action(raw).ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                format!("invalid action '{raw}' — expected 'METHOD host/path'"),
+            )
+        })?),
+        None => None,
+    };
     let principal = Principal {
         id: body.principal_id.clone(),
         principal_type: body.principal_type,
@@ -1645,6 +1714,7 @@ async fn explain_access(
     let eval = EvalContext {
         source_ip: ctx.source_ip,
         timestamp: ctx.timestamp,
+        action,
     };
     let (decision, trace) = {
         let policies = state.policies.read().unwrap();
@@ -1732,6 +1802,7 @@ struct ApiError {
     code: &'static str,
     message: String,
     request_id: String,
+    details: Option<Box<serde_json::Value>>,
     headers: Vec<(header::HeaderName, String)>,
 }
 
@@ -1747,8 +1818,14 @@ impl ApiError {
             code,
             message: message.into(),
             request_id: request_id.to_string(),
+            details: None,
             headers: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(Box::new(details));
+        self
     }
 
     fn retry_after(mut self, secs: u64) -> Self {
@@ -1759,6 +1836,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let details = self.details.map(|d| *d).unwrap_or_else(|| json!({}));
         let mut resp = (
             self.status,
             Json(json!({
@@ -1766,7 +1844,7 @@ impl IntoResponse for ApiError {
                     "code": self.code,
                     "message": self.message,
                     "request_id": self.request_id,
-                    "details": {},
+                    "details": details,
                 }
             })),
         )
@@ -1873,6 +1951,9 @@ fn decision_gate(d: &policy::Decision, request_id: &str) -> Option<ApiError> {
 /// Evaluate policy, upgrading `require_approval` to allow when a
 /// verified grant token covers this exact secret_ref + delivery.
 /// Deny rules are absolute — a grant never overrides them.
+/// Secret-scoped approval grants CANNOT bypass `approval_binding: exact_request`
+/// rules (only dual-approved break-glass or a matching single-use bound
+/// approval satisfies those).
 /// Returns `(decision, grant_used)`.
 pub(crate) fn decision_with_grant(
     policies: &[policy::PolicyFile],
@@ -1885,8 +1966,19 @@ pub(crate) fn decision_with_grant(
 ) -> (policy::Decision, bool) {
     let d = policy::evaluate(policies, principal, secret_ref, operation, delivery, eval);
     if d.kind == policy::DecisionKind::RequireApproval {
+        let exact_bound = policy::matching_rule(
+            policies,
+            principal,
+            secret_ref,
+            operation,
+            delivery,
+            eval,
+            policy::Effect::RequireApproval,
+        )
+        .is_some_and(|r| r.access.is_exact_request_binding());
         if let (Some(g), Some(del)) = (grant, delivery) {
-            if g.covers(&secret_ref.as_full(), del.as_str()) {
+            let allowed_grant = !exact_bound || g.kind == GrantKind::Breakglass;
+            if allowed_grant && g.covers(&secret_ref.as_full(), del.as_str()) {
                 return (
                     policy::Decision {
                         kind: policy::DecisionKind::Allow,
@@ -2014,6 +2106,7 @@ async fn inject(
             &EvalContext {
                 source_ip: ctx.source_ip,
                 timestamp: ctx.timestamp,
+                action: None,
             },
             grant.as_ref(),
         )
@@ -2169,6 +2262,7 @@ async fn list_secrets(
             &EvalContext {
                 source_ip: ctx.source_ip,
                 timestamp: ctx.timestamp,
+                action: None,
             },
         )
     };
@@ -2288,9 +2382,11 @@ fn encode_value(bytes: &[u8]) -> serde_json::Value {
 }
 
 /// Append a sealed audit event to the JSONL chain and fan it out to
-/// configured export sinks (issue #18). JSONL failure is logged loudly;
-/// the exporter path is best-effort on top of the durable record.
-pub(crate) async fn record_audit(state: &AppState, event: AuditEvent) {
+/// configured export sinks (issue #18). Returns the sealed event
+/// (carrying its chain hash for `X-Keyden-Receipt` linkage). JSONL
+/// failure is logged loudly; the exporter path is best-effort on top
+/// of the durable record.
+pub(crate) async fn record_audit(state: &AppState, event: AuditEvent) -> Option<AuditEvent> {
     let sealed = {
         let mut log = state.audit.lock().await;
         match log.append(event) {
@@ -2301,9 +2397,10 @@ pub(crate) async fn record_audit(state: &AppState, event: AuditEvent) {
             }
         }
     };
-    if let (Some(ev), Some(exp)) = (sealed, &state.audit_exporter) {
-        exp.submit(ev);
+    if let (Some(ev), Some(exp)) = (&sealed, &state.audit_exporter) {
+        exp.submit(ev.clone());
     }
+    sealed
 }
 
 /// Audit a data-plane decision — records the access, never the value.
@@ -2386,5 +2483,651 @@ mod tests {
         // Same key, different principal → miss.
         assert!(store.get("bob", "key1").is_none());
         assert!(store.get("alice", "key2").is_none());
+    }
+
+    // ---------- End-to-end Action-Bound Gateway security tests ----------
+
+    struct MemoryConnector {
+        secrets: BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for MemoryConnector {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+
+        async fn fetch(
+            &self,
+            _ctx: &RequestContext,
+            r: &SecretRef,
+        ) -> Result<keyden_types::SecretValue, ConnectorError> {
+            self.secrets
+                .get(&r.path)
+                .map(|v| keyden_types::SecretValue::new(v.clone()))
+                .ok_or_else(|| ConnectorError::NotFound(r.path.clone()))
+        }
+
+        async fn list(
+            &self,
+            _ctx: &RequestContext,
+            _prefix: &str,
+        ) -> Result<Vec<keyden_connectors::SecretMeta>, ConnectorError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct TestHarness {
+        base_url: String,
+        upstream_hits: Arc<std::sync::atomic::AtomicUsize>,
+        state: Arc<AppState>,
+        client: reqwest::Client,
+        admin_token: String,
+        dir: PathBuf,
+    }
+
+    impl Drop for TestHarness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestHarness {
+        async fn start() -> Self {
+            // 1. Mock upstream echoes method, path, query, selected headers, and body.
+            let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits = Arc::clone(&upstream_hits);
+            let upstream_app = Router::new().fallback(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      headers: HeaderMap,
+                      body: axum::body::Bytes| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let hdr = |k: &str| {
+                            headers
+                                .get(k)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string)
+                        };
+                        let mut resp = Json(json!({
+                            "method": method.as_str(),
+                            "path": uri.path(),
+                            "query": uri.query(),
+                            "authorization": hdr("authorization"),
+                            "x_api_key": hdr("x-api-key"),
+                            "body": String::from_utf8_lossy(&body).to_string(),
+                        }))
+                        .into_response();
+                        // Upstream tries to spoof X-Keyden-Receipt — broker must overwrite/strip it.
+                        resp.headers_mut().insert(
+                            "x-keyden-receipt",
+                            HeaderValue::from_static("spoofed-by-upstream"),
+                        );
+                        resp
+                    }
+                },
+            );
+            let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up_listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(up_listener, upstream_app).await.unwrap();
+            });
+
+            // 2. Temporary disk state + policies + services.
+            let dir = std::env::temp_dir().join(format!("keyden-e2e-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let policy_yaml = format!(
+                r#"
+policyVersion: 1
+name: stripe-gateway-e2e
+rules:
+  - name: deny-deletes
+    effect: deny
+    principals:
+      ids: ["agent:support-bot"]
+    access:
+      secrets: ["static/prod/stripe"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["DELETE 127.0.0.1/*"]
+
+  - name: allow-read-customers
+    effect: allow
+    principals:
+      ids: ["agent:support-bot"]
+    access:
+      secrets: ["static/prod/stripe", "static/prod/custom"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["127.0.0.1:{port}"]
+      actions:
+        - "GET 127.0.0.1/v1/customers/*"
+
+  - name: approve-refunds-exact
+    effect: require_approval
+    principals:
+      ids: ["agent:support-bot"]
+    access:
+      secrets: ["static/prod/stripe"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["127.0.0.1:{port}"]
+      actions:
+        - "POST 127.0.0.1/v1/refunds"
+      approvers: ["role:finance", "role:lead"]
+      min_approvals: 2
+      ttl: 5m
+      approval_binding: exact_request
+"#,
+                port = up_addr.port()
+            );
+            let policy_file: policy::PolicyFile = serde_yaml::from_str(&policy_yaml).unwrap();
+            assert!(
+                policy::lint(std::slice::from_ref(&policy_file)).is_empty(),
+                "test policy must pass lint"
+            );
+
+            let services_yaml = format!(
+                r#"
+services:
+  - name: stripe
+    upstream: http://127.0.0.1:{port}
+    secret_ref: static/prod/stripe
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {{secret}}"
+    approval_wait_secs: 5
+  - name: custom
+    upstream: http://127.0.0.1:{port}
+    secret_ref: static/prod/custom
+    credential:
+      type: header
+      name: X-Api-Key
+      template: "{{secret}}"
+"#,
+                port = up_addr.port()
+            );
+            let services = services::ServiceRegistry::from_yaml(&services_yaml).unwrap();
+
+            let mut secrets = BTreeMap::new();
+            secrets.insert("prod/stripe".into(), "sk_live_secret_999".into());
+            secrets.insert("prod/custom".into(), "custom_key_777".into());
+            let connectors = ConnectorRegistry::new(vec![Box::new(MemoryConnector { secrets })]);
+
+            let admin_token = "test-admin-secret-token".to_string();
+            let config = Config {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                policy_dir: dir.clone(),
+                audit_log: dir.join("audit.jsonl"),
+                tls_cert: None,
+                tls_key: None,
+                tls_client_ca: None,
+                approvals_file: dir.join("approvals.json"),
+                admin_token: Some(admin_token.clone()),
+                github_audience: None,
+                github_jwks_url: "https://invalid.local".into(),
+                oidc_issuers: Vec::new(),
+                webhooks_file: dir.join("webhooks.json"),
+                disabled_file: dir.join("disabled.json"),
+                revocations_file: dir.join("revocations.json"),
+                services_file: None,
+            };
+
+            let state = Arc::new(AppState {
+                config: config.clone(),
+                policies: std::sync::RwLock::new(vec![policy_file]),
+                audit: Mutex::new(AuditLog::open(&config.audit_log).unwrap()),
+                audit_exporter: None,
+                tokens: TokenIssuer::from_env().unwrap(),
+                connectors,
+                rate: Mutex::new(RateLimiter::default()),
+                idempotency: Mutex::new(IdempotencyStore::default()),
+                approvals: Mutex::new(ApprovalStore::load(&config.approvals_file).unwrap()),
+                proxy_client: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                github_jwks: Mutex::new(None),
+                oidc_jwks: Mutex::new(HashMap::new()),
+                webhooks: Mutex::new(
+                    keyden_core::webhooks::WebhookStore::load(&config.webhooks_file).unwrap(),
+                ),
+                disabled: Mutex::new(
+                    admin_api::DisabledStore::load(&config.disabled_file).unwrap(),
+                ),
+                revocations: std::sync::Mutex::new(
+                    admin_api::Revocations::load(&config.revocations_file).unwrap(),
+                ),
+                services: std::sync::RwLock::new(services),
+                approval_notify: tokio::sync::Notify::new(),
+                approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_APPROVAL_WAITS,
+                )),
+                metrics: Metrics::default(),
+            });
+
+            let app = build_router(Arc::clone(&state));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                upstream_hits,
+                state,
+                client: reqwest::Client::new(),
+                admin_token,
+                dir,
+            }
+        }
+
+        fn token_for(&self, id: &str, ptype: PrincipalType, attrs: &[(&str, &str)]) -> String {
+            let p = Principal {
+                id: id.into(),
+                principal_type: ptype,
+                attributes: attrs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            };
+            self.state.tokens.issue(&p).unwrap()
+        }
+
+        async fn wait_for_pending_approval(&self) -> String {
+            for _ in 0..50 {
+                let ids: Vec<String> = {
+                    let store = self.state.approvals.lock().await;
+                    store
+                        .list(Some(keyden_core::approvals::ApprovalStatus::Pending))
+                        .into_iter()
+                        .map(|a| a.id.clone())
+                        .collect()
+                };
+                if let Some(id) = ids.into_iter().next() {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("timed out waiting for pending bound approval");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_gateway_injects_strips_headers_signs_receipt_and_blocks_traversal() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+
+        // 1. Allowed GET /p/stripe/v1/customers/cus_123?limit=5
+        let resp = h
+            .client
+            .get(format!(
+                "{}/p/stripe/v1/customers/cus_123?limit=5",
+                h.base_url
+            ))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let receipt_jws = resp
+            .headers()
+            .get("x-keyden-receipt")
+            .expect("X-Keyden-Receipt missing")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(receipt_jws, "spoofed-by-upstream");
+
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["method"], "GET");
+        assert_eq!(body["path"], "/v1/customers/cus_123");
+        assert_eq!(body["query"], "limit=5");
+        assert_eq!(body["authorization"], "Bearer sk_live_secret_999");
+
+        // Offline receipt verification against /.well-known/jwks.json
+        let jwks: serde_json::Value = h
+            .client
+            .get(format!("{}/.well-known/jwks.json", h.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let claims = keyden_core::token::verify_receipt_with_jwks(&receipt_jws, &jwks).unwrap();
+        assert_eq!(claims["service"], "stripe");
+        assert_eq!(claims["principal"]["id"], "agent:support-bot");
+        assert_eq!(claims["policy"]["decision"], "allow");
+        assert_eq!(claims["upstream"]["status"], 200);
+        assert!(claims["audit"]["event_hash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        // Receipt can never be replayed as a bearer token.
+        assert!(h.state.tokens.verify_scoped(&receipt_jws).is_err());
+
+        // 2. Header smuggling prevention: caller-supplied X-Api-Key must be overwritten.
+        let resp = h
+            .client
+            .get(format!("{}/p/custom/v1/customers/cus_1", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("X-Api-Key", "attacker-smuggled-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["x_api_key"], "custom_key_777");
+
+        let hits_before_denied = h.upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        // 3. DELETE is denied by action policy; upstream is never contacted.
+        let resp = h
+            .client
+            .delete(format!("{}/p/stripe/v1/customers/cus_123", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+
+        // 4. Raw `%2e%2e` path traversal (attacker using `curl --path-as-is`
+        // without client-side URL normalization) is rejected with 400 before
+        // policy eval, and raw `..` is likewise rejected.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let addr = h.base_url.strip_prefix("http://").unwrap();
+            for bad_path in [
+                "/p/stripe/v1/customers/%2e%2e/payouts",
+                "/p/stripe/v1/customers/../payouts",
+            ] {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                let raw_req = format!(
+                    "GET {bad_path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {agent_tok}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut resp_buf = Vec::new();
+                stream.read_to_end(&mut resp_buf).await.unwrap();
+                let head = String::from_utf8_lossy(&resp_buf);
+                assert!(
+                    head.starts_with("HTTP/1.1 400 "),
+                    "expected 400 for raw traversal '{bad_path}', got: {}",
+                    head.lines().next().unwrap_or("")
+                );
+            }
+        }
+
+        assert_eq!(
+            h.upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before_denied,
+            "denied/malformed requests must never reach upstream"
+        );
+
+        // 5. Admin service listing exposes metadata only (never secrets).
+        let svc_list: serde_json::Value = h
+            .client
+            .get(format!("{}/admin/v1/services", h.base_url))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(svc_list["data"].as_array().unwrap().len(), 2);
+        assert!(!svc_list.to_string().contains("sk_live_secret_999"));
+    }
+
+    #[tokio::test]
+    async fn live_pause_and_approve_quorum_single_use_and_no_grant_bypass() {
+        let h = TestHarness::start().await;
+        let agent = Principal {
+            id: "agent:support-bot".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: Default::default(),
+        };
+        let agent_tok = h.state.tokens.issue(&agent).unwrap();
+        let finance_tok = h.token_for("human:alice", PrincipalType::Human, &[("role", "finance")]);
+        let lead_tok = h.token_for("human:bob", PrincipalType::Human, &[("role", "lead")]);
+
+        // 1. Secret-scoped approval grant JWT must NOT bypass `approval_binding: exact_request`.
+        let grant_tok = h
+            .state
+            .tokens
+            .issue_grant(&agent, "static/prod/stripe", &["proxy".to_string()], 300)
+            .unwrap();
+        let resp = h
+            .client
+            .post(format!("{}/p/stripe/v1/refunds", h.base_url))
+            .bearer_auth(&grant_tok)
+            .header("Prefer", "wait=0")
+            .body(r#"{"charge":"ch_bypass","amount":10}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let err: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "APPROVAL_REQUIRED");
+        let async_approval_id = err["error"]["details"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Bound approval cannot be exchanged for a reusable grant via /v1/approvals/{id}/use.
+        for tok in [&finance_tok, &lead_tok] {
+            let r = h
+                .client
+                .post(format!(
+                    "{}/admin/v1/approvals/{}/decision",
+                    h.base_url, async_approval_id
+                ))
+                .bearer_auth(tok)
+                .header("X-Admin-Token", &h.admin_token)
+                .json(&json!({ "decision": "approved" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+        }
+        let use_resp = h
+            .client
+            .post(format!(
+                "{}/v1/approvals/{}/use",
+                h.base_url, async_approval_id
+            ))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "k1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(use_resp.status(), 400);
+
+        // 2. Body tampering with X-Keyden-Approval-Id fails closed WITHOUT burning uses.
+        let tampered = h
+            .client
+            .post(format!("{}/p/stripe/v1/refunds", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("X-Keyden-Approval-Id", &async_approval_id)
+            .body(r#"{"charge":"ch_bypass","amount":999999}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tampered.status(), 403);
+
+        // Exact replay succeeds once...
+        let replayed = h
+            .client
+            .post(format!("{}/p/stripe/v1/refunds", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("X-Keyden-Approval-Id", &async_approval_id)
+            .body(r#"{"charge":"ch_bypass","amount":10}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replayed.status(), 200);
+
+        // ...and second replay is rejected (single-use burned!).
+        let replay_again = h
+            .client
+            .post(format!("{}/p/stripe/v1/refunds", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("X-Keyden-Approval-Id", &async_approval_id)
+            .body(r#"{"charge":"ch_bypass","amount":10}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_again.status(), 403);
+
+        // 3. Live pause-and-approve: request blocks on the wire until 2-of-2 quorum completes.
+        let base_url = h.base_url.clone();
+        let client_bg = h.client.clone();
+        let tok_bg = agent_tok.clone();
+        let started = std::time::Instant::now();
+        let live_task = tokio::spawn(async move {
+            client_bg
+                .post(format!("{base_url}/p/stripe/v1/refunds"))
+                .bearer_auth(&tok_bg)
+                .header("Prefer", "wait=5")
+                .body(r#"{"charge":"ch_live","amount":4200}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        let live_id = h.wait_for_pending_approval().await;
+        // 1st vote: still pending.
+        let r1 = h
+            .client
+            .post(format!(
+                "{}/admin/v1/approvals/{}/decision",
+                h.base_url, live_id
+            ))
+            .bearer_auth(&finance_tok)
+            .header("X-Admin-Token", &h.admin_token)
+            .json(&json!({ "decision": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+        // 2nd vote: quorum reached → wakes waiting HTTP call immediately!
+        let r2 = h
+            .client
+            .post(format!(
+                "{}/admin/v1/approvals/{}/decision",
+                h.base_url, live_id
+            ))
+            .bearer_auth(&lead_tok)
+            .header("X-Admin-Token", &h.admin_token)
+            .json(&json!({ "decision": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+
+        let live_resp = live_task.await.unwrap();
+        assert_eq!(live_resp.status(), 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "live approval must wake immediately via Notify, not wait for timeout"
+        );
+        let jws = live_resp
+            .headers()
+            .get("x-keyden-receipt")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let claims =
+            keyden_core::token::verify_receipt_with_jwks(&jws, &h.state.tokens.jwks()).unwrap();
+        assert_eq!(claims["policy"]["decision"], "approval");
+        let approvers = claims["approvals"][0]["approver_ids"].as_array().unwrap();
+        assert_eq!(approvers.len(), 2);
+        let up_body: serde_json::Value = live_resp.json().await.unwrap();
+        assert_eq!(up_body["body"], r#"{"charge":"ch_live","amount":4200}"#);
+    }
+
+    #[tokio::test]
+    async fn live_wait_aborts_immediately_on_deny_or_kill_switch() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+        let finance_tok = h.token_for("human:alice", PrincipalType::Human, &[("role", "finance")]);
+
+        // 1. Live deny wakes immediately with 403 APPROVAL_DENIED.
+        let base_url = h.base_url.clone();
+        let client_bg = h.client.clone();
+        let tok_bg = agent_tok.clone();
+        let t0 = std::time::Instant::now();
+        let deny_task = tokio::spawn(async move {
+            client_bg
+                .post(format!("{base_url}/p/stripe/v1/refunds"))
+                .bearer_auth(&tok_bg)
+                .header("Prefer", "wait=5")
+                .body(r#"{"charge":"ch_deny"}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+        let deny_id = h.wait_for_pending_approval().await;
+        let d = h
+            .client
+            .post(format!(
+                "{}/admin/v1/approvals/{}/decision",
+                h.base_url, deny_id
+            ))
+            .bearer_auth(&finance_tok)
+            .header("X-Admin-Token", &h.admin_token)
+            .json(&json!({ "decision": "denied", "note": "suspicious amount" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(d.status(), 200);
+        let resp = deny_task.await.unwrap();
+        assert_eq!(resp.status(), 403);
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        let err: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "APPROVAL_DENIED");
+
+        // 2. Kill switch mid-wait aborts immediately with 403 PRINCIPAL_DISABLED.
+        let base_url = h.base_url.clone();
+        let client_bg = h.client.clone();
+        let tok_bg = agent_tok.clone();
+        let t1 = std::time::Instant::now();
+        let kill_task = tokio::spawn(async move {
+            client_bg
+                .post(format!("{base_url}/p/stripe/v1/refunds"))
+                .bearer_auth(&tok_bg)
+                .header("Prefer", "wait=5")
+                .body(r#"{"charge":"ch_kill"}"#)
+                .send()
+                .await
+                .unwrap()
+        });
+        let _ = h.wait_for_pending_approval().await;
+        let dis = h
+            .client
+            .post(format!(
+                "{}/admin/v1/principals/agent:support-bot/disable",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis.status(), 200);
+        let resp = kill_task.await.unwrap();
+        assert_eq!(resp.status(), 403);
+        assert!(t1.elapsed() < Duration::from_secs(3));
+        let err: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "PRINCIPAL_DISABLED");
     }
 }

@@ -1,0 +1,1245 @@
+//! `/p/{service}/{*path}` — zero-rewrite service aliases (the
+//! "Action-Bound Credential Firewall" data plane).
+//!
+//! A service maps a short name to a fixed upstream + backend secret
+//! ref + credential template (see `KEYDEN_SERVICES_FILE`). Unmodified
+//! SDKs/CLIs route through Keyden with one env var:
+//!
+//! ```text
+//! STRIPE_API_BASE=https://keyden.internal/p/stripe
+//! GITHUB_API_URL=https://keyden.internal/p/github
+//! ```
+//!
+//! Security properties (same posture as `/v1/proxy`, plus live
+//! request-bound approvals):
+//! - Policy-gated per request: `access.secrets` + `access.delivery:
+//!   proxy` + `access.actions` capability patterns
+//!   (`"METHOD host/path-glob"`) + `access.upstreams` egress rules.
+//! - `approval_binding: exact_request` rules pause the HTTP call,
+//!   open a single-use approval bound to `sha256(method\nhost\npath\n
+//!   query\nsha256(body))`, and resume it immediately when quorum is
+//!   met — tampering with any byte changes the hash and fails closed.
+//! - The caller's `Authorization` header (keyden token) and any header
+//!   or query parameter colliding with the injected credential are
+//!   stripped; the backend credential is injected broker-side and
+//!   never logged.
+//! - Every authorized action returns an `X-Keyden-Receipt` Ed25519
+//!   signed action receipt (see `receipt.rs`).
+//!
+//! Request/response bodies are capped (1MB / 4MB); upstream timeout
+//! shares `KEYDEN_PROXY_TIMEOUT_SECS` (default 30s).
+
+use crate::{api_error, audit_decision, decision_with_grant, ApiError, AppState};
+use axum::{
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    response::Response,
+    Extension, Json,
+};
+use keyden_connectors::ConnectorError;
+use keyden_core::{
+    approvals::{unix_now, Approval, ApprovalStatus, BoundRequest},
+    audit::AuditEvent,
+    policy::{self, Action, Delivery, EvalContext},
+    token::GrantScope,
+};
+use keyden_types::{Operation, RequestContext, SecretRef};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Header carrying a bound approval id when replaying an exact request
+/// after `Prefer: wait=0` or a live-wait timeout.
+pub const APPROVAL_ID_HEADER: &str = "x-keyden-approval-id";
+
+/// Caller request body cap — same as `/v1/proxy`.
+const MAX_REQ_BODY: usize = crate::proxy::MAX_BODY_BYTES;
+/// Service responses can be larger than the JSON-envelope proxy cap
+/// (real SDK list endpoints) — still bounded.
+const MAX_RESP_BODY: usize = 4 * 1024 * 1024;
+/// Default live-approval hold when neither `Prefer: wait=` nor the
+/// service config sets one.
+const DEFAULT_WAIT_SECS: u64 = 30;
+/// Hard cap on the live-approval hold — a paused request never parks
+/// a connection longer than this.
+const MAX_WAIT_SECS: u64 = 120;
+/// Fallback re-check interval while waiting on `approval_notify`.
+const WAIT_POLL: Duration = Duration::from_secs(1);
+/// Default grant TTL for bound approvals when the policy rule sets none.
+const DEFAULT_BOUND_TTL_SECS: u64 = 300;
+const MAX_BOUND_TTL_SECS: u64 = 3600;
+
+// ---------- Service registry ----------
+
+#[derive(Debug, Deserialize)]
+pub struct ServicesFile {
+    #[serde(default)]
+    pub services: Vec<ServiceConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ServiceConfig {
+    /// Alias used in `/p/{name}/...` — `[a-zA-Z0-9._-]`.
+    pub name: String,
+    /// Upstream base URL, e.g. `https://api.stripe.com`. An optional
+    /// path prefix (`https://host/api`) is prepended to every call.
+    pub upstream: String,
+    /// Backend secret ref injected into upstream calls.
+    pub secret_ref: String,
+    /// Credential template — same shape as `/v1/proxy` `upstream.credential`.
+    pub credential: crate::proxy::Credential,
+    /// Default live-approval hold in seconds (overridable per request
+    /// via `Prefer: wait=N`). Defaults to 30, capped at 120.
+    #[serde(default)]
+    pub approval_wait_secs: Option<u64>,
+}
+
+#[derive(Debug)]
+struct Service {
+    scheme: String,
+    /// `scheme://host:port` + optional path prefix — for receipts and
+    /// admin metadata. Never contains credentials.
+    upstream_base: String,
+    host: String,
+    port: u16,
+    /// Path prefix from the upstream URL ("" or "/api"), no trailing `/`.
+    path_prefix: String,
+    secret_ref: SecretRef,
+    credential: crate::proxy::Credential,
+    approval_wait_secs: Option<u64>,
+}
+
+/// Loaded service aliases. Empty registry = `/p/*` answers 404.
+#[derive(Debug, Default)]
+pub struct ServiceRegistry {
+    services: BTreeMap<String, Arc<Service>>,
+}
+
+impl ServiceRegistry {
+    /// Load + validate `KEYDEN_SERVICES_FILE`. `None` path → empty
+    /// registry (feature disabled, `/p/*` 404s).
+    pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Self::from_yaml(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn from_yaml(yaml: &str) -> Result<Self, String> {
+        let file: ServicesFile =
+            serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
+        let mut services = BTreeMap::new();
+        for cfg in file.services {
+            let name = cfg.name.trim().to_string();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!("service name '{name}' must match [a-zA-Z0-9._-]"));
+            }
+            if services.contains_key(&name) {
+                return Err(format!("duplicate service name '{name}'"));
+            }
+            let upstream = reqwest::Url::parse(&cfg.upstream).map_err(|e| {
+                format!("service '{name}': invalid upstream '{}': {e}", cfg.upstream)
+            })?;
+            if !["http", "https"].contains(&upstream.scheme()) {
+                return Err(format!(
+                    "service '{name}': upstream scheme must be http or https"
+                ));
+            }
+            if !upstream.username().is_empty() || upstream.password().is_some() {
+                return Err(format!(
+                    "service '{name}': upstream URL must not embed credentials"
+                ));
+            }
+            if upstream.query().is_some() || upstream.fragment().is_some() {
+                return Err(format!(
+                    "service '{name}': upstream URL must not include query or fragment"
+                ));
+            }
+            let host = upstream.host_str().unwrap_or("").to_string();
+            if host.is_empty() {
+                return Err(format!("service '{name}': upstream has no host"));
+            }
+            let port = upstream
+                .port_or_known_default()
+                .ok_or_else(|| format!("service '{name}': unknown upstream port"))?;
+            let secret_ref = SecretRef::parse(&cfg.secret_ref)
+                .map_err(|e| format!("service '{name}': invalid secret_ref: {e}"))?;
+            let raw_prefix = upstream.path().trim_end_matches('/');
+            let path_prefix = if raw_prefix.is_empty() {
+                String::new()
+            } else {
+                policy::canonicalize_action_path(raw_prefix)
+                    .map_err(|e| format!("service '{name}': invalid upstream path prefix: {e}"))?
+            };
+            let scheme = upstream.scheme().to_string();
+            let upstream_base = format!("{scheme}://{host}:{port}{path_prefix}");
+            services.insert(
+                name,
+                Arc::new(Service {
+                    scheme,
+                    upstream_base,
+                    host,
+                    port,
+                    path_prefix,
+                    secret_ref,
+                    credential: cfg.credential,
+                    approval_wait_secs: cfg.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
+                }),
+            );
+        }
+        Ok(Self { services })
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<Service>> {
+        self.services.get(name).cloned()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.services.is_empty()
+    }
+
+    /// Service names — for readiness/logging.
+    pub fn names(&self) -> Vec<&str> {
+        self.services.keys().map(String::as_str).collect()
+    }
+
+    /// Admin-safe metadata listing (never exposes credentials).
+    fn describe(&self) -> Vec<serde_json::Value> {
+        self.services
+            .iter()
+            .map(|(name, s)| {
+                let cred_type = match &s.credential {
+                    crate::proxy::Credential::Header { .. } => "header",
+                    crate::proxy::Credential::Query { .. } => "query",
+                    crate::proxy::Credential::Basic => "basic",
+                };
+                json!({
+                    "object": "service",
+                    "name": name,
+                    "mount": format!("/p/{name}"),
+                    "upstream": s.upstream_base,
+                    "secret_ref": s.secret_ref.as_full(),
+                    "credential_type": cred_type,
+                    "approval_wait_secs": s.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS),
+                })
+            })
+            .collect()
+    }
+}
+
+// ---------- Admin endpoint ----------
+
+/// `GET /admin/v1/services` — list configured `/p/{service}` aliases.
+pub async fn admin_list_services(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    let data = state.services.read().unwrap().describe();
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "has_more": false,
+    })))
+}
+
+// ---------- Data-plane handler ----------
+
+struct ApprovalRuleMeta {
+    exact_binding: bool,
+    approvers: Vec<String>,
+    min_approvals: u32,
+    ttl_secs: u64,
+}
+
+struct BoundApprovalRecord {
+    approval_id: String,
+    receipt_entry: serde_json::Value,
+}
+
+/// `ANY /p/{*rest}` — resolve service alias, enforce action-level policy
+/// and exact-request approval binding, inject credential, forward raw HTTP,
+/// and sign `X-Keyden-Receipt`.
+pub async fn handle(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Extension(grant): Extension<Option<GrantScope>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    // ---- Validate method + body size ----
+    let method_str = method.as_str().to_ascii_uppercase();
+    if !crate::proxy::ALLOWED_METHODS.contains(&method_str.as_str()) {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "VALIDATION",
+            format!("method '{method_str}' not allowed"),
+        ));
+    }
+    if body.len() > MAX_REQ_BODY {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "VALIDATION",
+            "request body exceeds 1MB",
+        ));
+    }
+
+    // ---- Resolve service alias ----
+    let raw_uri_path = uri.path();
+    let rel = raw_uri_path
+        .strip_prefix("/p/")
+        .unwrap_or(raw_uri_path)
+        .trim_start_matches('/');
+    let (service_name, rest) = match rel.split_once('/') {
+        Some((s, r)) => (s, r),
+        None => (rel, ""),
+    };
+    if service_name.is_empty() {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "unknown service",
+        ));
+    }
+    let service = state
+        .services
+        .read()
+        .unwrap()
+        .get(service_name)
+        .ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("unknown service '{service_name}'"),
+            )
+        })?;
+
+    // ---- Canonicalize path (fail closed on traversal/smuggling) ----
+    let raw_rel = format!("/{rest}");
+    let clean_rel = policy::canonicalize_action_path(&raw_rel)
+        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+    let full_path = if service.path_prefix.is_empty() {
+        clean_rel.clone()
+    } else if clean_rel == "/" {
+        service.path_prefix.clone()
+    } else {
+        format!("{}{}", service.path_prefix, clean_rel)
+    };
+    let raw_query = uri.query().filter(|q| !q.is_empty());
+
+    // ---- Pre-policy kill switch + rate limit ----
+    crate::ensure_principal_active(&state, &ctx, Some(&service.secret_ref)).await?;
+    crate::check_inject_limit(&state, &ctx).await?;
+
+    // ---- Policy evaluation (secrets + delivery + actions + upstreams) ----
+    let action = Action {
+        method: method_str.clone(),
+        host: service.host.clone(),
+        path: full_path.clone(),
+    };
+    let request_hash = crate::receipt::action_request_hash(
+        &method_str,
+        &service.host,
+        &full_path,
+        raw_query,
+        &body,
+    );
+    let body_sha256 = crate::receipt::sha256_hex(&body);
+
+    let (decision, grant_used, permitted, approval_meta) = {
+        let eval = EvalContext {
+            source_ip: ctx.source_ip,
+            timestamp: ctx.timestamp,
+            action: Some(action),
+        };
+        let policies = state.policies.read().unwrap();
+        let (decision, grant_used) = decision_with_grant(
+            &policies,
+            &ctx.principal,
+            &service.secret_ref,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &eval,
+            grant.as_ref(),
+        );
+        let governing_effect = match decision.kind {
+            policy::DecisionKind::Allow if grant_used => policy::Effect::RequireApproval,
+            policy::DecisionKind::RequireApproval => policy::Effect::RequireApproval,
+            _ => policy::Effect::Allow,
+        };
+        let allowlist = policy::governing_upstreams(
+            &policies,
+            &ctx.principal,
+            &service.secret_ref,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &eval,
+            governing_effect,
+        );
+        let permitted = allowlist
+            .is_none_or(|list| policy::upstream_allowed(list, &service.host, service.port));
+
+        let approval_meta = if decision.kind == policy::DecisionKind::RequireApproval {
+            policy::matching_rule(
+                &policies,
+                &ctx.principal,
+                &service.secret_ref,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &eval,
+                policy::Effect::RequireApproval,
+            )
+            .map(|r| ApprovalRuleMeta {
+                exact_binding: r.access.is_exact_request_binding(),
+                approvers: r.access.approvers.clone(),
+                min_approvals: r.access.min_approvals.unwrap_or(1),
+                ttl_secs: r
+                    .access
+                    .ttl
+                    .as_deref()
+                    .and_then(policy::parse_duration_secs)
+                    .unwrap_or(DEFAULT_BOUND_TTL_SECS)
+                    .min(MAX_BOUND_TTL_SECS),
+            })
+        } else {
+            None
+        };
+        (decision, grant_used, permitted, approval_meta)
+    };
+
+    state
+        .metrics
+        .secret_request("proxy", crate::decision_label(&decision.kind));
+
+    if decision.kind == policy::DecisionKind::Deny {
+        audit_decision(
+            &state,
+            &ctx,
+            "secret.proxy.denied",
+            &service.secret_ref,
+            &decision,
+        )
+        .await;
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            decision.reason,
+        ));
+    }
+    if !permitted {
+        let mut d = decision.clone();
+        d.kind = policy::DecisionKind::Deny;
+        d.reason = format!(
+            "upstream '{}:{}' not permitted by policy upstreams",
+            service.host, service.port
+        );
+        audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            d.reason,
+        ));
+    }
+
+    // ---- Live approval-on-the-wire (`approval_binding: exact_request`) ----
+    let mut bound_record: Option<BoundApprovalRecord> = None;
+    if decision.kind == policy::DecisionKind::RequireApproval {
+        let Some(meta) = approval_meta.filter(|m| m.exact_binding) else {
+            audit_decision(
+                &state,
+                &ctx,
+                "secret.proxy.denied",
+                &service.secret_ref,
+                &decision,
+            )
+            .await;
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::FORBIDDEN,
+                "APPROVAL_REQUIRED",
+                format!(
+                    "{} — request a grant via POST /v1/approvals",
+                    decision.reason
+                ),
+            ));
+        };
+
+        if let Some(provided_id) = headers
+            .get(APPROVAL_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Replay path: caller supplies a previously opened & approved
+            // single-use bound approval ID for this exact request digest.
+            bound_record = Some(
+                consume_bound_approval(
+                    &state,
+                    &ctx,
+                    &service.secret_ref,
+                    &request_hash,
+                    provided_id,
+                )
+                .await?,
+            );
+        } else {
+            // Live pause-and-approve path.
+            bound_record = Some(
+                open_and_wait_bound_approval(
+                    &state,
+                    &ctx,
+                    service_name,
+                    &service,
+                    &method_str,
+                    &full_path,
+                    &request_hash,
+                    &body_sha256,
+                    &headers,
+                    meta,
+                    &decision,
+                )
+                .await?,
+            );
+        }
+
+        // Re-check kill switch + secret quarantine right before forwarding
+        // (covers any revocation that raced with approval completion).
+        crate::ensure_principal_active(&state, &ctx, Some(&service.secret_ref)).await?;
+    }
+
+    // ---- Fetch secret + render credential (never logged) ----
+    let connector = state
+        .connectors
+        .get(&service.secret_ref.backend)
+        .ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("backend '{}' not configured", service.secret_ref.backend),
+            )
+        })?;
+    let value = connector
+        .fetch(&ctx, &service.secret_ref)
+        .await
+        .map_err(|e| match e {
+            ConnectorError::NotFound(m) => {
+                api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
+            }
+            ConnectorError::UnknownBackend(b) => api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("backend '{b}' not configured"),
+            ),
+            other => api_error(
+                &ctx.request_id,
+                StatusCode::BAD_GATEWAY,
+                "BACKEND_ERROR",
+                other.to_string(),
+            ),
+        })?;
+    let credential_headers = crate::proxy::render_credential(&service.credential, &value)
+        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+
+    // ---- Build + send upstream request ----
+    let url = build_service_url(
+        &service,
+        &full_path,
+        raw_query,
+        &credential_headers.query_param,
+    )
+    .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+
+    let mut req = state
+        .proxy_client
+        .request(
+            reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+                api_error(
+                    &ctx.request_id,
+                    StatusCode::BAD_REQUEST,
+                    "VALIDATION",
+                    "bad method",
+                )
+            })?,
+            url,
+        )
+        .timeout(Duration::from_secs(
+            std::env::var("KEYDEN_PROXY_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
+        ));
+
+    let injected_headers: Vec<String> = credential_headers
+        .headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    for (k, v) in &headers {
+        let name = k.as_str().to_ascii_lowercase();
+        // Strip hop-by-hop framing, caller's Keyden auth token, broker
+        // control headers, and any header colliding with the injected
+        // backend credential (prevents credential smuggling).
+        if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
+            || matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "authorization"
+                    | "prefer"
+                    | "x-keyden-receipt"
+                    | "x-keyden-approval-id"
+                    | "x-admin-token"
+            )
+            || injected_headers.iter().any(|h| h == &name)
+        {
+            continue;
+        }
+        if let (Ok(n), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            req = req.header(n, val);
+        }
+    }
+    for (k, v) in &credential_headers.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !body.is_empty() {
+        req = req.body(body.clone());
+    }
+
+    let started = Instant::now();
+    let mut upstream_resp = req.send().await.map_err(|e| {
+        let is_timeout = e.is_timeout();
+        api_error(
+            &ctx.request_id,
+            if is_timeout {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            if is_timeout {
+                "UPSTREAM_TIMEOUT"
+            } else {
+                "BACKEND_ERROR"
+            },
+            format!("upstream request failed: {e}"),
+        )
+    })?;
+
+    // ---- Stream response, capped at MAX_RESP_BODY ----
+    let upstream_status = upstream_resp.status();
+    let mut resp_headers = HeaderMap::new();
+    for (k, v) in upstream_resp.headers() {
+        let name = k.as_str().to_ascii_lowercase();
+        // Never allow upstream to spoof hop-by-hop framing or Keyden's receipt.
+        if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
+            || name == crate::receipt::RECEIPT_HEADER
+            || name == "content-length"
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            axum::http::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            resp_headers.append(hn, hv);
+        }
+    }
+    let mut resp_bytes = Vec::new();
+    loop {
+        match upstream_resp.chunk().await {
+            Ok(Some(chunk)) => {
+                resp_bytes.extend_from_slice(&chunk);
+                if resp_bytes.len() > MAX_RESP_BODY {
+                    return Err(api_error(
+                        &ctx.request_id,
+                        StatusCode::BAD_GATEWAY,
+                        "BACKEND_ERROR",
+                        "upstream response exceeds 4MB",
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Err(api_error(
+                    &ctx.request_id,
+                    StatusCode::BAD_GATEWAY,
+                    "BACKEND_ERROR",
+                    format!("upstream response read failed: {e}"),
+                ));
+            }
+        }
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    state.metrics.observe_proxy(elapsed);
+
+    // ---- Audit (metadata + hashes only — never secret or bodies) ----
+    let mut event = AuditEvent::new("secret.proxy");
+    event.request_id = Some(ctx.request_id.clone());
+    event.principal_id = Some(ctx.principal.id.clone());
+    event.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+    event.secret_ref = Some(service.secret_ref.as_full_with_version());
+    event.delivery_mode = Some("proxy".into());
+    event.upstream = Some(format!(
+        "{}://{}:{}",
+        service.scheme, service.host, service.port
+    ));
+    event.decision = Some(if bound_record.is_some() {
+        "approval".into()
+    } else if grant_used {
+        "grant".into()
+    } else {
+        "allow".into()
+    });
+    event.matched_rule = decision.matched_rule.clone();
+    event.policy_file = decision.policy_file.clone();
+    if let Some(ref b) = bound_record {
+        event.approval_id = Some(b.approval_id.clone());
+    }
+    event
+        .extra
+        .insert("service".into(), service_name.to_string());
+    event.extra.insert("method".into(), method_str.clone());
+    event.extra.insert("path".into(), full_path.clone());
+    event
+        .extra
+        .insert("request_hash".into(), request_hash.clone());
+    event
+        .extra
+        .insert("status".into(), upstream_status.as_u16().to_string());
+    event.extra.insert("latency_ms".into(), elapsed.to_string());
+    if grant_used {
+        event.extra.insert("grant".into(), "true".into());
+        if let Some(g) = grant.as_ref() {
+            event.extra.insert(
+                "grant_kind".into(),
+                match g.kind {
+                    keyden_core::token::GrantKind::Approval => "approval",
+                    keyden_core::token::GrantKind::Breakglass => "breakglass",
+                }
+                .into(),
+            );
+        }
+    }
+    if let Some(ip) = ctx.source_ip {
+        event.extra.insert("source_ip".into(), ip.to_string());
+    }
+    let sealed = crate::record_audit(&state, event).await;
+
+    // ---- Signed action receipt (`X-Keyden-Receipt`) ----
+    let decision_label = if bound_record.is_some() {
+        "approval"
+    } else if grant_used {
+        "grant"
+    } else {
+        "allow"
+    };
+    let receipt_approvals = bound_record
+        .map(|b| vec![b.receipt_entry])
+        .unwrap_or_default();
+    let receipt = crate::receipt::issue(
+        &state,
+        crate::receipt::ReceiptInput {
+            service: Some(service_name),
+            secret_ref: &service.secret_ref.as_full(),
+            method: &method_str,
+            upstream: &format!(
+                "{}://{}:{}{}",
+                service.scheme, service.host, service.port, full_path
+            ),
+            query_sha256: raw_query.map(|q| crate::receipt::sha256_hex(q.as_bytes())),
+            request_hash,
+            body_sha256,
+            principal: &ctx.principal,
+            decision: decision_label,
+            matched_rule: decision.matched_rule.as_deref(),
+            policy_file: decision.policy_file.as_deref(),
+            approvals: receipt_approvals,
+            grant_kind: if grant_used {
+                grant.as_ref().map(|g| match g.kind {
+                    keyden_core::token::GrantKind::Approval => "approval",
+                    keyden_core::token::GrantKind::Breakglass => "breakglass",
+                })
+            } else {
+                None
+            },
+            audit_hash: sealed
+                .as_ref()
+                .and_then(|e| e.hash.clone())
+                .unwrap_or_default(),
+            upstream_status: upstream_status.as_u16(),
+            latency_ms: elapsed,
+        },
+    );
+    if let Some(r) = receipt {
+        if let Ok(v) = HeaderValue::from_str(&r) {
+            resp_headers.insert(crate::receipt::RECEIPT_HEADER, v);
+        }
+    }
+
+    // ---- Pass-through raw upstream response ----
+    let mut builder = Response::builder()
+        .status(StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY));
+    if let Some(h) = builder.headers_mut() {
+        *h = resp_headers;
+    }
+    builder.body(Body::from(resp_bytes)).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("response build failed: {e}"),
+        )
+    })
+}
+
+// ---------- Exact-request approval helpers ----------
+
+fn approval_receipt_entry(a: &Approval) -> serde_json::Value {
+    let approver_ids: Vec<&str> = a
+        .decisions
+        .iter()
+        .filter(|d| d.decision == "approved")
+        .map(|d| d.approver_id.as_str())
+        .collect();
+    json!({
+        "approval_id": a.id,
+        "approver_ids": approver_ids,
+        "decisions": a.decisions.iter().map(|d| json!({
+            "approver_id": d.approver_id,
+            "decision": d.decision,
+            "at": crate::approvals_api::rfc3339(d.at),
+            "break_glass": d.break_glass,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Replay path: atomically validate and burn a single-use bound approval
+/// supplied via `X-Keyden-Approval-Id`.
+async fn consume_bound_approval(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    secret_ref: &SecretRef,
+    request_hash: &str,
+    approval_id: &str,
+) -> Result<BoundApprovalRecord, ApiError> {
+    let mut store = state.approvals.lock().await;
+    store.expire_if_needed(approval_id).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("approval store error: {e}"),
+        )
+    })?;
+    let approval = store.get_mut(approval_id).ok_or_else(|| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "APPROVAL_INVALID",
+            "approval not found",
+        )
+    })?;
+    approval
+        .try_consume_bound(
+            &ctx.principal.id,
+            &secret_ref.as_full(),
+            request_hash,
+            unix_now(),
+        )
+        .map_err(|reason| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::FORBIDDEN,
+                "APPROVAL_INVALID",
+                reason,
+            )
+        })?;
+    let receipt_entry = approval_receipt_entry(approval);
+    store.save().map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("failed to persist approval consumption: {e}"),
+        )
+    })?;
+    Ok(BoundApprovalRecord {
+        approval_id: approval_id.to_string(),
+        receipt_entry,
+    })
+}
+
+/// Live pause-and-approve path: create a single-use bound approval,
+/// notify approvers via webhook, and hold the request open until either
+/// quorum is reached, an approver denies, the principal/secret is
+/// revoked, or the wait deadline elapses.
+#[allow(clippy::too_many_arguments)]
+async fn open_and_wait_bound_approval(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    service_name: &str,
+    service: &Service,
+    method: &str,
+    full_path: &str,
+    request_hash: &str,
+    body_sha256: &str,
+    headers: &HeaderMap,
+    meta: ApprovalRuleMeta,
+    decision: &policy::Decision,
+) -> Result<BoundApprovalRecord, ApiError> {
+    if meta.approvers.is_empty() {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            "matched approval rule has no approvers (lint should have caught this)",
+        ));
+    }
+
+    crate::approvals_api::check_approval_limit(state, ctx).await?;
+
+    let bound = BoundRequest {
+        method: method.to_string(),
+        host: service.host.clone(),
+        path: full_path.to_string(),
+        body_sha256: body_sha256.to_string(),
+    };
+    let justification = format!("{method} /p/{service_name}{full_path}");
+    let approval = Approval::new_bound(
+        ctx.principal.clone(),
+        service.secret_ref.as_full(),
+        justification.clone(),
+        meta.approvers,
+        meta.min_approvals,
+        meta.ttl_secs,
+        request_hash.to_string(),
+        bound.clone(),
+    );
+    let approval_id = approval.id.clone();
+    let expires_at = approval.expires_at;
+
+    state.approvals.lock().await.insert(approval).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("cannot persist bound approval: {e}"),
+        )
+    })?;
+
+    let mut ev = AuditEvent::new("approval.requested");
+    ev.request_id = Some(ctx.request_id.clone());
+    ev.principal_id = Some(ctx.principal.id.clone());
+    ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+    ev.secret_ref = Some(service.secret_ref.as_full());
+    ev.approval_id = Some(approval_id.clone());
+    ev.extra
+        .insert("approval_binding".into(), "exact_request".into());
+    ev.extra
+        .insert("request_hash".into(), request_hash.to_string());
+    ev.extra.insert("service".into(), service_name.to_string());
+    crate::record_audit(state, ev).await;
+
+    crate::webhooks::emit(
+        state,
+        "approval.requested",
+        json!({
+            "approval_id": approval_id,
+            "approval_binding": "exact_request",
+            "secret_ref": service.secret_ref.as_full(),
+            "service": service_name,
+            "request_hash": request_hash,
+            "bound_request": bound,
+            "justification": justification,
+            "requester": {
+                "id": ctx.principal.id,
+                "type": format!("{:?}", ctx.principal.principal_type),
+            },
+            "expires_at": crate::approvals_api::rfc3339(expires_at),
+        }),
+    )
+    .await;
+
+    let wait_secs = parse_prefer_wait(headers)
+        .unwrap_or_else(|| service.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS))
+        .min(MAX_WAIT_SECS);
+
+    if wait_secs > 0 {
+        if let Ok(_permit) = state.approval_wait_sem.clone().try_acquire_owned() {
+            let deadline = Instant::now() + Duration::from_secs(wait_secs);
+            loop {
+                // Register waiter BEFORE inspecting state so no wakeup
+                // between check and sleep can ever be missed.
+                let notified = state.approval_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                // Abort immediately if principal was disabled or secret quarantined mid-wait.
+                crate::ensure_principal_active(state, ctx, Some(&service.secret_ref)).await?;
+
+                enum WaitOutcome {
+                    Consumed(BoundApprovalRecord),
+                    Denied,
+                    Expired,
+                    Pending,
+                }
+                let outcome = {
+                    let mut store = state.approvals.lock().await;
+                    store.expire_if_needed(&approval_id).map_err(|e| {
+                        api_error(
+                            &ctx.request_id,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "INTERNAL",
+                            format!("approval store error: {e}"),
+                        )
+                    })?;
+                    match store.get_mut(&approval_id) {
+                        Some(a) => match a.effective_status(unix_now()) {
+                            ApprovalStatus::Approved => {
+                                a.try_consume_bound(
+                                    &ctx.principal.id,
+                                    &service.secret_ref.as_full(),
+                                    request_hash,
+                                    unix_now(),
+                                )
+                                .map_err(|reason| {
+                                    api_error(
+                                        &ctx.request_id,
+                                        StatusCode::FORBIDDEN,
+                                        "APPROVAL_INVALID",
+                                        reason,
+                                    )
+                                })?;
+                                let entry = approval_receipt_entry(a);
+                                store.save().map_err(|e| {
+                                    api_error(
+                                        &ctx.request_id,
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "INTERNAL",
+                                        format!("failed to persist approval consumption: {e}"),
+                                    )
+                                })?;
+                                WaitOutcome::Consumed(BoundApprovalRecord {
+                                    approval_id: approval_id.clone(),
+                                    receipt_entry: entry,
+                                })
+                            }
+                            ApprovalStatus::Denied => WaitOutcome::Denied,
+                            ApprovalStatus::Expired => WaitOutcome::Expired,
+                            ApprovalStatus::Pending => WaitOutcome::Pending,
+                        },
+                        None => WaitOutcome::Denied,
+                    }
+                };
+
+                match outcome {
+                    WaitOutcome::Consumed(rec) => return Ok(rec),
+                    WaitOutcome::Denied => {
+                        audit_decision(
+                            state,
+                            ctx,
+                            "secret.proxy.denied",
+                            &service.secret_ref,
+                            decision,
+                        )
+                        .await;
+                        return Err(api_error(
+                            &ctx.request_id,
+                            StatusCode::FORBIDDEN,
+                            "APPROVAL_DENIED",
+                            format!("approval '{approval_id}' was denied"),
+                        )
+                        .with_details(json!({
+                            "approval_id": approval_id,
+                            "request_hash": request_hash,
+                        })));
+                    }
+                    WaitOutcome::Expired => {
+                        audit_decision(
+                            state,
+                            ctx,
+                            "secret.proxy.denied",
+                            &service.secret_ref,
+                            decision,
+                        )
+                        .await;
+                        return Err(api_error(
+                            &ctx.request_id,
+                            StatusCode::FORBIDDEN,
+                            "APPROVAL_EXPIRED",
+                            format!("approval '{approval_id}' expired"),
+                        )
+                        .with_details(json!({
+                            "approval_id": approval_id,
+                            "request_hash": request_hash,
+                        })));
+                    }
+                    WaitOutcome::Pending => {}
+                }
+
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(WAIT_POLL);
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(step) => {}
+                }
+            }
+        }
+    }
+
+    // Timeout / Prefer: wait=0 / live-wait pool full → return actionable
+    // 403 with the approval_id so the caller can replay the exact request
+    // with `X-Keyden-Approval-Id` once approved.
+    audit_decision(
+        state,
+        ctx,
+        "secret.proxy.denied",
+        &service.secret_ref,
+        decision,
+    )
+    .await;
+    Err(api_error(
+        &ctx.request_id,
+        StatusCode::FORBIDDEN,
+        "APPROVAL_REQUIRED",
+        format!(
+            "approval '{approval_id}' pending for exact request — once approved, replay with header {APPROVAL_ID_HEADER}: {approval_id}"
+        ),
+    )
+    .with_details(json!({
+        "approval_id": approval_id,
+        "approval_binding": "exact_request",
+        "request_hash": request_hash,
+        "retry_header": APPROVAL_ID_HEADER,
+        "poll_url": format!("/v1/approvals/{approval_id}"),
+    })))
+}
+
+/// Parse RFC 7240 `Prefer: wait=N` (supports multiple tokens/headers).
+fn parse_prefer_wait(headers: &HeaderMap) -> Option<u64> {
+    for val in headers.get_all("prefer") {
+        let Ok(s) = val.to_str() else { continue };
+        for token in s.split(',') {
+            let main = token.split(';').next().unwrap_or("").trim();
+            if let Some((k, v)) = main.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("wait") {
+                    if let Ok(secs) = v.trim().trim_matches('"').parse::<u64>() {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_service_url(
+    service: &Service,
+    full_path: &str,
+    raw_query: Option<&str>,
+    query_param: &Option<(String, String)>,
+) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(&format!(
+        "{}://{}:{}{}",
+        service.scheme, service.host, service.port, full_path
+    ))
+    .map_err(|e| format!("invalid upstream URL: {e}"))?;
+    if let Some(q) = raw_query {
+        url.set_query(Some(q));
+    }
+    if let Some((name, value)) = query_param {
+        // Strip any caller-supplied query param matching the injected
+        // credential parameter name so the caller cannot smuggle one.
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair(name, value);
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefer_wait_header_parsing() {
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_prefer_wait(&h), None);
+
+        h.insert("prefer", HeaderValue::from_static("wait=45"));
+        assert_eq!(parse_prefer_wait(&h), Some(45));
+
+        h.insert(
+            "prefer",
+            HeaderValue::from_static("respond-async, WAIT=0; foo=bar"),
+        );
+        assert_eq!(parse_prefer_wait(&h), Some(0));
+    }
+
+    #[test]
+    fn registry_rejects_bad_service_definitions() {
+        let ok = r#"
+services:
+  - name: stripe
+    upstream: https://api.stripe.com
+    secret_ref: static/prod/stripe
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+"#;
+        let reg = ServiceRegistry::from_yaml(ok).unwrap();
+        assert_eq!(reg.names(), vec!["stripe"]);
+
+        let bad_creds = r#"
+services:
+  - name: stripe
+    upstream: https://user:pass@api.stripe.com
+    secret_ref: static/prod/stripe
+    credential: { type: basic }
+"#;
+        assert!(ServiceRegistry::from_yaml(bad_creds).is_err());
+
+        let bad_name = r#"
+services:
+  - name: ../escape
+    upstream: https://api.stripe.com
+    secret_ref: static/prod/stripe
+    credential: { type: basic }
+"#;
+        assert!(ServiceRegistry::from_yaml(bad_name).is_err());
+    }
+}
