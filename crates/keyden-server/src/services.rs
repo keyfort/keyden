@@ -57,9 +57,6 @@ pub const APPROVAL_ID_HEADER: &str = "x-keyden-approval-id";
 
 /// Caller request body cap — same as `/v1/proxy`.
 const MAX_REQ_BODY: usize = crate::proxy::MAX_BODY_BYTES;
-/// Service responses can be larger than the JSON-envelope proxy cap
-/// (real SDK list endpoints) — still bounded.
-const MAX_RESP_BODY: usize = 4 * 1024 * 1024;
 /// Default live-approval hold when neither `Prefer: wait=` nor the
 /// service config sets one.
 const DEFAULT_WAIT_SECS: u64 = 30;
@@ -514,7 +511,7 @@ pub async fn handle(
         .secret_request("proxy", crate::decision_label(&decision.kind));
 
     if decision.kind == policy::DecisionKind::Deny {
-        audit_decision(
+        let sealed = audit_decision(
             &state,
             &ctx,
             "secret.proxy.denied",
@@ -534,6 +531,10 @@ pub async fn handle(
             &ctx,
             &decision,
             "deny",
+            sealed
+                .as_ref()
+                .and_then(|e| e.hash.as_deref())
+                .unwrap_or(""),
         );
         return Err(api_error(
             &ctx.request_id,
@@ -550,7 +551,8 @@ pub async fn handle(
             "upstream '{}:{}' not permitted by policy upstreams",
             service.host, service.port
         );
-        audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
+        let sealed =
+            audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
         let receipt = deny_receipt(
             &state,
             service_name,
@@ -563,6 +565,10 @@ pub async fn handle(
             &ctx,
             &d,
             "deny_upstream",
+            sealed
+                .as_ref()
+                .and_then(|e| e.hash.as_deref())
+                .unwrap_or(""),
         );
         return Err(api_error(
             &ctx.request_id,
@@ -579,7 +585,8 @@ pub async fn handle(
             "upstream '{}:{}' blocked by global egress policy",
             service.host, service.port
         );
-        audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
+        let sealed =
+            audit_decision(&state, &ctx, "secret.proxy.denied", &service.secret_ref, &d).await;
         let receipt = deny_receipt(
             &state,
             service_name,
@@ -592,6 +599,10 @@ pub async fn handle(
             &ctx,
             &d,
             "deny_egress",
+            sealed
+                .as_ref()
+                .and_then(|e| e.hash.as_deref())
+                .unwrap_or(""),
         );
         return Err(api_error(
             &ctx.request_id,
@@ -666,6 +677,54 @@ pub async fn handle(
         // Re-check kill switch + secret quarantine right before forwarding
         // (covers any revocation that raced with approval completion).
         crate::ensure_principal_active(&state, &ctx, Some(&service.secret_ref)).await?;
+    }
+
+    // ---- Per-action quota (access.action_quotas) ----
+    // Checked after approval resolution but before the backend fetch so a
+    // throttled request never touches the secret store. Fixed-window,
+    // per-principal, keyed by the policy pattern that matched.
+    if let Some(q) = &decision.action_quota {
+        let key = format!("actq:{}:{}", ctx.principal.id, q.pattern);
+        let window = Duration::from_secs(q.window_secs);
+        let hit = state.rate.lock().await.hit(&key, q.max, window);
+        if hit.is_err() {
+            let mut event = AuditEvent::new("rate_limit.exceeded");
+            event.request_id = Some(ctx.request_id.clone());
+            event.principal_id = Some(ctx.principal.id.clone());
+            event.secret_ref = Some(service.secret_ref.as_full_with_version());
+            event.decision = Some("quota_exceeded".into());
+            event.matched_rule = decision.matched_rule.clone();
+            event.policy_file = decision.policy_file.clone();
+            event.extra.insert("action_quota".into(), q.pattern.clone());
+            let sealed = crate::record_audit(&state, event).await;
+            let receipt = deny_receipt(
+                &state,
+                service_name,
+                &service,
+                &method_str,
+                &full_path,
+                raw_query,
+                &request_hash,
+                &body_sha256,
+                &ctx,
+                &decision,
+                "quota_exceeded",
+                sealed
+                    .as_ref()
+                    .and_then(|e| e.hash.as_deref())
+                    .unwrap_or(""),
+            );
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                format!(
+                    "action quota exceeded: '{}' allows {} per {}s",
+                    q.pattern, q.max, q.window_secs
+                ),
+            )
+            .with_details(json!({ "receipt": receipt })));
+        }
     }
 
     // ---- Fetch secret + render credential (never logged) ----
@@ -772,7 +831,7 @@ pub async fn handle(
     }
 
     let started = Instant::now();
-    let mut upstream_resp = req.send().await.map_err(|e| {
+    let upstream_resp = req.send().await.map_err(|e| {
         let is_timeout = e.is_timeout();
         api_error(
             &ctx.request_id,
@@ -820,33 +879,12 @@ pub async fn handle(
             resp_headers.append(hn, hv);
         }
     }
-    let mut resp_bytes = Vec::new();
-    loop {
-        match upstream_resp.chunk().await {
-            Ok(Some(chunk)) => {
-                resp_bytes.extend_from_slice(&chunk);
-                if resp_bytes.len() > MAX_RESP_BODY {
-                    return Err(api_error(
-                        &ctx.request_id,
-                        StatusCode::BAD_GATEWAY,
-                        "BACKEND_ERROR",
-                        "upstream response exceeds 4MB",
-                    ));
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return Err(api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    format!("upstream response read failed: {e}"),
-                ));
-            }
-        }
-    }
-    // Content-Length was already stripped above — safe to rewrite.
-    crate::proxy::scrub_response_body(&mut resp_bytes, &needles);
+    // ---- Stream response through the credential scrubber ----
+    // Bodies are no longer fully buffered: `scrub_response_stream`
+    // redacts needles across chunk boundaries and caps total input at
+    // 256MB, so large upstream downloads stream without holding the
+    // whole response in memory. Content-Length was already stripped.
+    let resp_stream = crate::proxy::scrub_response_stream(upstream_resp, needles);
     let elapsed = started.elapsed().as_millis() as u64;
     state.metrics.observe_proxy(elapsed);
 
@@ -960,7 +998,7 @@ pub async fn handle(
     if let Some(h) = builder.headers_mut() {
         *h = resp_headers;
     }
-    builder.body(Body::from(resp_bytes)).map_err(|e| {
+    builder.body(Body::from_stream(resp_stream)).map_err(|e| {
         api_error(
             &ctx.request_id,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1411,6 +1449,7 @@ fn deny_receipt(
     ctx: &RequestContext,
     decision: &policy::Decision,
     decision_label: &str,
+    audit_hash: &str,
 ) -> Option<String> {
     crate::receipt::issue(
         state,
@@ -1431,7 +1470,7 @@ fn deny_receipt(
             policy_file: decision.policy_file.as_deref(),
             approvals: Vec::new(),
             grant_kind: None,
-            audit_hash: String::new(),
+            audit_hash: audit_hash.to_string(),
             upstream_status: 0,
             latency_ms: 0,
         },

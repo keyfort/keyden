@@ -15,6 +15,7 @@
 
 use crate::{api_error, audit_decision, decision_with_grant, ApiError, AppState};
 use axum::{
+    body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -602,6 +603,28 @@ pub(crate) fn render_credential(
     }
 }
 
+/// Byte-slice variant of [`scrub_response_body`] — same leftmost,
+/// longest-needle-first literal redaction. Returns `true` if modified.
+fn scrub_vec(buf: &mut Vec<u8>, needles: &[Vec<u8>]) -> bool {
+    let mut changed = false;
+    for needle in needles {
+        let mut out = Vec::with_capacity(buf.len());
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i..].starts_with(needle) {
+                out.extend_from_slice(b"[REDACTED]");
+                i += needle.len();
+                changed = true;
+            } else {
+                out.push(buf[i]);
+                i += 1;
+            }
+        }
+        *buf = out;
+    }
+    changed
+}
+
 /// Redact credential material from an upstream response body.
 /// Needles are matched literally at byte level and replaced with
 /// `[REDACTED]` — an upstream that echoes the injected secret (error
@@ -610,9 +633,9 @@ pub(crate) fn render_credential(
 /// string would corrupt legitimate content. Returns `true` if the
 /// body was modified (callers must drop `Content-Length`).
 pub(crate) fn scrub_response_body(body: &mut Vec<u8>, needles: &[String]) -> bool {
-    let mut needles: Vec<&[u8]> = needles
+    let mut needles: Vec<Vec<u8>> = needles
         .iter()
-        .map(|s| s.as_bytes())
+        .map(|s| s.as_bytes().to_vec())
         .filter(|n| n.len() >= 8)
         .collect();
     if needles.is_empty() {
@@ -620,23 +643,115 @@ pub(crate) fn scrub_response_body(body: &mut Vec<u8>, needles: &[String]) -> boo
     }
     // Longer needles first so overlapping secrets redact cleanly.
     needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    let mut changed = false;
-    for needle in needles {
-        let mut out = Vec::with_capacity(body.len());
-        let mut i = 0;
-        while i < body.len() {
-            if body[i..].starts_with(needle) {
-                out.extend_from_slice(b"[REDACTED]");
-                i += needle.len();
-                changed = true;
-            } else {
-                out.push(body[i]);
-                i += 1;
+    scrub_vec(body, &needles)
+}
+
+/// Maximum upstream response bytes streamed through `/p/{service}`.
+/// Streaming removes the memory bound, but a runaway upstream is still
+/// capped — 256 MiB comfortably covers large file downloads.
+const MAX_STREAM_BODY: usize = 256 * 1024 * 1024;
+
+/// One step of streaming credential scrub. Consumes provably-clean
+/// bytes from the front of `pending` and returns them as output —
+/// `None` means more upstream data is needed before anything can be
+/// emitted safely. At `done` (EOF) the entire remainder is scrubbed
+/// and returned (empty remainder yields `None` so the stream ends).
+fn scrub_step(pending: &mut Vec<u8>, needles: &[Vec<u8>], done: bool) -> Option<Vec<u8>> {
+    if pending.is_empty() {
+        return None;
+    }
+    if done {
+        let mut v = std::mem::take(pending);
+        scrub_vec(&mut v, needles);
+        return Some(v);
+    }
+    let max_needle = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+    if pending.len() < max_needle {
+        return None;
+    }
+    // Bytes [0, limit) are decidable: any needle starting there is
+    // fully contained in `pending`.
+    let limit = (pending.len() + 1 - max_needle).min(pending.len());
+    let mut hit: Option<(usize, usize)> = None;
+    'outer: for i in 0..limit {
+        for n in needles {
+            if pending[i..].starts_with(n) {
+                hit = Some((i, n.len()));
+                break 'outer;
             }
         }
-        *body = out;
     }
-    changed
+    Some(match hit {
+        Some((s, nlen)) => {
+            let mut o = Vec::with_capacity(s + 9);
+            o.extend_from_slice(&pending[..s]);
+            o.extend_from_slice(b"[REDACTED]");
+            pending.drain(..s + nlen);
+            o
+        }
+        None => {
+            let o = pending[..limit].to_vec();
+            pending.drain(..limit);
+            o
+        }
+    })
+}
+
+/// Wrap an upstream response body in a stream that redacts credential
+/// needles *across chunk boundaries*. Only bytes proven needle-free are
+/// emitted: the stream holds back `max_needle - 1` trailing bytes so a
+/// secret split across two TCP chunks cannot slip through. Total input
+/// is capped at [`MAX_STREAM_BODY`]; exceeding it yields an `Err` item
+/// which aborts the response body mid-stream.
+pub(crate) fn scrub_response_stream(
+    resp: reqwest::Response,
+    needles: Vec<String>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    let mut ns: Vec<Vec<u8>> = needles
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .filter(|n| n.len() >= 8)
+        .collect();
+    ns.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    let needles = std::sync::Arc::new(ns);
+
+    futures_util::stream::unfold(
+        (resp, Vec::<u8>::new(), false, 0usize),
+        move |(mut resp, mut pending, mut done, mut seen)| {
+            let needles = std::sync::Arc::clone(&needles);
+            async move {
+                loop {
+                    if let Some(out) = scrub_step(&mut pending, &needles, done) {
+                        return Some((Ok(Bytes::from(out)), (resp, pending, done, seen)));
+                    }
+                    if done {
+                        return None;
+                    }
+                    match resp.chunk().await {
+                        Ok(Some(c)) => {
+                            seen += c.len();
+                            if seen > MAX_STREAM_BODY {
+                                pending.clear();
+                                return Some((
+                                    Err(std::io::Error::other("upstream response exceeds 256MB")),
+                                    (resp, pending, true, seen),
+                                ));
+                            }
+                            pending.extend_from_slice(&c);
+                        }
+                        Ok(None) => done = true,
+                        Err(e) => {
+                            pending.clear();
+                            return Some((
+                                Err(std::io::Error::other(e)),
+                                (resp, pending, true, seen),
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 /// Redact credential material from an upstream response header value.
@@ -734,5 +849,62 @@ mod tests {
             "key=[REDACTED]"
         );
         assert_eq!(scrub_response_header("text/plain", &needles), "text/plain");
+    }
+
+    fn needles_b(needles: &[&str]) -> Vec<Vec<u8>> {
+        needles.iter().map(|s| s.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn scrub_step_holds_back_until_needle_decidable() {
+        let n = needles_b(&["sk_live_1234567890abcdef"]);
+        // Pending shorter than the needle → nothing can be proven
+        // clean, so nothing is emitted.
+        let mut pending = b"prefix sk_live_12".to_vec();
+        assert!(scrub_step(&mut pending, &n, false).is_none());
+        // Once enough bytes are buffered, only the decidable prefix
+        // is emitted — the partial-needle tail stays buffered.
+        pending = b"0123456789abcdef0123 sk_live_12".to_vec();
+        let out = scrub_step(&mut pending, &n, false).expect("should emit");
+        assert!(!out.windows(8).any(|w| w == b"sk_live_"));
+        assert!(pending.ends_with(b"sk_live_12"));
+    }
+
+    #[test]
+    fn scrub_step_redacts_needle_split_across_chunks() {
+        let n = needles_b(&["sk_live_1234567890abcdef"]);
+        // Simulate two upstream chunks: "...sk_live_1234" then
+        // "567890abcdef...". After both arrive the needle must redact.
+        let mut pending = b"data sk_live_1234".to_vec();
+        let _ = scrub_step(&mut pending, &n, false);
+        pending.extend_from_slice(b"567890abcdef tail");
+        let mut out = Vec::new();
+        while let Some(chunk) = scrub_step(&mut pending, &n, false) {
+            out.extend_from_slice(&chunk);
+        }
+        let mut tail = Vec::new();
+        if let Some(last) = scrub_step(&mut pending, &n, true) {
+            tail = last;
+        }
+        out.extend_from_slice(&tail);
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("sk_live"));
+        assert!(s.contains("[REDACTED]"));
+        assert!(s.contains("data "));
+        assert!(s.contains(" tail"));
+    }
+
+    #[test]
+    fn scrub_step_clean_stream_passes_through() {
+        let n = needles_b(&["sk_live_1234567890abcdef"]);
+        // 28-byte body, 24-byte needle → first emit is 28+1-24 = 5 bytes.
+        let mut pending = b"hello world, no secrets here".to_vec();
+        let out = scrub_step(&mut pending, &n, false).unwrap();
+        assert_eq!(out, b"hello");
+        assert_eq!(pending.len(), 23);
+        let last = scrub_step(&mut pending, &n, true).unwrap();
+        assert_eq!(last, b" world, no secrets here");
+        assert!(pending.is_empty());
+        assert!(scrub_step(&mut pending, &n, true).is_none());
     }
 }

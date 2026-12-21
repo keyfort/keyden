@@ -44,6 +44,8 @@ rules:
       approvers: ["role:lead"]         # exact principal id or role:<value>
       min_approvals: 2                 # M-of-N distinct approvers required
       approval_binding: exact_request  # secret (default) | exact_request
+      action_quotas:                   # per-principal rate limits per action pattern
+        "POST api.stripe.com/v1/refunds": "5/hour"   # N/unit: s|min|h|d
 ```
 
 ### Field semantics

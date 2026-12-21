@@ -144,6 +144,13 @@ pub struct Access {
     /// method+host+path+body hash, approved live on the wire).
     #[serde(default)]
     pub approval_binding: Option<String>,
+    /// Per-action rate quotas: action pattern → `"N/unit"` spec
+    /// (e.g. `"POST api.stripe.com/v1/refunds": "5/hour"`). Units:
+    /// `second(s)`, `minute(s)`, `hour(s)`, `day(s)`. The first quota
+    /// pattern matching the request's action governs; counted per
+    /// principal. Empty = unlimited.
+    #[serde(default)]
+    pub action_quotas: BTreeMap<String, String>,
 }
 
 impl Access {
@@ -249,6 +256,8 @@ pub struct Decision {
     pub reason: String,
     pub matched_rule: Option<String>,
     pub policy_file: Option<String>,
+    /// Resolved per-action quota from the matched rule, if any.
+    pub action_quota: Option<ActionQuota>,
 }
 
 impl Decision {
@@ -258,6 +267,7 @@ impl Decision {
             reason: reason.into(),
             matched_rule: None,
             policy_file: None,
+            action_quota: None,
         }
     }
 }
@@ -389,6 +399,22 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                     ));
                 }
             }
+            for (pattern, spec) in &rule.access.action_quotas {
+                if parse_action_pattern(pattern).is_none() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has invalid action_quotas key '{}' \
+                         — expected 'METHOD host/path-glob' or 'METHOD *'",
+                        p.name, rule.name, pattern
+                    ));
+                }
+                if parse_quota_spec(spec).is_none() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has invalid action_quotas spec '{}' \
+                         for key '{}' — expected 'N/unit' (e.g. '5/hour')",
+                        p.name, rule.name, spec, pattern
+                    ));
+                }
+            }
             if let Some(binding) = &rule.access.approval_binding {
                 if !["secret", "exact_request"].contains(&binding.as_str()) {
                     errors.push(format!(
@@ -462,6 +488,7 @@ pub fn evaluate(
             reason: format!("denied by rule '{}'", rule.name),
             matched_rule: Some(rule.name.clone()),
             policy_file: Some(file.name.clone()),
+            action_quota: action_quota_for(&rule.access.action_quotas, eval.action.as_ref()),
         };
     }
 
@@ -480,6 +507,7 @@ pub fn evaluate(
             reason: format!("approval required by rule '{}'", rule.name),
             matched_rule: Some(rule.name.clone()),
             policy_file: Some(file.name.clone()),
+            action_quota: action_quota_for(&rule.access.action_quotas, eval.action.as_ref()),
         };
     }
 
@@ -498,6 +526,7 @@ pub fn evaluate(
             reason: format!("allowed by rule '{}'", rule.name),
             matched_rule: Some(rule.name.clone()),
             policy_file: Some(file.name.clone()),
+            action_quota: action_quota_for(&rule.access.action_quotas, eval.action.as_ref()),
         };
     }
 
@@ -603,6 +632,56 @@ fn action_pattern_matches(pattern: &str, action: &Action) -> bool {
 #[must_use]
 pub fn action_allowed(patterns: &[String], action: &Action) -> bool {
     patterns.iter().any(|p| action_pattern_matches(p, action))
+}
+
+/// A resolved per-action quota carried on `Decision` so the server can
+/// enforce it without re-matching rules.
+#[derive(Debug, Clone)]
+pub struct ActionQuota {
+    /// The `access.action_quotas` key pattern that matched.
+    pub pattern: String,
+    /// Max hits per window.
+    pub max: u32,
+    /// Window length in seconds.
+    pub window_secs: u64,
+}
+
+/// Parse a quota spec `"N/unit"` → `(max, window_secs)`.
+/// Units: `second(s)`/`s`, `minute(s)`/`m`, `hour(s)`/`h`, `day(s)`/`d`.
+pub fn parse_quota_spec(spec: &str) -> Option<(u32, u64)> {
+    let (n, unit) = spec.split_once('/')?;
+    let max: u32 = n.trim().parse().ok().filter(|&v| v > 0)?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let secs = match unit.as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
+        _ => return None,
+    };
+    Some((max, secs))
+}
+
+/// First `access.action_quotas` entry whose pattern matches `action`.
+/// When several patterns match, the most specific (longest pattern
+/// string) wins — a catch-all `"* *"` never shadows a targeted rule.
+fn action_quota_for(
+    quotas: &BTreeMap<String, String>,
+    action: Option<&Action>,
+) -> Option<ActionQuota> {
+    let action = action?;
+    quotas
+        .iter()
+        .filter(|(pattern, _)| action_pattern_matches(pattern, action))
+        .filter_map(|(pattern, spec)| {
+            parse_quota_spec(spec).map(|(max, window_secs)| (pattern, max, window_secs))
+        })
+        .max_by_key(|(pattern, _, _)| pattern.len())
+        .map(|(pattern, max, window_secs)| ActionQuota {
+            pattern: pattern.clone(),
+            max,
+            window_secs,
+        })
 }
 
 /// Canonicalize and validate an upstream HTTP path BEFORE both policy
@@ -1694,5 +1773,83 @@ rules: []
         assert!(upstream_allowed(&list, "api.github.com", 443));
         assert!(upstream_allowed(&list, "x.example.com", 8443));
         assert!(!upstream_allowed(&list, "evil.com", 443));
+    }
+
+    #[test]
+    fn quota_spec_parsing() {
+        assert_eq!(parse_quota_spec("5/hour"), Some((5, 3600)));
+        assert_eq!(parse_quota_spec("100/minute"), Some((100, 60)));
+        assert_eq!(parse_quota_spec("30/second"), Some((30, 1)));
+        assert_eq!(parse_quota_spec("10/days"), Some((10, 86400)));
+        assert_eq!(parse_quota_spec("0/hour"), None);
+        assert_eq!(parse_quota_spec("5"), None);
+        assert_eq!(parse_quota_spec("five/hour"), None);
+        assert_eq!(parse_quota_spec("5/fortnight"), None);
+    }
+
+    #[test]
+    fn action_quota_resolves_on_decision() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: refund-rule
+    effect: allow
+    access:
+      secrets: ["aws-sm/prod/stripe-key"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["POST api.stripe.com/v1/refunds"]
+      action_quotas:
+        "POST api.stripe.com/v1/refunds": "5/hour"
+        "* *": "1000/day"
+"#,
+        );
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/stripe-key").unwrap();
+        let ctx = EvalContext {
+            source_ip: None,
+            timestamp: SystemTime::now(),
+            action: Some(Action {
+                method: "POST".into(),
+                host: "api.stripe.com".into(),
+                path: "/v1/refunds".into(),
+            }),
+        };
+        let d = evaluate(&files, &p, &r, Operation::Read, Some(Delivery::Proxy), &ctx);
+        assert_eq!(d.kind, DecisionKind::Allow);
+        let q = d.action_quota.expect("quota should resolve");
+        // Most specific pattern wins: the targeted refund quota (33
+        // chars) beats the catch-all "* *" (3 chars).
+        assert_eq!(q.pattern, "POST api.stripe.com/v1/refunds");
+        assert_eq!((q.max, q.window_secs), (5, 3600));
+    }
+
+    #[test]
+    fn action_quota_lint_rejects_bad_specs() {
+        let yaml = r#"
+policyVersion: 1
+name: t
+rules:
+  - name: bad-quota
+    effect: allow
+    access:
+      secrets: ["*"]
+      operations: ["read"]
+      action_quotas:
+        "badpattern": "5/hour"
+        "GET *": "bogus"
+"#;
+        let files = vec![serde_yaml::from_str::<PolicyFile>(yaml).unwrap()];
+        let errs = lint(&files);
+        assert!(
+            errs.iter().any(|e| e.contains("action_quotas key")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("action_quotas spec")),
+            "{errs:?}"
+        );
     }
 }

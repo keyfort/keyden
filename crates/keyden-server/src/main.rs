@@ -2058,6 +2058,7 @@ pub(crate) fn decision_with_grant(
                         reason: format!("approved grant covers {}", secret_ref.as_full()),
                         matched_rule: d.matched_rule.clone(),
                         policy_file: d.policy_file.clone(),
+                        action_quota: d.action_quota.clone(),
                     },
                     true,
                 );
@@ -2488,13 +2489,15 @@ pub(crate) async fn record_audit(state: &AppState, event: AuditEvent) -> Option<
 /// Audit a data-plane decision — records the access, never the value.
 /// Policy denials also emit the opt-in `access.denied` webhook
 /// (API.md §4) for anomaly detection.
+/// Returns the sealed audit event so callers can link receipts to
+/// the hash chain (`audit_hash`).
 async fn audit_decision(
     state: &Arc<AppState>,
     ctx: &RequestContext,
     event_type: &str,
     secret_ref: &SecretRef,
     decision: &policy::Decision,
-) {
+) -> Option<AuditEvent> {
     let mut event = AuditEvent::new(event_type);
     event.request_id = Some(ctx.request_id.clone());
     event.principal_id = Some(ctx.principal.id.clone());
@@ -2514,7 +2517,7 @@ async fn audit_decision(
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());
     }
-    record_audit(state, event).await;
+    let sealed = record_audit(state, event).await;
 
     if decision.kind == policy::DecisionKind::Deny {
         webhooks::emit(
@@ -2530,6 +2533,7 @@ async fn audit_decision(
         )
         .await;
     }
+    sealed
 }
 
 #[cfg(test)]

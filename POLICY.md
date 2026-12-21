@@ -115,7 +115,8 @@ rules:
 | `access.approvers` | list of roles/users | required for `require_approval` |
 | `access.min_approvals` | int | optional, default 1 — must be ≤ len(approvers) |
 | `access.upstreams` | list of host/`host:port` globs | optional — egress allowlist for `proxy` delivery; empty/absent = any host. The *first* matching rule governs, same as delivery |
-| `access.actions` | list of `"METHOD /path/glob"` strings | optional — HTTP method+path capability patterns (gateway `/p` calls). A rule whose `access.actions` is non-empty matches **only** requests satisfying at least one pattern |
+| `access.actions` | list of `"METHOD host[/path/glob]"` strings | optional — HTTP method+host+path capability patterns (gateway `/p` calls). A rule whose `access.actions` is non-empty matches **only** requests satisfying at least one pattern |
+| `access.action_quotas` | map of action pattern → `"N/unit"` | optional — per-principal fixed-window rate limits on matched actions (units: `second(s)`/`s`, `minute(s)`/`m`, `hour(s)`/`h`, `day(s)`/`d`). Most specific matching pattern wins; violations return `429 RATE_LIMITED` + signed `quota_exceeded` receipt |
 | `approval_binding` | `none` \| `exact_request` | optional, default `none` — `exact_request` binds approval to the exact method/host/path/query/body hash; grant is single-use and request-specific |
 | `when.time` | `"HH:MM-HH:MM"` daily window OR cron expression | optional |
 | `when.source_cidr` | list of CIDRs | optional |
@@ -139,7 +140,9 @@ When a request arrives through a service alias (`/p/stripe/v1/charges`), the pol
   access:
     secrets: ["prod/stripe/sk_live_*"]
     operations: [read]
-    actions: ["GET /v1/charges*", "GET /v1/customers*"]   # reads only
+    actions: ["GET api.stripe.com/v1/charges*", "GET api.stripe.com/v1/customers*"]   # reads only
+    action_quotas:
+      "GET api.stripe.com/*": "100/hour"        # per-principal cap on Stripe reads
 - name: stripe-refund
   effect: require_approval
   when: { agent_id: support-bot }
@@ -147,12 +150,12 @@ When a request arrives through a service alias (`/p/stripe/v1/charges`), the pol
   access:
     secrets: ["prod/stripe/sk_live_*"]
     operations: [write]
-    actions: ["POST /v1/refunds"]
+    actions: ["POST api.stripe.com/v1/refunds"]
     approvers: ["role:finance"]
     min_approvals: 2
 ```
 
-- **Pattern syntax**: `"METHOD /path/pattern"` where the path supports `*` (any chars) and `?` (single char) globs. Method is case-insensitive; path matching is case-sensitive and runs against the canonicalized path (traversal and ambiguous encodings rejected before matching).
+- **Pattern syntax**: `"METHOD host[/path/glob]"` where method may be `*` and the host may be `*` or a glob; the optional path supports `*`/`?` globs. Examples: `"GET api.stripe.com/v1/charges*"`, `"POST api.stripe.com/v1/refunds"`, `"DELETE *"` (any host/path). Method is case-insensitive; path matching is case-sensitive and runs against the canonicalized path (traversal and ambiguous encodings rejected before matching).
 - **Fail-closed**: a rule with non-empty `access.actions` that does not match the request's action yields **no grant** — evaluation falls through to the next rule. A `deny` rule with matching `access.actions` denies only that action; `*` in `actions` covers all.
 - **`approval_binding: exact_request`**: the approval is bound to `sha256(method + host + canonical_path + query + body)`. The bound grant is **single-use** — `POST /v1/approvals/{id}/use` consumes it atomically; tampered or replayed uses fail closed. `approval_binding` only applies to `require_approval` rules (lint warns otherwise).
 - **Live approvals**: a request denied by `exact_request` binding can be approved in-band — the caller sends `Prefer: wait=30` (seconds, max 120) and the gateway parks the request until quorum reaches `min_approvals` or the approval expires. The granted request proceeds with the injected credential; the agent still never sees the secret.
