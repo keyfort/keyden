@@ -1,0 +1,131 @@
+/* Keyden Console — Institutional Security Control Plane
+ * Inspired by HashiCorp Vault (Helios) clarity with Keyden Docket 02 palette.
+ * Zero external CDN dependencies so the single-binary console runs air-gapped.
+ */
+
+:root,
+[data-theme="light"] {
+  /* Surfaces — Crisp white cards on quiet warm-neutral canvas */
+  --bg-canvas: #f7f7f4;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f3f4f0;
+  --bg-hover: #eff1ec;
+  --bg-sidebar: #fbfbf9;
+  --bg-code: #f5f6f2;
+
+  /* Borders & Focus */
+  --border-hairline: #e4e7e0;
+  --border-strong: #c8cec3;
+  --border-focus: #245447;
+
+  /* Typography Ink */
+  --ink-primary: #161d19;
+  --ink-secondary: #435049;
+  --ink-muted: #68756e;
+  --ink-inverse: #ffffff;
+
+  /* Brand Accent (Pine on Light) */
+  --accent: #245447;
+  --accent-hover: #1b4237;
+  --accent-fg: #ffffff;
+  --accent-soft: #ebf3ed;
+  --accent-border: #bfd4c6;
+  --accent-text: #1d4a3e;
+
+  /* Brand Mark */
+  --mark-bg: #1e473c;
+  --mark-fg: #d8ed92;
+
+  /* Semantic Status (Helios-style subtle tinted fills & crisp outlined borders) */
+  --allow-fg: #176644;
+  --allow-bg: #ecf7f1;
+  --allow-border: #bde0cd;
+
+  --warn-fg: #8a5607;
+  --warn-bg: #fef6e4;
+  --warn-border: #ebd19a;
+
+  --deny-fg: #ab242b;
+  --deny-bg: #fdf0f0;
+  --deny-border: #eebdc0;
+
+  --info-fg: #24515c;
+  --info-bg: #edf5f7;
+  --info-border: #bdd6dc;
+
+  /* Decision Distribution Bar */
+  --seg-allow: #245447;
+  --seg-warn: #cc8b20;
+  --seg-deny: #c4363d;
+  --seg-empty: #e8ece5;
+
+  /* Elevation — Flat surfaces, shadows reserved strictly for overlays */
+  --shadow-drawer: -12px 0 36px rgba(16, 24, 20, 0.12);
+  --shadow-modal: 0 20px 56px rgba(16, 24, 20, 0.18);
+  --backdrop: rgba(16, 24, 20, 0.34);
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+
+  /* Typography */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  /* Surfaces — Calm Carbon Dark Mode */
+  --bg-canvas: #0b0f0d;
+  --bg-surface: #121714;
+  --bg-subtle: #171d19;
+  --bg-hover: #1c241f;
+  --bg-sidebar: #0e1310;
+  --bg-code: #0a0e0c;
+
+  --border-hairline: rgba(235, 242, 237, 0.085);
+  --border-strong: rgba(235, 242, 237, 0.16);
+  --border-focus: #d8ed92;
+
+  --ink-primary: #f1f4ee;
+  --ink-secondary: #bcc8c0;
+  --ink-muted: #849389;
+  --ink-inverse: #0f1612;
+
+  /* Brand Accent (Leaf on Dark) */
+  --accent: #d8ed92;
+  --accent-hover: #cbe478;
+  --accent-fg: #101713;
+  --accent-soft: rgba(216, 237, 146, 0.1);
+  --accent-border: rgba(216, 237, 146, 0.24);
+  --accent-text: #d8ed92;
+
+  --mark-bg: #245447;
+  --mark-fg: #d8ed92;
+
+  --allow-fg: #87d6a8;
+  --allow-bg: rgba(27, 102, 68, 0.2);
+  --allow-border: rgba(135, 214, 168, 0.24);
+
+  --warn-fg: #ecc676;
+  --warn-bg: rgba(173, 120, 22, 0.2);
+  --warn-border: rgba(236, 198, 118, 0.24);
+
+  --deny-fg: #f59ea3;
+  --deny-bg: rgba(171, 36, 43, 0.22);
+  --deny-border: rgba(245, 158, 163, 0.24);
+
+  --info-fg: #99cdcf;
+  --info-bg: rgba(48, 92, 99, 0.22);
+  --info-border: rgba(153, 205, 207, 0.24);
+
+  --seg-allow: #4da87b;
+  --seg-warn: #dca646;
+  --seg-deny: #df676e;
+  --seg-empty: rgba(235, 242, 237, 0.08);
+
+  --shadow-drawer: -12px 0 40px rgba(0, 0, 0, 0.56);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65);
+  --backdrop: rgba(0, 0, 0, 0.6);
+}

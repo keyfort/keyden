@@ -16,6 +16,7 @@ mod rotator;
 mod services;
 mod slack;
 mod stats;
+mod ui;
 mod webhooks;
 
 use axum::{
@@ -1071,6 +1072,9 @@ async fn main() -> anyhow::Result<()> {
 
 fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/ui", get(ui::redirect_to_slash))
+        .route("/ui/", get(ui::serve_index))
+        .route("/ui/{*path}", get(ui::serve_path))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
@@ -1374,6 +1378,8 @@ async fn request_id_middleware_inner(
             } else {
                 format!("/p/{svc}")
             }
+        } else if p == "/ui" || p.starts_with("/ui/") {
+            "/ui".to_string()
         } else {
             p.to_string()
         }
@@ -1399,6 +1405,18 @@ async fn request_id_middleware_inner(
             .and_then(|(_, _, t)| t.clone())
             .map(CertThumbprint),
     );
+
+    // Embedded Web Console static assets (`/ui`, `/ui/*`). Static SPA files
+    // are public so operators can reach the sign-in screen in strict TLS/prod
+    // mode; every `/admin/v1/*` API call remains protected by Admin RBAC.
+    if req.uri().path() == "/ui" || req.uri().path().starts_with("/ui/") {
+        let mut resp = next.run(req).await;
+        state.metrics.http_request(&metric_path, resp.status());
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            resp.headers_mut().insert("x-request-id", v);
+        }
+        return resp;
+    }
 
     // Unauthenticated bootstrap: OIDC token exchanges (GitHub Actions,
     // generic OIDC issuers). The caller has no keyden identity yet —
@@ -4726,5 +4744,181 @@ services:
             .unwrap();
         assert!(metrics_text.contains("keyden_mcp_schema_drift_total 1"));
         assert!(metrics_text.contains("keyden_approval_latency_seconds_count 1"));
+    }
+
+    #[tokio::test]
+    async fn embedded_web_console_and_agents_disabled_state_e2e() {
+        let dir = std::env::temp_dir().join(format!("keyden-ui-e2e-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            policy_dir: dir.clone(),
+            audit_log: dir.join("audit.jsonl"),
+            approvals_file: dir.join("approvals.json"),
+            webhooks_file: dir.join("webhooks.json"),
+            disabled_file: dir.join("disabled.json"),
+            revocations_file: dir.join("revocations.json"),
+            services_file: None,
+            admin_rbac_file: None,
+            admin_token: Some("ui-admin-secret".into()),
+            allow_private_egress: true,
+            proxy_timeout: Duration::from_secs(5),
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            github_audience: None,
+            github_jwks_url: "https://invalid.local".into(),
+            oidc_issuers: vec![],
+            slack: slack::SlackConfig::default(),
+        };
+
+        let tokens = TokenIssuer::from_env().unwrap();
+        let state = Arc::new(AppState {
+            config: config.clone(),
+            policies: std::sync::RwLock::new(vec![]),
+            audit: Mutex::new(AuditLog::open(&config.audit_log).unwrap()),
+            audit_exporter: None,
+            tokens,
+            connectors: ConnectorRegistry::new(vec![]),
+            rate: Mutex::new(RateLimiter::default()),
+            idempotency: Mutex::new(IdempotencyStore::default()),
+            approvals: Mutex::new(ApprovalStore::load(&config.approvals_file).unwrap()),
+            proxy_client: egress::build_upstream_client(
+                egress::EgressPolicy::AllowPrivate,
+                config.proxy_timeout,
+                None,
+            )
+            .unwrap(),
+            github_jwks: Mutex::new(None),
+            oidc_jwks: Mutex::new(HashMap::new()),
+            webhooks: Mutex::new(
+                keyden_core::webhooks::WebhookStore::load(&config.webhooks_file).unwrap(),
+            ),
+            disabled: Mutex::new(admin_api::DisabledStore::load(&config.disabled_file).unwrap()),
+            revocations: std::sync::Mutex::new(
+                admin_api::Revocations::load(&config.revocations_file).unwrap(),
+            ),
+            services: std::sync::RwLock::new(
+                services::ServiceRegistry::load(
+                    None,
+                    egress::EgressPolicy::AllowPrivate,
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
+            admin_rbac: std::sync::RwLock::new(keyden_core::rbac::AdminRbacPolicy::empty()),
+            approval_notify: tokio::sync::Notify::new(),
+            approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
+            mcp: mcp_gateway::McpRuntimeState::new(),
+            metrics: Metrics::default(),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state.clone());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. /ui redirects 308 -> /ui/ without auth
+        let r_redir = no_redirect.get(format!("{base}/ui")).send().await.unwrap();
+        assert_eq!(r_redir.status(), 308);
+        assert_eq!(r_redir.headers().get("location").unwrap(), "/ui/");
+
+        // 2. /ui/ serves index.html with strict CSP + security headers
+        let r_idx = no_redirect.get(format!("{base}/ui/")).send().await.unwrap();
+        assert_eq!(r_idx.status(), 200);
+        assert!(r_idx
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        assert_eq!(r_idx.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            r_idx.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            r_idx.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(r_idx.headers().get("cache-control").unwrap(), "no-cache");
+        let csp = r_idx
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        let html = r_idx.text().await.unwrap();
+        assert!(html.contains("<div id=\"root\">"));
+
+        // 3. SPA client route falls back to index.html; missing static asset returns 404
+        let r_spa = no_redirect
+            .get(format!("{base}/ui/approvals"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_spa.status(), 200);
+        assert!(r_spa.text().await.unwrap().contains("<div id=\"root\">"));
+
+        let r_missing = no_redirect
+            .get(format!("{base}/ui/assets/missing-bundle.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), 404);
+
+        // 4. /admin/v1/agents surfaces live disabled=true/false status
+        let r_dis = no_redirect
+            .post(format!(
+                "{base}/admin/v1/principals/agent-kill-test/disable"
+            ))
+            .header("x-admin-token", "ui-admin-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_dis.status(), 200);
+
+        let r_agents = no_redirect
+            .get(format!("{base}/admin/v1/agents"))
+            .header("x-admin-token", "ui-admin-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_agents.status(), 200);
+        let agents_json: serde_json::Value = r_agents.json().await.unwrap();
+        let entry = agents_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agent-kill-test")
+            .expect("disabled principal should appear in /admin/v1/agents");
+        assert_eq!(entry["disabled"], true);
+
+        let r_en = no_redirect
+            .post(format!("{base}/admin/v1/principals/agent-kill-test/enable"))
+            .header("x-admin-token", "ui-admin-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_en.status(), 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

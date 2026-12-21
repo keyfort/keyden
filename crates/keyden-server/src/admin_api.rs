@@ -347,6 +347,11 @@ pub async fn list_agents(
         s.requests += 1;
     }
 
+    let disabled_set = state.disabled.lock().await;
+    for disabled_id in disabled_set.list() {
+        agents.entry(disabled_id).or_default();
+    }
+
     let mut ids: Vec<String> = agents.keys().cloned().collect();
     if let Some(after) = &q.starting_after {
         ids.retain(|id| id > after);
@@ -366,6 +371,7 @@ pub async fn list_agents(
                 "first_seen": s.first_seen,
                 "last_seen": s.last_seen,
                 "requests": s.requests,
+                "disabled": disabled_set.contains(id),
             })
         })
         .collect();

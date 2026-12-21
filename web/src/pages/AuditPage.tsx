@@ -1,0 +1,424 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { ShieldCheck, ShieldAlert, Search, FileCheck2, AlertCircle, X } from "lucide-react";
+import type { AuditEvent, AuditVerifyResponse, KeydenClient } from "../api/client";
+import { verifyKeydenReceipt, type ReceiptVerifyResult } from "../lib/receipt";
+import { Badge, decisionTone, formatShortTime } from "../components/Badge";
+import { CopyButton } from "../components/CopyButton";
+import { Drawer } from "../components/Drawer";
+
+interface AuditPageProps {
+  client: KeydenClient;
+  initialDsl?: string;
+}
+
+interface ParsedDsl {
+  event?: string;
+  principal_id?: string;
+  decision?: string;
+  since?: string;
+}
+
+function parseSearchDsl(raw: string): ParsedDsl {
+  const out: ParsedDsl = {};
+  for (const token of raw.trim().split(/\s+/).filter(Boolean)) {
+    const idx = token.indexOf(":");
+    if (idx <= 0) {
+      if (!out.event) out.event = token;
+      continue;
+    }
+    const key = token.slice(0, idx).toLowerCase();
+    const val = token.slice(idx + 1);
+    if (!val) continue;
+    if (key === "event" || key === "e") out.event = val;
+    else if (key === "principal" || key === "principal_id" || key === "p") out.principal_id = val;
+    else if (key === "decision" || key === "d") out.decision = val;
+    else if (key === "since" || key === "s") out.since = val;
+  }
+  return out;
+}
+
+const DSL_PRESETS: { label: string; query: string }[] = [
+  { label: "All", query: "" },
+  { label: "decision:allow", query: "decision:allow" },
+  { label: "decision:deny", query: "decision:deny" },
+  { label: "decision:approval", query: "decision:approval" },
+  { label: "event:secret.proxy", query: "event:secret.proxy" },
+  { label: "event:mcp.schema_drift", query: "event:mcp.schema_drift" },
+  { label: "since:1h", query: "since:1h" },
+];
+
+export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
+  const [activeTab, setActiveTab] = useState<"log" | "receipt">("log");
+  const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<AuditEvent | null>(null);
+
+  const [dsl, setDsl] = useState(initialDsl);
+
+  const [chainResult, setChainResult] = useState<AuditVerifyResponse | null>(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
+
+  const [receiptInput, setReceiptInput] = useState("");
+  const [receiptResult, setReceiptResult] = useState<ReceiptVerifyResult | null>(null);
+  const [verifyingReceipt, setVerifyingReceipt] = useState(false);
+
+  async function load(append = false, overrideDsl?: string) {
+    setLoading(true);
+    setError(null);
+    const parsed = parseSearchDsl(overrideDsl ?? dsl);
+    try {
+      const res = await client.listAudit({
+        ...parsed,
+        limit: 50,
+        starting_after: append ? nextCursor ?? undefined : undefined,
+      });
+      setEvents((prev) => (append ? [...prev, ...res.data] : res.data));
+      setHasMore(res.has_more);
+      setNextCursor(res.next_cursor ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load audit log");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    setDsl(initialDsl);
+    void load(false, initialDsl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialDsl]);
+
+  function applyPreset(query: string) {
+    setDsl(query);
+    void load(false, query);
+  }
+
+  function handleDslSubmit(e: FormEvent) {
+    e.preventDefault();
+    void load(false, dsl);
+  }
+
+  async function handleVerifyChain() {
+    setVerifyingChain(true);
+    try {
+      setChainResult(await client.verifyAudit());
+    } catch (err) {
+      setChainResult({
+        object: "audit_verification",
+        valid: false,
+        error: err instanceof Error ? err.message : "Verification failed",
+      });
+    } finally {
+      setVerifyingChain(false);
+    }
+  }
+
+  async function handleVerifyReceipt() {
+    if (!receiptInput.trim()) return;
+    setVerifyingReceipt(true);
+    try {
+      const jwks = await client.getJwks();
+      setReceiptResult(await verifyKeydenReceipt(receiptInput, jwks));
+    } catch (err) {
+      setReceiptResult({
+        valid: false,
+        reason: err instanceof Error ? err.message : "Failed to verify receipt",
+      });
+    } finally {
+      setVerifyingReceipt(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Audit &amp; Receipts</h1>
+          <p className="page-subtitle">
+            Query the SHA-256 hash-chained event log or verify offline Ed25519 action receipts.
+          </p>
+        </div>
+        {activeTab === "log" && (
+          <div className="page-actions">
+            {chainResult && (
+              <Badge tone={chainResult.valid ? "allow" : "deny"}>
+                {chainResult.valid
+                  ? `Chain intact (${chainResult.events ?? 0})`
+                  : "Chain integrity failed"}
+              </Badge>
+            )}
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleVerifyChain()}
+              disabled={verifyingChain}
+            >
+              <ShieldCheck size={14} />
+              {verifyingChain ? "Checking…" : "Verify Hash Chain"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="page-tabs" role="tablist" aria-label="Audit views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "log"}
+          className={`page-tab ${activeTab === "log" ? "active" : ""}`}
+          onClick={() => setActiveTab("log")}
+        >
+          Audit log
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "receipt"}
+          className={`page-tab ${activeTab === "receipt" ? "active" : ""}`}
+          onClick={() => setActiveTab("receipt")}
+        >
+          Verify receipt
+        </button>
+      </div>
+
+      {activeTab === "log" ? (
+        <section className="card">
+          <div className="card-body stack-sm" style={{ borderBottom: "1px solid var(--border-hairline)", gap: 10 }}>
+            {chainResult && (
+              <div className={`banner banner-${chainResult.valid ? "allow" : "deny"}`}>
+                {chainResult.valid ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
+                <span>
+                  {chainResult.valid
+                    ? `Hash chain intact — verified ${chainResult.events ?? 0} linked events.`
+                    : `Hash chain verification FAILED: ${chainResult.error ?? "tamper detected"}`}
+                </span>
+              </div>
+            )}
+
+            <form className="dsl-bar" onSubmit={handleDslSubmit}>
+              <Search size={14} color="var(--ink-muted)" />
+              <input
+                className="dsl-input"
+                placeholder="Filter with event: principal: decision: since: (e.g. decision:deny since:1h)"
+                value={dsl}
+                onChange={(e) => setDsl(e.target.value)}
+              />
+              {dsl && (
+                <button
+                  type="button"
+                  className="btn-icon"
+                  title="Clear query"
+                  onClick={() => applyPreset("")}
+                >
+                  <X size={13} />
+                </button>
+              )}
+              <button type="submit" className="btn btn-primary btn-sm" disabled={loading}>
+                Query
+              </button>
+            </form>
+
+            <div className="chip-row">
+              {DSL_PRESETS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  className={`chip ${dsl.trim() === p.query ? "active" : ""}`}
+                  onClick={() => applyPreset(p.query)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {error && (
+            <div className="card-body">
+              <div className="banner banner-deny">
+                <AlertCircle size={15} />
+                <span>{error}</span>
+              </div>
+            </div>
+          )}
+
+          {loading && events.length === 0 ? (
+            <div className="empty-state">Loading audit events…</div>
+          ) : events.length === 0 ? (
+            <div className="empty-state">No audit events matched your query.</div>
+          ) : (
+            <>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Event</th>
+                      <th>Decision</th>
+                      <th>Principal</th>
+                      <th>Target</th>
+                      <th>Rule</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...events].reverse().map((ev, idx) => {
+                      const effectiveDecision = ev.decision ?? ev.extra?.decision ?? null;
+                      const effectiveTarget = ev.extra?.mcp_target
+                        ? `${ev.extra.mcp_method ?? "MCP"} ${ev.extra.mcp_target}`
+                        : ev.secret_ref ??
+                          ev.extra?.secret_ref ??
+                          (ev.extra?.method && ev.extra?.path
+                            ? `${ev.extra.method} ${ev.extra.path}`
+                            : ev.extra?.service ?? "—");
+                      return (
+                        <tr
+                          key={ev.hash ?? `${ev.ts}-${idx}`}
+                          className="clickable"
+                          onClick={() => setSelected(ev)}
+                        >
+                          <td className="mono tabular" style={{ whiteSpace: "nowrap" }}>
+                            {formatShortTime(ev.ts)}
+                          </td>
+                          <td className="mono text-primary">{ev.event}</td>
+                          <td>
+                            {effectiveDecision ? (
+                              <Badge tone={decisionTone(effectiveDecision)}>{effectiveDecision}</Badge>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td className="mono truncate" style={{ maxWidth: 220 }}>
+                            {ev.principal_id ?? "—"}
+                          </td>
+                          <td className="mono truncate" style={{ maxWidth: 260 }}>
+                            {effectiveTarget}
+                          </td>
+                          <td className="mono">{ev.matched_rule ?? "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {hasMore && (
+                <div style={{ padding: 14, textAlign: "center", borderTop: "1px solid var(--border-hairline)" }}>
+                  <button type="button" className="btn btn-sm" onClick={() => void load(true)} disabled={loading}>
+                    {loading ? "Loading…" : "Load older events"}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      ) : (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">Offline Ed25519 receipt verifier</h2>
+              <p className="card-desc">
+                Verify any <span className="mono">X-Keyden-Receipt</span> compact JWS locally via Web Crypto against{" "}
+                <span className="mono">/.well-known/jwks.json</span>.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={verifyingReceipt || !receiptInput.trim()}
+              onClick={() => void handleVerifyReceipt()}
+            >
+              <FileCheck2 size={13} />
+              {verifyingReceipt ? "Verifying…" : "Verify Signature"}
+            </button>
+          </div>
+
+          <div className="card-body stack-md">
+            <textarea
+              className="textarea"
+              style={{ minHeight: 120 }}
+              placeholder="Paste any X-Keyden-Receipt compact JWS (eyJhbGciOiJFZERTQS…)…"
+              value={receiptInput}
+              onChange={(e) => setReceiptInput(e.target.value)}
+            />
+            {receiptResult && (
+              <>
+                <div className={`banner banner-${receiptResult.valid ? "allow" : "deny"} mono`}>
+                  {receiptResult.valid ? <ShieldCheck size={16} /> : <ShieldAlert size={16} />}
+                  <span>{receiptResult.reason}</span>
+                </div>
+                {receiptResult.payload && (
+                  <div>
+                    <div className="row-between" style={{ marginBottom: 8 }}>
+                      <h3 className="card-title">Verified receipt claims</h3>
+                      <CopyButton
+                        value={JSON.stringify(receiptResult.payload, null, 2)}
+                        label="Copy verified payload"
+                      />
+                    </div>
+                    <pre className="code-block">{JSON.stringify(receiptResult.payload, null, 2)}</pre>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
+      <Drawer
+        open={selected !== null}
+        title="Audit event"
+        subtitle={selected?.event}
+        onClose={() => setSelected(null)}
+      >
+        {selected && (
+          <>
+            <div className="kv-list">
+              <div className="kv-key">Timestamp</div>
+              <div className="kv-val mono">{selected.ts}</div>
+              <div className="kv-key">Principal</div>
+              <div className="kv-val mono row-gap">
+                <span>{selected.principal_id ?? "—"}</span>
+                {selected.principal_id && <CopyButton value={selected.principal_id} label="Copy principal ID" />}
+              </div>
+              <div className="kv-key">Decision</div>
+              <div className="kv-val">
+                {selected.decision ?? selected.extra?.decision ? (
+                  <Badge tone={decisionTone(selected.decision ?? selected.extra?.decision)}>
+                    {selected.decision ?? selected.extra?.decision}
+                  </Badge>
+                ) : (
+                  "—"
+                )}
+              </div>
+              <div className="kv-key">Secret ref</div>
+              <div className="kv-val mono">{selected.secret_ref ?? selected.extra?.secret_ref ?? "—"}</div>
+              <div className="kv-key">Matched rule</div>
+              <div className="kv-val mono">{selected.matched_rule ?? "—"}</div>
+              <div className="kv-key">Request ID</div>
+              <div className="kv-val mono row-gap">
+                <span>{selected.request_id ?? "—"}</span>
+                {selected.request_id && <CopyButton value={selected.request_id} label="Copy request ID" />}
+              </div>
+              <div className="kv-key">Chain hash</div>
+              <div className="kv-val mono row-gap">
+                <span>{selected.hash ?? "—"}</span>
+                {selected.hash && <CopyButton value={selected.hash} label="Copy chain hash" />}
+              </div>
+              <div className="kv-key">Prev hash</div>
+              <div className="kv-val mono">{selected.prev_hash ?? "—"}</div>
+            </div>
+
+            <div>
+              <div className="row-between" style={{ marginBottom: 8 }}>
+                <h4 className="card-title">Raw event JSON</h4>
+                <CopyButton value={JSON.stringify(selected, null, 2)} label="Copy JSON" />
+              </div>
+              <pre className="code-block">{JSON.stringify(selected, null, 2)}</pre>
+            </div>
+          </>
+        )}
+      </Drawer>
+    </>
+  );
+}

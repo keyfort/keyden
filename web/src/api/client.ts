@@ -1,0 +1,400 @@
+// Typed client for Keyden's `/admin/v1/*` and `/.well-known/jwks.json` APIs.
+// Credentials stay in sessionStorage (cleared when the browser tab closes)
+// and are never logged or embedded in URLs.
+
+export type AuthMode = "admin_token" | "bearer_jwt";
+
+export interface AdminSession {
+  mode: AuthMode;
+  secret: string;
+}
+
+const SESSION_KEY = "keyden_console_session";
+
+export function loadSession(): AdminSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AdminSession;
+    if (!parsed.secret || (parsed.mode !== "admin_token" && parsed.mode !== "bearer_jwt")) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSession(session: AdminSession): void {
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+}
+
+export function clearSession(): void {
+  sessionStorage.removeItem(SESSION_KEY);
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  requestId?: string;
+
+  constructor(status: number, code: string, message: string, requestId?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+  }
+}
+
+// ---------- Response Schemas (1:1 with Rust server JSON) ----------
+
+export interface StatsResponse {
+  object: "stats";
+  approvals: {
+    pending: number;
+    approved: number;
+    denied: number;
+    expired: number;
+    requested_total: number;
+    decided_approved_total: number;
+    decided_denied_total: number;
+    expired_total: number;
+    mean_latency_secs: number | null;
+  };
+  requests: {
+    allow_total: number;
+    deny_total: number;
+    require_approval_total: number;
+    proxy_count: number;
+    mean_proxy_latency_ms: number | null;
+  };
+  mcp: {
+    services: number;
+    requests_total: number;
+    tools_filtered_total: number;
+    schema_drift_total: number;
+    active_sessions: number;
+    tofu_pinned_tools: number;
+  };
+  inventory: {
+    services: number;
+    policy_files: number;
+    connectors: string[];
+    disabled_principals: number;
+  };
+}
+
+export interface ServiceItem {
+  object: "service";
+  name: string;
+  protocol: "http" | "mcp";
+  mount: string;
+  upstream: string;
+  secret_ref: string;
+  credential_type: string;
+  approval_wait_secs: number;
+  allow_private_ip: boolean;
+  mtls_upstream: boolean;
+  mcp_pin_schemas: "off" | "tofu" | "strict" | null;
+}
+
+export interface ApprovalDecision {
+  approver_id: string;
+  decision: string;
+  note?: string | null;
+  break_glass: boolean;
+  at: string;
+}
+
+export interface BoundRequest {
+  method: string;
+  host: string;
+  path: string;
+  body_sha256: string;
+}
+
+export interface ApprovalItem {
+  object: "approval";
+  id: string;
+  secret_ref: string;
+  status: "pending" | "approved" | "denied" | "expired";
+  approval_binding: "exact_request" | "secret";
+  justification: string;
+  delivery_modes: string[];
+  grant_ttl_secs: number;
+  created_at: string;
+  expires_at: string;
+  decided_at?: string;
+  request_hash?: string;
+  bound_request?: BoundRequest;
+  max_uses?: number;
+  uses?: number;
+  decisions: ApprovalDecision[];
+  requester: {
+    id: string;
+    type: string;
+  };
+}
+
+export interface AuditEvent {
+  object?: "audit_event";
+  ts: string;
+  event: string;
+  principal_id?: string | null;
+  principal_type?: string | null;
+  secret_ref?: string | null;
+  decision?: string | null;
+  matched_rule?: string | null;
+  policy_file?: string | null;
+  delivery_mode?: string | null;
+  upstream?: string | null;
+  approval_id?: string | null;
+  request_id?: string | null;
+  extra?: Record<string, string>;
+  prev_hash?: string | null;
+  hash?: string | null;
+}
+
+export interface AuditListResponse {
+  object: "list";
+  data: AuditEvent[];
+  has_more: boolean;
+  next_cursor?: string | null;
+}
+
+export interface AuditVerifyResponse {
+  object: "audit_verification";
+  valid: boolean;
+  events?: number;
+  error?: string;
+}
+
+export interface PolicyMeta {
+  object: "policy";
+  name: string;
+  policy_version: number;
+  rules: number;
+}
+
+export interface PolicyListResponse {
+  object: "list";
+  policy_dir: string;
+  data: PolicyMeta[];
+}
+
+export interface RuleTrace {
+  policy_file: string;
+  rule: string;
+  effect: "allow" | "deny" | "require_approval";
+  matched: boolean;
+  reason: string;
+}
+
+export interface ExplainRequest {
+  principal_id: string;
+  principal_type: "agent" | "workload" | "human";
+  attributes?: Record<string, string>;
+  secret_ref: string;
+  operation: string;
+  delivery_mode?: string;
+  action?: string;
+  body?: unknown;
+}
+
+export interface ExplainResponse {
+  object: "policy_explain";
+  decision: {
+    kind: "ALLOW" | "DENY" | "REQUIRE_APPROVAL";
+    reason: string;
+    matched_rule?: string | null;
+    policy_file?: string | null;
+  };
+  rules: RuleTrace[];
+}
+
+export interface AgentItem {
+  object: "agent";
+  id: string;
+  type: string | null;
+  first_seen: string | null;
+  last_seen: string | null;
+  requests: number;
+  disabled: boolean;
+}
+
+export interface RbacBindingSummary {
+  name: string;
+  effect: string;
+  roles: string[];
+  auth_methods: string[];
+  require_mfa: boolean;
+}
+
+export interface RbacResponse {
+  object: "admin_rbac";
+  rbac_file: string | null;
+  static_token_enabled: boolean;
+  bindings_count: number;
+  bindings: RbacBindingSummary[];
+  caller: {
+    principal_id: string;
+    auth_method: string;
+    admin_auth: string;
+    matching_bindings: string[];
+    effective_permissions: string[];
+  };
+}
+
+export interface JwkKey {
+  kty: string;
+  crv: string;
+  x: string;
+  kid?: string;
+  use?: string;
+  alg?: string;
+}
+
+export interface JwksResponse {
+  keys: JwkKey[];
+}
+
+// ---------- Client ----------
+
+export class KeydenClient {
+  private session: AdminSession;
+
+  constructor(session: AdminSession) {
+    this.session = session;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (this.session.mode === "admin_token") {
+      headers.set("X-Admin-Token", this.session.secret);
+    } else {
+      headers.set("Authorization", `Bearer ${this.session.secret}`);
+    }
+    if (init.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+
+    const res = await fetch(path, { ...init, headers });
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+
+    if (!res.ok) {
+      const errObj = (parsed as { error?: { code?: string; message?: string; request_id?: string } } | null)?.error;
+      throw new ApiError(
+        res.status,
+        errObj?.code ?? `HTTP_${res.status}`,
+        errObj?.message ?? (text || res.statusText),
+        errObj?.request_id,
+      );
+    }
+    return parsed as T;
+  }
+
+  getStats(): Promise<StatsResponse> {
+    return this.request<StatsResponse>("/admin/v1/stats");
+  }
+
+  listServices(): Promise<{ data: ServiceItem[] }> {
+    return this.request("/admin/v1/services");
+  }
+
+  reloadServices(): Promise<{ services: string[] }> {
+    return this.request("/admin/v1/services/reload", { method: "POST" });
+  }
+
+  listApprovals(status?: string): Promise<{ data: ApprovalItem[] }> {
+    const q = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request(`/admin/v1/approvals${q}`);
+  }
+
+  decideApproval(id: string, decision: "approved" | "denied", note?: string): Promise<ApprovalItem> {
+    return this.request(`/admin/v1/approvals/${encodeURIComponent(id)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note: note?.trim() || undefined }),
+    });
+  }
+
+  listAudit(params: {
+    event?: string;
+    principal_id?: string;
+    decision?: string;
+    since?: string;
+    limit?: number;
+    starting_after?: string;
+  }): Promise<AuditListResponse> {
+    const sp = new URLSearchParams();
+    if (params.event) sp.set("event", params.event);
+    if (params.principal_id) sp.set("principal_id", params.principal_id);
+    if (params.decision) sp.set("decision", params.decision);
+    if (params.since) sp.set("since", params.since);
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.starting_after) sp.set("starting_after", params.starting_after);
+    const qs = sp.toString();
+    return this.request(`/admin/v1/audit${qs ? `?${qs}` : ""}`);
+  }
+
+  verifyAudit(): Promise<AuditVerifyResponse> {
+    return this.request("/admin/v1/audit/verify");
+  }
+
+  listPolicies(): Promise<PolicyListResponse> {
+    return this.request("/admin/v1/policies");
+  }
+
+  reloadPolicies(): Promise<{ files_loaded: number; warnings: string[] }> {
+    return this.request("/admin/v1/policies/reload", { method: "POST" });
+  }
+
+  lintPolicy(yaml: string): Promise<{ valid: boolean; errors: string[] }> {
+    return this.request("/admin/v1/policies/lint", {
+      method: "POST",
+      body: JSON.stringify({ yaml }),
+    });
+  }
+
+  explain(req: ExplainRequest): Promise<ExplainResponse> {
+    return this.request("/admin/v1/explain", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  listAgents(): Promise<{ data: AgentItem[] }> {
+    return this.request("/admin/v1/agents?limit=200");
+  }
+
+  disablePrincipal(id: string): Promise<{ principal_id: string; disabled: boolean }> {
+    return this.request(`/admin/v1/principals/${encodeURIComponent(id)}/disable`, {
+      method: "POST",
+    });
+  }
+
+  enablePrincipal(id: string): Promise<{ principal_id: string; disabled: boolean }> {
+    return this.request(`/admin/v1/principals/${encodeURIComponent(id)}/enable`, {
+      method: "POST",
+    });
+  }
+
+  getRbac(): Promise<RbacResponse> {
+    return this.request("/admin/v1/rbac");
+  }
+
+  reloadRbac(): Promise<{ bindings: number }> {
+    return this.request("/admin/v1/rbac/reload", { method: "POST" });
+  }
+
+  async getJwks(): Promise<JwksResponse> {
+    const res = await fetch("/.well-known/jwks.json");
+    if (!res.ok) throw new ApiError(res.status, "JWKS_ERROR", "Failed to load /.well-known/jwks.json");
+    return (await res.json()) as JwksResponse;
+  }
+}
