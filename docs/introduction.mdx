@@ -1,7 +1,7 @@
 ---
 title: "Introduction"
 description: "Action-bound credential firewall for workloads and autonomous AI agents."
-icon: "shield-halved"
+icon: "shield-check"
 ---
 
 Keyden is an open-source Rust credential broker that sits between your workloads or AI agents and the external APIs and secret stores they depend on.
@@ -30,7 +30,7 @@ flowchart LR
   <Card title="Exact-Request Live Approvals" icon="user-check" href="/docs/gateway/live-approvals">
     Hold high-risk HTTP calls open on the wire until M-of-N approvers sign off on the exact `sha256(method + host + path + query + body)` — burned after one use.
   </Card>
-  <Card title="Ed25519 Signed Receipts" icon="file-signature" href="/docs/gateway/receipts">
+  <Card title="Ed25519 Signed Receipts" icon="file-check" href="/docs/gateway/receipts">
     Every proxied call returns `X-Keyden-Receipt`, an offline-verifiable JWS binding principal, policy rule, approvers, request hash, and audit chain hash.
   </Card>
 </CardGroup>

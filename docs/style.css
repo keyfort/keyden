@@ -1,0 +1,119 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+/* Keyden — Obsidian & Signal Teal Design System */
+:root {
+  --kd-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --kd-teal-600: #0F766E;
+  --kd-teal-400: #2DD4BF;
+  --kd-border-light: #E2ECEA;
+  --kd-border-dark: #182322;
+  --kd-surface-light: #F4F9F8;
+  --kd-surface-dark: #0F1515;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* Precision heading tracking (Stripe / Linear / Vercel cadence) */
+[data-layout-item="page-title"],
+[data-layout-item="content"] h1 {
+  letter-spacing: -0.03em;
+  font-weight: 600;
+}
+
+[data-layout-item="content"] h2 {
+  letter-spacing: -0.024em;
+  font-weight: 600;
+}
+
+[data-layout-item="content"] h3 {
+  letter-spacing: -0.016em;
+  font-weight: 600;
+}
+
+[data-layout-item="eyebrow"] {
+  letter-spacing: 0.04em;
+  font-weight: 500;
+}
+
+/* Monospace discipline: JetBrains Mono with ligatures off so operators (!=, <=, ->) stay unambiguous */
+code,
+pre,
+kbd,
+samp,
+[data-component-item="code-block"] code,
+[data-component-item="code-block"] pre {
+  font-family: var(--kd-font-mono) !important;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
+/* Crisp inline code pills */
+[data-layout-item="content"] :not(pre) > code {
+  font-size: 0.84em;
+  font-weight: 500;
+  padding: 0.14rem 0.38rem;
+  border-radius: 5px;
+  border: 1px solid var(--kd-border-light);
+  background-color: var(--kd-surface-light);
+}
+
+.dark [data-layout-item="content"] :not(pre) > code {
+  border-color: var(--kd-border-dark);
+  background-color: var(--kd-surface-dark);
+}
+
+/* Elevated code block framing */
+[data-component-item="code-block"] {
+  border-radius: 10px;
+  border: 1px solid var(--kd-border-light);
+}
+
+.dark [data-component-item="code-block"] {
+  border-color: var(--kd-border-dark);
+}
+
+/* Architectural documentation tables with tabular numbers */
+[data-component-item="docs-table"] {
+  font-variant-numeric: tabular-nums;
+}
+
+[data-component-item="docs-table-header-cell"] {
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+[data-component-item="docs-table-cell"] {
+  line-height: 1.55;
+}
+
+/* Subtle frosted header chrome */
+[data-layout-item="navbar"] {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Crisp API endpoint bars */
+[data-component-item="api-endpoint"] {
+  font-family: var(--kd-font-mono);
+  font-variant-numeric: tabular-nums;
+  border-radius: 10px;
+}
+
+/* Clean breathing room around Mermaid architecture diagrams */
+[data-component-item="mermaid"] {
+  border-radius: 10px;
+  border: 1px solid var(--kd-border-light);
+  background-color: var(--kd-surface-light);
+  padding: 1.25rem;
+}
+
+.dark [data-component-item="mermaid"] {
+  border-color: var(--kd-border-dark);
+  background-color: var(--kd-surface-dark);
+}

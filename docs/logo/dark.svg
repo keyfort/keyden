@@ -1,6 +1,11 @@
-<svg width="132" height="28" viewBox="0 0 132 28" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="1" y="2" width="24" height="24" rx="6" fill="#7C3AED"/>
-  <path d="M13 7.5L18 10.25V15.75L13 18.5L8 15.75V10.25L13 7.5Z" stroke="#FFFFFF" stroke-width="1.75" stroke-linejoin="round"/>
-  <circle cx="13" cy="13" r="2" fill="#FFFFFF"/>
-  <text x="34" y="19.5" fill="#F8FAFC" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif" font-size="16" font-weight="700" letter-spacing="-0.02em">keyden</text>
+<svg width="136" height="28" viewBox="0 0 136 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Deep vault obsidian badge with hairline teal frame -->
+  <rect x="1" y="2" width="24" height="24" rx="6" fill="#0F1B1A"/>
+  <rect x="1.5" y="2.5" width="23" height="23" rx="5.5" stroke="#2DD4BF" stroke-opacity="0.38"/>
+  <!-- Architectural vault shield + precision keyhole -->
+  <path d="M13 6.75L18.75 9.25V14.25C18.75 17.55 16.25 20.15 13 21.25C9.75 20.15 7.25 17.55 7.25 14.25V9.25L13 6.75Z" stroke="#2DD4BF" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="13" cy="12.75" r="1.75" fill="#2DD4BF"/>
+  <path d="M13 14.5V17.25" stroke="#2DD4BF" stroke-width="1.6" stroke-linecap="round"/>
+  <!-- Wordmark -->
+  <text x="34" y="19.5" fill="#F4FAFA" font-family="'Geist', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif" font-size="16.5" font-weight="600" letter-spacing="-0.03em">keyden</text>
 </svg>
