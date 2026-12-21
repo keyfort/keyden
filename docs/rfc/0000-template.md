@@ -1,7 +1,7 @@
-# RFC-NNNN: <title>
+# RFC-NNNN: `<title>`
 
 - **Status**: Proposed | Accepted | Rejected | Implemented
-- **Author**: <name>
+- **Author**: `<name>`
 - **Date**: YYYY-MM-DD
 
 ## Summary
