@@ -55,10 +55,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inject/proxy — deny rules stay absolute
 - CLI approval commands: `keyden request`, `approvals` (own requests;
   `--queue` for the approver queue), `approve`, `deny`
+- GitHub Actions workload identity: `POST /v1/token/github` exchanges
+  a GitHub Actions OIDC JWT (verified against GitHub's JWKS, RS256,
+  issuer + optional audience pinning via `KEYDEN_GITHUB_AUDIENCE`)
+  for a keyden principal token. Claims map to a repo-scoped
+  `github:{owner}/{repo}` principal with repository/environment/
+  workflow/event/ref/actor attributes for policy matching.
+  Unauthenticated bootstrap endpoint, IP rate-limited, JWKS cached 1h
+- CLI: `keyden auth github` (full OIDC exchange inside a workflow
+  job) and `keyden run --secret REF=ENV[:json.path] -- cmd` (inject
+  brokered secrets as env vars, propagate exit code, never print
+  values)
+- Dev helper: `cargo run -p keyden-core --example mint_github` mints
+  a fake GitHub OIDC token + JWKS for local exchange testing
 - Stripe-style API conventions: `object` field, `Request-Id`,
   idempotency-key spec, cursor pagination spec, error envelope
 - CLI: `whoami`, `get`, `list`, `request`, `approvals`, `approve`,
-  `deny`, `ca init/issue`, `audit verify`,
+  `deny`, `run`, `auth github`, `ca init/issue`, `audit verify`,
   `policy lint`, `policy test` (with `--delivery`, `--at`, `--source-ip`)
 - CI: fmt, clippy `-D warnings`, tests, `cargo audit`, `cargo deny`,
   policy lint + fixture checks

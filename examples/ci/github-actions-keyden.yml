@@ -1,0 +1,51 @@
+# Keyden + GitHub Actions — OIDC workload identity, zero stored secrets.
+#
+# The job exchanges its GitHub OIDC token for a keyden token, then uses
+# `keyden run` to inject brokered secrets as env vars for one command.
+# The repo never stores the real secret values — only the broker does.
+#
+# Broker side requirements:
+#   KEYDEN_GITHUB_AUDIENCE=keyden        # must match `audience:` below
+#   policies allow github:myorg/myrepo with when.principal.match.attributes
+#     (repository, environment, workflow_ref, event_name, ...)
+
+name: deploy-with-keyden
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write   # required to mint the OIDC token
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production        # becomes a claim → policy can gate on it
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install keyden
+        run: cargo install --git https://github.com/keyfort/keyden --locked keyden-cli
+        # release binaries will be published at launch (sprint 12)
+
+      - name: Exchange GitHub OIDC for a keyden token
+        env:
+          KEYDEN_URL: https://keyden.example.com
+        run: |
+          KEYDEN_TOKEN="$(keyden auth github --audience keyden)"
+          echo "::add-mask::$KEYDEN_TOKEN"
+          echo "KEYDEN_TOKEN=$KEYDEN_TOKEN" >> "$GITHUB_ENV"
+
+      - name: Deploy with brokered credentials
+        run: |
+          keyden run \
+            --secret aws-sm/prod/deploy/api-token=API_TOKEN \
+            --secret aws-sm/prod/deploy/db=DB_CREDS:password \
+            -- ./deploy.sh
+
+      # Approval-gated access works too: request once, an approver
+      # decides, the job collects the grant on the next run.
+      - name: Request approval for sensitive key
+        if: always()
+        run: keyden request aws-sm/prod/support-key --reason "incident runbook"

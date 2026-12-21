@@ -54,6 +54,11 @@ struct Config {
     tls_client_ca: Option<PathBuf>,
     approvals_file: PathBuf,
     admin_token: Option<String>,
+    /// Expected `aud` on GitHub Actions OIDC tokens (the workflow's
+    /// `audience:` input). Unset = accept any audience (dev only).
+    github_audience: Option<String>,
+    /// JWKS endpoint for verifying GitHub OIDC tokens.
+    github_jwks_url: String,
 }
 
 impl Config {
@@ -83,6 +88,13 @@ impl Config {
             admin_token: std::env::var("KEYDEN_ADMIN_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
+            github_audience: std::env::var("KEYDEN_GITHUB_AUDIENCE")
+                .ok()
+                .filter(|t| !t.is_empty()),
+            github_jwks_url: std::env::var("KEYDEN_GITHUB_JWKS_URL")
+                .ok()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| keyden_core::github::GITHUB_OIDC_JWKS_URL.to_string()),
         })
     }
 
@@ -100,9 +112,12 @@ struct AppState {
     rate: Mutex<RateLimiter>,
     idempotency: Mutex<IdempotencyStore>,
     approvals: Mutex<ApprovalStore>,
-    /// Shared upstream client for `/v1/proxy`. Redirects are disabled
-    /// — following one could leak the injected credential.
+    /// Shared upstream client for `/v1/proxy` (and the GitHub JWKS
+    /// fetch). Redirects are disabled — following one could leak the
+    /// injected credential.
     proxy_client: reqwest::Client,
+    /// Cached GitHub OIDC JWKS: (fetched_at, document).
+    github_jwks: Mutex<Option<(SystemTime, serde_json::Value)>>,
 }
 
 // ---------- Rate limiting (API.md §9) ----------
@@ -516,6 +531,7 @@ async fn main() -> anyhow::Result<()> {
         idempotency: Mutex::new(IdempotencyStore::default()),
         approvals: Mutex::new(approvals),
         proxy_client,
+        github_jwks: Mutex::new(None),
     });
 
     let app = Router::new()
@@ -525,6 +541,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/policy/status", get(policy_status))
         .route("/v1/whoami", get(whoami))
         .route("/v1/token", axum::routing::post(issue_token))
+        .route("/v1/token/github", axum::routing::post(issue_github_token))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
@@ -705,6 +722,75 @@ async fn request_id_middleware(
         .extensions()
         .get::<ConnectInfo<MtlsConnectInfo>>()
         .map(|c| (c.0.addr, c.0.principal.clone()));
+
+    // Unauthenticated bootstrap: GitHub Actions OIDC exchange. The
+    // caller has no keyden identity yet — the GitHub signature is the
+    // credential — so principal resolution is skipped and the request
+    // is rate-limited by source IP instead.
+    if req.uri().path() == "/v1/token/github" {
+        let ip = peer
+            .as_ref()
+            .map(|(a, _)| a.ip())
+            .or_else(|| {
+                req.extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|c| c.0.ip())
+            })
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let rate_key = format!("ip:{ip}");
+        let hit =
+            state
+                .rate
+                .lock()
+                .await
+                .hit(&rate_key, REQUESTS_PER_MINUTE, Duration::from_secs(60));
+        let (remaining, reset) = match hit {
+            Ok(v) => v,
+            Err(retry_after) => {
+                let mut event = AuditEvent::new("rate_limit.exceeded");
+                event.request_id = Some(request_id.clone());
+                event.extra.insert("scope".into(), "github_oidc_ip".into());
+                event.extra.insert("remote".into(), ip);
+                let _ = state.audit.lock().await.append(event);
+                let mut resp = api_error(
+                    &request_id,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "request rate limit exceeded",
+                )
+                .retry_after(retry_after)
+                .into_response();
+                let h = resp.headers_mut();
+                h.insert(
+                    "retry-after",
+                    HeaderValue::from_str(&retry_after.to_string()).unwrap(),
+                );
+                if let Ok(v) = HeaderValue::from_str(&request_id) {
+                    h.insert("x-request-id", v);
+                }
+                return resp;
+            }
+        };
+        let mut resp = next.run(req).await;
+        let h = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&request_id) {
+            h.insert("x-request-id", v);
+        }
+        h.insert(
+            "ratelimit-limit",
+            HeaderValue::from_str(&REQUESTS_PER_MINUTE.to_string()).unwrap(),
+        );
+        h.insert(
+            "ratelimit-remaining",
+            HeaderValue::from_str(&remaining.to_string()).unwrap(),
+        );
+        h.insert(
+            "ratelimit-reset",
+            HeaderValue::from_str(&reset.to_string()).unwrap(),
+        );
+        return resp;
+    }
 
     let (principal, grant) = match resolve_principal(&state, &peer, req.headers(), &request_id) {
         Ok(v) => v,
@@ -911,6 +997,140 @@ async fn issue_token(
 /// GET /.well-known/jwks.json — public keys for token verification.
 async fn jwks(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(state.tokens.jwks())
+}
+
+// ---------- GitHub Actions OIDC exchange ----------
+
+/// How long a fetched GitHub JWKS document is trusted. GitHub rotates
+/// signing keys rarely; 1h bounds staleness without hammering them.
+const GITHUB_JWKS_TTL: Duration = Duration::from_secs(3600);
+
+/// Fetch (and cache) GitHub's OIDC JWKS for token verification.
+async fn github_jwks(
+    state: &Arc<AppState>,
+    request_id: &str,
+) -> Result<serde_json::Value, ApiError> {
+    if let Some((at, jwks)) = state.github_jwks.lock().await.as_ref() {
+        if at.elapsed().is_ok_and(|e| e < GITHUB_JWKS_TTL) {
+            return Ok(jwks.clone());
+        }
+    }
+    let upstream_err = |e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, "github jwks fetch failed");
+        api_error(
+            request_id,
+            StatusCode::BAD_GATEWAY,
+            "UPSTREAM_ERROR",
+            "cannot reach GitHub OIDC JWKS",
+        )
+    };
+    let resp = state
+        .proxy_client
+        .get(&state.config.github_jwks_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| upstream_err(&e))?;
+    let jwks: serde_json::Value = resp.json().await.map_err(|e| {
+        tracing::warn!(error = %e, "github jwks parse failed");
+        api_error(
+            request_id,
+            StatusCode::BAD_GATEWAY,
+            "UPSTREAM_ERROR",
+            "invalid JWKS response from GitHub",
+        )
+    })?;
+    *state.github_jwks.lock().await = Some((SystemTime::now(), jwks.clone()));
+    Ok(jwks)
+}
+
+#[derive(Deserialize)]
+struct GithubTokenRequest {
+    github_token: String,
+}
+
+/// POST /v1/token/github — exchange a GitHub Actions OIDC token for a
+/// keyden principal token. Unauthenticated bootstrap: the GitHub
+/// signature is the credential, and the endpoint is rate-limited by
+/// source IP in middleware. Pin `KEYDEN_GITHUB_AUDIENCE` to the
+/// workflow's `audience:` input in production.
+async fn issue_github_token(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(request_id): axum::extract::Extension<String>,
+    headers: HeaderMap,
+    Json(body): Json<GithubTokenRequest>,
+) -> Result<Response, ApiError> {
+    let jwks = github_jwks(&state, &request_id).await?;
+    let claims = keyden_core::github::verify_github_token(
+        &body.github_token,
+        &jwks,
+        state.config.github_audience.as_deref(),
+    )
+    .map_err(|e| {
+        let code = match e {
+            keyden_core::github::GithubError::Expired => "TOKEN_EXPIRED",
+            _ => "UNAUTHENTICATED",
+        };
+        api_error(&request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
+    })?;
+    let principal = keyden_core::github::principal_from_claims(&claims);
+
+    // Idempotent replay — same store as /v1/token, scoped to the
+    // resolved principal.
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 255);
+    if let Some(key) = idem_key {
+        if let Some(stored) = state.idempotency.lock().await.get(&principal.id, key) {
+            return Ok(replayed_response(&stored));
+        }
+    }
+
+    match state.tokens.issue(&principal) {
+        Ok(token) => {
+            let mut event = AuditEvent::new("token.issue");
+            event.request_id = Some(request_id.clone());
+            event.principal_id = Some(principal.id.clone());
+            event.principal_type = Some(format!("{:?}", principal.principal_type));
+            event
+                .extra
+                .insert("auth_method".into(), "github-oidc".into());
+            event.extra.insert(
+                "repository".into(),
+                principal.attributes["repository"].clone(),
+            );
+            if let Some(ev_name) = principal.attributes.get("event_name") {
+                event.extra.insert("event_name".into(), ev_name.clone());
+            }
+            let _ = state.audit.lock().await.append(event);
+            let out = json!({
+                "object": "token",
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": 900,
+                "principal": {
+                    "id": principal.id,
+                    "type": format!("{:?}", principal.principal_type),
+                    "attributes": principal.attributes,
+                },
+            });
+            if let Some(key) = idem_key {
+                state
+                    .idempotency
+                    .lock()
+                    .await
+                    .insert(&principal.id, key, 200, out.clone());
+            }
+            Ok(Json(out).into_response())
+        }
+        Err(e) => Err(api_error(
+            &request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            e.to_string(),
+        )),
+    }
 }
 
 async fn metrics() -> &'static str {
