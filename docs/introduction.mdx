@@ -17,9 +17,8 @@ Traditional secret managers stop at **secret-level access**: once an agent or se
 
 Swap a raw API key for a Keyden service alias. Keyden verifies the caller's mTLS certificate or OIDC JWT, enforces `access.actions` policy, strips caller auth, injects the backend credential upstream, and attaches an offline-verifiable `X-Keyden-Receipt` header.
 
-<Tabs>
-  <Tab title="cURL">
-```bash
+<CodeGroup>
+```bash cURL
 # Before: workload holds raw STRIPE_API_KEY
 # curl https://api.stripe.com/v1/charges -H "Authorization: Bearer sk_live_..."
 
@@ -32,9 +31,8 @@ curl -i https://keyden.internal/p/stripe/v1/charges \
 # Response includes signed cryptographic proof:
 # X-Keyden-Receipt: eyJhbGciOiJFZERTQSIsImtpZCI6ImtleWRlbi0xIiwidHlwIjoiSldTIn0...
 ```
-  </Tab>
-  <Tab title="Python">
-```python
+
+```python Python
 import os
 import httpx
 
@@ -46,9 +44,8 @@ client = httpx.Client(
 resp = client.get("/v1/customers", params={"limit": 10})
 receipt = resp.headers["X-Keyden-Receipt"]
 ```
-  </Tab>
-  <Tab title="TypeScript">
-```ts
+
+```ts TypeScript
 const res = await fetch("https://keyden.internal/p/github/repos/keyfort/keyden/issues", {
   method: "POST",
   headers: {
@@ -61,8 +58,7 @@ const res = await fetch("https://keyden.internal/p/github/repos/keyfort/keyden/i
 
 const receipt = res.headers.get("X-Keyden-Receipt");
 ```
-  </Tab>
-</Tabs>
+</CodeGroup>
 
 ## How Keyden enforces every call
 
@@ -78,7 +74,7 @@ flowchart LR
 
 ## Core capabilities
 
-<CardGroup cols={2}>
+<Columns cols={2}>
   <Card title="Zero-Rewrite Service Aliases" icon="plug" href="/docs/gateway/service-aliases">
     Expose any upstream API at `https://keyden.internal/p/{service}` with host pinning, caller-credential stripping, and automatic secret injection.
   </Card>
@@ -91,17 +87,17 @@ flowchart LR
   <Card title="Ed25519 Signed Receipts" icon="file-check" href="/docs/gateway/receipts">
     Every proxied call returns `X-Keyden-Receipt`, an offline-verifiable JWS binding principal, policy rule, approvers, request hash, and audit chain hash.
   </Card>
-</CardGroup>
+</Columns>
 
 ## Delivery modes
 
 Adopt secretless proxying for every HTTP client and AI agent while keeping audited injection available for legacy processes that still require environment variables:
 
-| Mode | Endpoint | Caller sees raw secret? | `access.actions` & Receipts | Best for |
-| --- | --- | --- | --- | --- |
-| **Service Gateway** | `ANY /p/{service}/*` | **Never** | Yes (+ live `exact_request` approvals) | AI agents, unmodified SDKs, CLIs, external & internal APIs |
-| **JSON Proxy** | `POST /v1/proxy` | **Never** | Yes | Programmatic callers that supply explicit upstream specs |
-| **Audited Inject** | `POST /v1/inject` / `keyden run` | Short-lived in memory | Secret-level policy only | Bootstrapping legacy processes & CI jobs via env vars |
+| Mode | Endpoint | Raw secret exposed? | Best for |
+| --- | --- | --- | --- |
+| **Service Gateway** | `/p/{service}/*` | **Never** | AI agents, unmodified SDKs, CLIs, and HTTP APIs (supports `access.actions`, live approvals, and receipts) |
+| **JSON Proxy** | `POST /v1/proxy` | **Never** | Programmatic callers supplying explicit upstream specs (supports `access.actions` and receipts) |
+| **Audited Inject** | `POST /v1/inject` | In-memory only | Bootstrapping legacy processes and CI jobs via `keyden run` environment variables |
 
 ## Security guarantees
 
@@ -112,7 +108,7 @@ Adopt secretless proxying for every HTTP client and AI agent while keeping audit
 
 ## Choose your starting point
 
-<CardGroup cols={3}>
+<Columns cols={3}>
   <Card title="Quickstart" icon="rocket" href="/docs/quickstart">
     Run Keyden locally, proxy your first call, trigger a live approval, and verify an `X-Keyden-Receipt` in 3 minutes.
   </Card>
@@ -122,4 +118,4 @@ Adopt secretless proxying for every HTTP client and AI agent while keeping audit
   <Card title="API Reference" icon="braces" href="/docs/api-reference/overview">
     Explore every data-plane, approval, and control-plane HTTP endpoint with live request/response schemas.
   </Card>
-</CardGroup>
+</Columns>

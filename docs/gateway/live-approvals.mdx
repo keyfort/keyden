@@ -57,9 +57,9 @@ Keyden honors the RFC 7240 `Prefer` header on `/p/{service}/*`:
 | `Prefer: wait=90` | Holds up to `90` seconds (capped at `120`). |
 | `Prefer: wait=0` | Opens the bound approval immediately and returns `403 APPROVAL_REQUIRED` without blocking. |
 
-<Tip>
+<Check>
   To protect broker sockets from exhaustion, Keyden caps concurrent paused live waits at **64** in-flight connections and enforces a **20 approvals per principal per day** creation limit. When the pool is full or the deadline elapses, Keyden falls back cleanly to the async replay flow below.
-</Tip>
+</Check>
 
 ## Async fallback & single-use replay
 

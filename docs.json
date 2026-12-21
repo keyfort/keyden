@@ -33,12 +33,7 @@
   },
   "styling": {
     "eyebrows": "breadcrumbs",
-    "codeblocks": {
-      "theme": {
-        "light": "everforest-light",
-        "dark": "everforest-dark"
-      }
-    }
+    "codeblocks": "system"
   },
   "interaction": {
     "drilldown": true
@@ -203,7 +198,7 @@
         "header": "Action-Bound Gateway",
         "items": [
           { "label": "Service Aliases", "href": "/docs/gateway/service-aliases" },
-          { "label": "Capability Actions", "href": "/docs/gateway/actions" },
+          { "label": "Action Policies", "href": "/docs/gateway/actions" },
           { "label": "Live Approvals", "href": "/docs/gateway/live-approvals" },
           { "label": "Signed Receipts", "href": "/docs/gateway/receipts" }
         ]

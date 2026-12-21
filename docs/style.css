@@ -1,35 +1,8 @@
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap');
 
-/* Keyden — Docket 02 Design System (Pine, Leaf, Clay & Chalk) */
+/* Keyden — Docket 02 typographic & contrast polish (100% Mintlify v2 layout-native) */
 :root {
   --kd-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
-  /* Docket 02 brand palette */
-  --kd-pine: #245447;
-  --kd-pine-hover: #1C4439;
-  --kd-pine-pressed: #15362D;
-  --kd-leaf: #D8ED92;
-  --kd-clay: #B96349;
-  --kd-chalk: #F5F4EE;
-  --kd-carbon: #171E1B;
-  --kd-mineral: #242F29;
-  --kd-ink: #202A25;
-  --kd-stone: #5C6961;
-  --kd-sage: #B6C3B9;
-
-  /* Light surfaces & hairlines */
-  --kd-panel-light: #FFFFFF;
-  --kd-subtle-light: #EEF1E9;
-  --kd-border-light: #DCE3D9;
-  --kd-border-strong-light: #C6D1C6;
-  --kd-selection-bg-light: #E5EEE7;
-
-  /* Dark surfaces & hairlines */
-  --kd-panel-dark: #242F29;
-  --kd-subtle-dark: #1E2823;
-  --kd-border-dark: #303F37;
-  --kd-border-strong-dark: #41554A;
-  --kd-selection-bg-dark: #344638;
 }
 
 html {
@@ -38,186 +11,54 @@ html {
   text-rendering: optimizeLegibility;
 }
 
-/* Text selection honors Docket 02 selection tokens */
+/* Docket 02 text selection tokens */
 ::selection {
-  background-color: var(--kd-selection-bg-light);
-  color: var(--kd-pine);
+  background-color: #E5EEE7;
+  color: #245447;
 }
 
 .dark ::selection {
-  background-color: var(--kd-selection-bg-dark);
-  color: var(--kd-leaf);
+  background-color: #344638;
+  color: #D8ED92;
 }
 
-/* Editorial Inter typography hierarchy (Docket 02 scale + Stripe clarity) */
+/* Subtle editorial heading tracking without altering Mintlify spacing */
 [data-layout-item="page-title"],
 [data-layout-item="content"] h1 {
   letter-spacing: -0.025em;
-  font-weight: 500;
-  color: var(--kd-ink);
-}
-
-.dark [data-layout-item="page-title"],
-.dark [data-layout-item="content"] h1 {
-  color: var(--kd-chalk);
 }
 
 [data-layout-item="content"] h2 {
   letter-spacing: -0.02em;
-  font-weight: 500;
 }
 
-[data-layout-item="content"] h3 {
-  letter-spacing: -0.012em;
-  font-weight: 600;
-}
-
-[data-layout-item="eyebrow"] {
-  font-size: 0.72rem;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  font-weight: 600;
-}
-
-/* Docket 02 icon discipline (1.75px rounded strokes) */
+/* Docket 02 icon stroke weight (1.75px) */
 [data-layout-item="sidebar"] svg,
-[data-layout-item="tabs"] svg,
-[data-component-item="icon"] svg {
+[data-layout-item="tabs"] svg {
   stroke-width: 1.75;
 }
 
-/* Dark-mode primary CTA contrast: Carbon ink on luminous Leaf fill */
+/* Dark-mode primary CTA contrast: Carbon #171E1B ink on Leaf #D8ED92 fill */
 .dark [data-layout-item="navbar-primary"],
 .dark [data-layout-item="navbar-primary"] * {
-  color: var(--kd-carbon) !important;
-  font-weight: 600;
+  color: #171E1B !important;
 }
 
-/* Frosted sticky navbar + clean search/assistant separation */
-[data-layout-item="navbar"] {
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-
-[data-layout-item="assistant-search"] {
-  gap: 0.5rem;
-}
-
-[data-layout-item="search-entry"] {
-  min-width: 0;
-}
-
-[data-layout-item="assistant-entry"] {
-  flex-shrink: 0;
-}
-
-/* Monospace discipline: JetBrains Mono with ligatures off for unambiguous security operators */
+/* Monospace code font with ligatures disabled for unambiguous operators */
 code,
 pre,
 kbd,
-samp,
-[data-component-item="code-block"] code,
-[data-component-item="code-block"] pre {
-  font-family: var(--kd-font-mono) !important;
+samp {
+  font-family: var(--kd-font-mono);
   font-variant-ligatures: none;
   font-feature-settings: "liga" 0, "calt" 0;
 }
 
-/* Crisp inline code pills resting on Chalk / Carbon */
-[data-layout-item="content"] :not(pre) > code {
-  font-size: 0.84em;
-  font-weight: 500;
-  padding: 0.14rem 0.4rem;
-  border-radius: 5px;
-  border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-subtle-light);
-  color: var(--kd-ink);
-}
-
-.dark [data-layout-item="content"] :not(pre) > code {
-  border-color: var(--kd-border-dark);
-  background-color: var(--kd-panel-dark);
-  color: var(--kd-chalk);
-}
-
-/* Elevated Docket 02 panel framing for code blocks */
-[data-component-item="code-block"] {
-  border-radius: 12px;
-  border: 1px solid var(--kd-border-light);
-  box-shadow: 0 1px 2px rgba(32, 42, 37, 0.04);
-}
-
-.dark [data-component-item="code-block"] {
-  border-color: var(--kd-border-dark);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-}
-
-/* Elevated documentation tables with tabular numbers */
+/* Keep table numbers tabular and prevent awkward mid-token wraps inside code cells */
 [data-component-item="docs-table"] {
   font-variant-numeric: tabular-nums;
-  border-radius: 12px;
-  border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-panel-light);
-  overflow: hidden;
 }
 
-.dark [data-component-item="docs-table"] {
-  border-color: var(--kd-border-dark);
-  background-color: var(--kd-panel-dark);
-}
-
-[data-component-item="docs-table-header-cell"] {
-  font-size: 0.72rem;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  font-weight: 600;
-  color: var(--kd-stone);
-  background-color: var(--kd-subtle-light);
-}
-
-.dark [data-component-item="docs-table-header-cell"] {
-  color: var(--kd-sage);
-  background-color: var(--kd-subtle-dark);
-}
-
-[data-component-item="docs-table-cell"] {
-  line-height: 1.55;
-}
-
-/* Crisp API endpoint bars */
-[data-component-item="api-endpoint"] {
-  font-family: var(--kd-font-mono);
-  font-variant-numeric: tabular-nums;
-  border-radius: 10px;
-  border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-panel-light);
-}
-
-.dark [data-component-item="api-endpoint"] {
-  border-color: var(--kd-border-dark);
-  background-color: var(--kd-panel-dark);
-}
-
-/* Elevated Mermaid architecture diagram container */
-[data-component-item="mermaid"] {
-  border-radius: 12px;
-  border: 1px solid var(--kd-border-light);
-  background-color: var(--kd-panel-light);
-  padding: 1.5rem;
-  box-shadow: 0 1px 2px rgba(32, 42, 37, 0.04);
-}
-
-.dark [data-component-item="mermaid"] {
-  border-color: var(--kd-border-dark);
-  background-color: var(--kd-panel-dark);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-}
-
-/* Callouts with crisp Docket 02 radii and semantic Clay/Pine warmth */
-[data-component-item="alert"] {
-  border-radius: 12px;
-}
-
-[data-component-item="alert"][data-variant="warning"] {
-  border-color: rgba(185, 99, 73, 0.35);
+[data-component-item="docs-table"] code {
+  white-space: nowrap;
 }
