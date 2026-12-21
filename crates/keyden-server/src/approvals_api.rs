@@ -263,7 +263,7 @@ pub async fn request_approval(
     event
         .extra
         .insert("secret_ref".into(), secret_ref.as_full_with_version());
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(&state, event).await;
 
     crate::webhooks::emit(
         &state,
@@ -595,7 +595,7 @@ pub async fn admin_decision(
     event.principal_id = Some(ctx.principal.id.clone());
     event.extra.insert("approval_id".into(), id.clone());
     event.extra.insert("decision".into(), body.decision.clone());
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(&state, event).await;
 
     // Quorum reached → mint the scoped grant JWT.
     if quorum_reached {
@@ -622,7 +622,7 @@ pub async fn admin_decision(
         ev.extra.insert("approval_id".into(), id.clone());
         ev.extra.insert("secret_ref".into(), secret_ref.clone());
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        let _ = state.audit.lock().await.append(ev);
+        crate::record_audit(&state, ev).await;
         tracing::info!(approval = %id, "approval grant issued");
     } else {
         store.save().map_err(store_err(&ctx.request_id))?;
@@ -664,5 +664,5 @@ async fn audit_decision_denied(
     event
         .extra
         .insert("secret_ref".into(), secret_ref.as_full_with_version());
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(state, event).await;
 }

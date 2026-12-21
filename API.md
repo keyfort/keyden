@@ -291,6 +291,21 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 
 **`/admin/v1/explain` is mandatory, not optional.** Every policy engine eventually needs "why was this denied?" — building it in v1 costs little and prevents a support nightmare. Request: `{principal_id, secret_ref, operation, delivery_mode}` → response lists every rule evaluated, which matched, and the final decision with reason.
 
+### Audit export
+
+The JSONL audit log (`KEYDEN_AUDIT_LOG`) is the durable, hash-chained record. For SIEM/shipping, `KEYDEN_AUDIT_EXPORT` fans every sealed event out to additional sinks in near-real-time:
+
+```
+KEYDEN_AUDIT_EXPORT="stdout,file:/var/log/keyden/audit-export.jsonl:104857600,webhook:https://siem.example.com/keyden"
+KEYDEN_AUDIT_WEBHOOK_SECRET="whsec_..."   # required for webhook: sinks
+```
+
+- `stdout` — one JSON event per line, for filebeat/fluent-bit/vector sidecars
+- `file:PATH[:max-bytes]` — JSONL copy, rotates to `.1` at `max-bytes` (default 100 MiB)
+- `webhook:URL` — POSTs `{type:"audit.batch", events:[…]}` batches (≤64 events or 1s flush) with `X-Broker-Signature: t=…,v1=…` HMAC (same scheme as §4); HTTPS required except loopback
+
+Delivery is **at-least-once**: per-sink bounded queues (overflow → dead-letter, never dropped), 4 delivery attempts with 1s/2s/4s backoff, and persistent failures append `{sink, ts, events}` to `audit-dlq-<sink>.jsonl` next to the audit log. DLQ entries are **replayed automatically on broker startup**.
+
 ## 4. Webhooks
 
 Async events are pushed to registered HTTPS endpoints (Stripe-style):

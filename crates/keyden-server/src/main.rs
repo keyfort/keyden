@@ -7,6 +7,7 @@
 
 mod admin_api;
 mod approvals_api;
+mod audit_export;
 mod proxy;
 mod webhooks;
 
@@ -119,6 +120,9 @@ struct AppState {
     /// Hot-reloadable via `POST /admin/v1/policies/reload`.
     policies: std::sync::RwLock<Vec<policy::PolicyFile>>,
     audit: Mutex<AuditLog>,
+    /// Near-real-time export to stdout/file/webhook sinks (issue #18).
+    /// `None` when `KEYDEN_AUDIT_EXPORT` is unset.
+    audit_exporter: Option<audit_export::AuditExporter>,
     tokens: TokenIssuer,
     connectors: ConnectorRegistry,
     rate: Mutex<RateLimiter>,
@@ -642,6 +646,16 @@ async fn main() -> anyhow::Result<()> {
         anyhow::anyhow!("cannot open audit log {}: {e}", config.audit_log.display())
     })?;
     tracing::info!("audit log: {}", config.audit_log.display());
+    let audit_exporter = audit_export::AuditExporter::start(
+        audit_export::sinks_from_env(),
+        config
+            .audit_log
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+    );
+    if audit_exporter.is_some() {
+        tracing::info!("audit export enabled (KEYDEN_AUDIT_EXPORT)");
+    }
 
     let connectors = build_registry().await?;
     let approvals = ApprovalStore::load(&config.approvals_file).map_err(|e| {
@@ -672,6 +686,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         policies: std::sync::RwLock::new(policies),
         audit: Mutex::new(audit),
+        audit_exporter,
         tokens,
         connectors,
         rate: Mutex::new(RateLimiter::default()),
@@ -966,7 +981,7 @@ async fn request_id_middleware(
                 event.request_id = Some(request_id.clone());
                 event.extra.insert("scope".into(), "github_oidc_ip".into());
                 event.extra.insert("remote".into(), ip);
-                let _ = state.audit.lock().await.append(event);
+                record_audit(&state, event).await;
                 let mut resp = api_error(
                     &request_id,
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1035,7 +1050,7 @@ async fn request_id_middleware(
                 event
                     .extra
                     .insert("scope".into(), "requests_per_minute".into());
-                let _ = state.audit.lock().await.append(event);
+                record_audit(&state, event).await;
                 let mut resp = api_error(
                     &request_id,
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1085,7 +1100,7 @@ async fn request_id_middleware(
     if let Some((addr, _)) = peer {
         event.extra.insert("remote".into(), addr.to_string());
     }
-    let _ = state.audit.lock().await.append(event);
+    record_audit(&state, event).await;
 
     let mut resp = next.run(req).await;
     state.metrics.http_request(&metric_path, resp.status());
@@ -1183,7 +1198,7 @@ async fn issue_token(
             event.request_id = Some(ctx.request_id.clone());
             event.principal_id = Some(principal.id.clone());
             event.principal_type = Some(format!("{:?}", principal.principal_type));
-            let _ = state.audit.lock().await.append(event);
+            record_audit(&state, event).await;
             let body = json!({
                 "object": "token",
                 "access_token": token,
@@ -1322,7 +1337,7 @@ async fn issue_github_token(
             if let Some(ev_name) = principal.attributes.get("event_name") {
                 event.extra.insert("event_name".into(), ev_name.clone());
             }
-            let _ = state.audit.lock().await.append(event);
+            record_audit(&state, event).await;
             let out = json!({
                 "object": "token",
                 "access_token": token,
@@ -1445,7 +1460,7 @@ async fn explain_access(
     event
         .extra
         .insert("decision".into(), format!("{:?}", decision.kind));
-    let _ = state.audit.lock().await.append(event);
+    record_audit(&state, event).await;
 
     fn kind_str(k: &policy::DecisionKind) -> &'static str {
         use policy::DecisionKind::*;
@@ -1586,7 +1601,7 @@ pub(crate) async fn ensure_principal_active(
                 ev.principal_id = Some(ctx.principal.id.clone());
                 ev.decision = Some("deny".into());
                 ev.extra.insert("reason".into(), reason.clone());
-                let _ = state.audit.lock().await.append(ev);
+                record_audit(state, ev).await;
             }
         }
         return Err(api_error(
@@ -1719,7 +1734,7 @@ async fn check_inject_limit(state: &AppState, ctx: &RequestContext) -> Result<()
             event
                 .extra
                 .insert("scope".into(), "injects_per_hour".into());
-            let _ = state.audit.lock().await.append(event);
+            record_audit(state, event).await;
             Err(api_error(
                 &ctx.request_id,
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1819,7 +1834,7 @@ async fn inject(
                 .into(),
             );
         }
-        let _ = state.audit.lock().await.append(ev);
+        record_audit(&state, ev).await;
         if kind == Some(GrantKind::Breakglass) {
             webhooks::emit(
                 &state,
@@ -2062,6 +2077,25 @@ fn encode_value(bytes: &[u8]) -> serde_json::Value {
     }
 }
 
+/// Append a sealed audit event to the JSONL chain and fan it out to
+/// configured export sinks (issue #18). JSONL failure is logged loudly;
+/// the exporter path is best-effort on top of the durable record.
+pub(crate) async fn record_audit(state: &AppState, event: AuditEvent) {
+    let sealed = {
+        let mut log = state.audit.lock().await;
+        match log.append(event) {
+            Ok(ev) => Some(ev),
+            Err(e) => {
+                tracing::error!("audit log append failed: {e}");
+                None
+            }
+        }
+    };
+    if let (Some(ev), Some(exp)) = (sealed, &state.audit_exporter) {
+        exp.submit(ev);
+    }
+}
+
 /// Audit a data-plane decision — records the access, never the value.
 /// Policy denials also emit the opt-in `access.denied` webhook
 /// (API.md §4) for anomaly detection.
@@ -2091,7 +2125,7 @@ async fn audit_decision(
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());
     }
-    let _ = state.audit.lock().await.append(event);
+    record_audit(state, event).await;
 
     if decision.kind == policy::DecisionKind::Deny {
         webhooks::emit(

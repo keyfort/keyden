@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Audit export (issue #18): `KEYDEN_AUDIT_EXPORT` sinks — `stdout`,
+  `file:PATH[:max-bytes]` (rotating), `webhook:URL` (HMAC-signed
+  `audit.batch` posts). At-least-once delivery: bounded queues,
+  4-attempt backoff, `audit-dlq-*.jsonl` dead letters replayed on boot
+- ADR-0009: broker-to-backend identity & credential lifecycle
+  (per-connector auth model, credential refresh, rotation status)
 - Workspace: seven crates (`keyden-types`, `keyden-core`, `keyden-pki`,
   `keyden-connectors`, `keyden-cli`, `keyden-sdk`, `keyden-server`)
 - mTLS-first identity plane (ADR-0008): dev CA (`keyden ca init/issue`),

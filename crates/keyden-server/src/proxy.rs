@@ -391,7 +391,7 @@ pub async fn proxy(
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());
     }
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(&state, event).await;
     audit_decision(&state, &ctx, "secret.proxy", &secret_ref, &decision).await;
 
     // ---- Response envelope ----

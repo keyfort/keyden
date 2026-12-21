@@ -64,7 +64,7 @@ pub fn signature_header(secret: &str, timestamp: u64, body: &[u8]) -> String {
 
 /// Validate a webhook URL: http(s) only; plain http allowed solely
 /// for loopback (dev receivers). Returns the parsed URL.
-fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
     match url.scheme() {
         "https" => Ok(url),
@@ -167,7 +167,7 @@ async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) 
         "event_type".into(),
         body["type"].as_str().unwrap_or("").to_string(),
     );
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(state, event).await;
 }
 
 // ---------- Admin API ----------
@@ -271,7 +271,7 @@ pub async fn create_webhook(
     event.request_id = Some(ctx.request_id.clone());
     event.principal_id = Some(ctx.principal.id.clone());
     event.extra.insert("webhook_id".into(), id.clone());
-    let _ = state.audit.lock().await.append(event);
+    crate::record_audit(&state, event).await;
 
     // Verification challenge: fire a signed `webhook.test` event so
     // the receiver can confirm delivery + signature before go-live.

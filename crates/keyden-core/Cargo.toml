@@ -26,8 +26,10 @@ uuid.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 ipnet.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
 uuid.workspace = true
 keyden-pki = { path = "../keyden-pki" }
 rcgen.workspace = true

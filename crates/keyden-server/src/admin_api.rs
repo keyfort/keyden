@@ -374,7 +374,7 @@ pub async fn verify_audit(
             ev.request_id = Some(ctx.request_id.clone());
             ev.principal_id = Some(ctx.principal.id.clone());
             ev.extra.insert("events".into(), n.to_string());
-            let _ = state.audit.try_lock().map(|mut l| l.append(ev));
+            crate::record_audit(&state, ev).await;
             Ok(Json(json!({
                 "object": "audit_verification",
                 "valid": true,
@@ -471,7 +471,7 @@ pub async fn reload_policies(
     ev.extra.insert("files".into(), count.to_string());
     ev.extra
         .insert("warnings".into(), warnings.len().to_string());
-    let _ = state.audit.lock().await.append(ev);
+    crate::record_audit(&state, ev).await;
 
     Ok(Json(json!({
         "object": "policy_reload",
@@ -508,7 +508,7 @@ pub async fn lint_policy(
     ev.principal_id = Some(ctx.principal.id.clone());
     ev.extra.insert("policy".into(), name.clone());
     ev.extra.insert("errors".into(), errors.len().to_string());
-    let _ = state.audit.lock().await.append(ev);
+    crate::record_audit(&state, ev).await;
 
     Ok(Json(json!({
         "object": "policy_lint",
@@ -579,7 +579,7 @@ async fn set_disabled(
     ev.principal_id = Some(ctx.principal.id.clone());
     ev.extra.insert("target_principal".into(), id.to_string());
     ev.extra.insert("changed".into(), changed.to_string());
-    let _ = state.audit.lock().await.append(ev);
+    crate::record_audit(state, ev).await;
     Ok(Json(json!({
         "object": "principal_status",
         "id": id,
@@ -764,7 +764,7 @@ pub async fn breakglass(
         .insert("second_approver".into(), body.second_approver.clone());
     ev.extra
         .insert("justification".into(), body.justification.clone());
-    let _ = state.audit.lock().await.append(ev);
+    crate::record_audit(&state, ev).await;
 
     crate::webhooks::emit(
         &state,
@@ -993,7 +993,7 @@ pub async fn revoke(
         }
     }
 
-    let _ = state.audit.lock().await.append(ev);
+    crate::record_audit(&state, ev).await;
     crate::webhooks::emit(
         &state,
         "access.denied",

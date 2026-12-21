@@ -41,8 +41,10 @@ impl AuditLog {
         })
     }
 
-    /// Seal and append an event. Returns the event's chain hash.
-    pub fn append(&mut self, mut event: AuditEvent) -> Result<String, AuditLogError> {
+    /// Seal and append an event. Returns the sealed event (with
+    /// `prev_hash`/`hash` populated) so callers can export the exact
+    /// bytes that went into the chain.
+    pub fn append(&mut self, mut event: AuditEvent) -> Result<AuditEvent, AuditLogError> {
         event.prev_hash = self.last_hash.clone();
         let hash = event_hash(&event, self.last_hash.as_deref());
         event.hash = Some(hash.clone());
@@ -51,8 +53,8 @@ impl AuditLog {
         writeln!(self.file, "{}", line)
             .and_then(|()| self.file.sync_data())
             .map_err(|e| AuditLogError::Io(self.path.clone(), e))?;
-        self.last_hash = Some(hash.clone());
-        Ok(hash)
+        self.last_hash = Some(hash);
+        Ok(event)
     }
 
     pub fn path(&self) -> &Path {

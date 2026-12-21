@@ -76,6 +76,21 @@ impl AuditEvent {
     }
 }
 
+/// Current unix timestamp (seconds).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Current time as RFC 3339.
+pub fn rfc3339_now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Compute the chain hash for an event given the previous hash.
 pub fn event_hash(event: &AuditEvent, prev_hash: Option<&str>) -> String {
     // Hash canonical JSON of all fields except hash/prev_hash themselves,
