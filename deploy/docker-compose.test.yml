@@ -1,0 +1,105 @@
+# Integration-test stack for keyden (issue #11).
+#
+#   docker compose -f deploy/docker-compose.test.yml up -d --build
+#   ./scripts/itest.sh
+#   docker compose -f deploy/docker-compose.test.yml down -v
+#
+# Services:
+#   vault          — HashiCorp Vault dev server (in-memory, auto-unsealed)
+#   vault-init     — one-shot: enables KV v2, creates AppRole, seeds secrets
+#   keyden         — the broker under test (plaintext dev listener on
+#                    :18400; tests mint bearer tokens via /v1/token)
+#   fake-upstream  — echo server proving /v1/proxy credential injection
+#                    and acting as an SSRF target that must be denied
+
+services:
+  vault:
+    image: hashicorp/vault:1.18
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  vault-init:
+    image: hashicorp/vault:1.18
+    depends_on:
+      vault: {condition: service_healthy}
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: dev-root
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        vault secrets enable -path=secret kv-v2 || true
+        vault auth enable approle || true
+        vault write auth/approle/role/keyden \
+          token_policies=default token_ttl=1h token_max_ttl=4h \
+          secret_id_ttl=768h
+        SECRET_ID=$$(vault write -field=secret_id auth/approle/role/keyden/secret-id)
+        vault kv put secret/app/db password=pg-s3cr3t api_key=ak-test-123
+        vault kv put secret/app/stripe secret_key=sk_test_fake
+        printf '%s' "$$SECRET_ID" > /shared/approle-secret-id
+        echo "APPROLE_READY"
+    volumes:
+      - ./.test-state:/shared
+
+  keyden:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      vault-init: {condition: service_completed_successfully}
+    environment:
+      KEYDEN_BIND: 0.0.0.0
+      KEYDEN_PORT: "8400"
+      KEYDEN_DEV_MODE: "1"
+      KEYDEN_ADMIN_TOKEN: test-admin-token
+      KEYDEN_POLICY_DIR: /policies
+      KEYDEN_AUDIT_LOG: /data/audit.jsonl
+      KEYDEN_VAULT_ADDR: http://vault:8200
+      KEYDEN_VAULT_ROLE_ID: keyden
+      KEYDEN_STATIC_API_KEY: static-dev-value
+      KEYDEN_AUDIT_EXPORT: "stdout,file:/data/audit-export.jsonl"
+      RUST_LOG: info
+    entrypoint: ["/bin/sh", "-c"]
+    # Read the AppRole secret_id vault-init wrote, then exec the broker.
+    command:
+      - export KEYDEN_VAULT_SECRET_ID=$$(cat /shared/approle-secret-id) && exec keyden-server
+    ports: ["18400:8400"]
+    volumes:
+      - ../deploy/test-policies:/policies:ro
+      - keyden-data:/data
+      - ./.test-state:/shared:ro
+
+  fake-upstream:
+    image: python:3.12-alpine
+    command:
+      - -c
+      - |
+        import http.server, json
+        class H(http.server.BaseHTTPRequestHandler):
+            def _reply(self):
+                body = self.rfile.read(int(self.headers.get('content-length', 0)))
+                out = json.dumps({
+                    "path": self.path,
+                    "authorization": self.headers.get("authorization"),
+                    "x_api_key": self.headers.get("x-api-key"),
+                }).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            do_GET = do_POST = _reply
+            def log_message(self, *a): pass
+        http.server.HTTPServer(("0.0.0.0", 9000), H).serve_forever()
+    ports: ["19000:9000"]
+
+volumes:
+  keyden-data:

@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `file:PATH[:max-bytes]` (rotating), `webhook:URL` (HMAC-signed
   `audit.batch` posts). At-least-once delivery: bounded queues,
   4-attempt backoff, `audit-dlq-*.jsonl` dead letters replayed on boot
+- Integration test stack (issue #11): deploy/docker-compose.test.yml
+  (Vault dev + AppRole init + broker + fake upstream),
+  deploy/test-policies/, scripts/itest.sh covering availability,
+  real-Vault inject, policy isolation, proxy+SSRF, failure injection,
+  audit verify; docs/TESTING.md
 - Observability (issue #10): `KEYDEN_LOG_FORMAT=json` structured
   logs, per-request tracing span (method/path/status/elapsed_ms),
   Prometheus alert rules (deploy/prometheus/keyden-alerts.yaml),

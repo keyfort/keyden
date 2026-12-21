@@ -1,0 +1,41 @@
+# Policies for the docker-compose integration stack (issue #11).
+# Mounted read-only into the keyden container by
+# deploy/docker-compose.test.yml. NOT for production.
+policyVersion: 1
+name: integration-test
+
+rules:
+  - name: workload-static
+    effect: allow
+    when:
+      principal:
+        type: workload
+    access:
+      secrets: ["static/*"]
+      operations: ["read", "list"]
+      delivery: ["inject", "proxy"]
+      # fake-upstream:9000 = the compose echo service; :1 is a dead
+      # port used for failure-injection tests.
+      upstreams: ["fake-upstream:9000", "fake-upstream:1"]
+
+  - name: workload-vault-app
+    effect: allow
+    when:
+      principal:
+        type: workload
+    access:
+      secrets: ["vault/app/*", "vault/secret/data/app/*"]
+      operations: ["read", "list"]
+      delivery: ["inject"]
+
+  # Agents are second-class: reads allowed, but writes/rotation denied
+  # by default-deny (no matching rule).
+  - name: agent-read-only
+    effect: allow
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/*", "vault/app/*"]
+      operations: ["read"]
+      delivery: ["inject"]
