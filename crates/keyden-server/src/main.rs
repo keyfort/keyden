@@ -62,6 +62,9 @@ struct Config {
     github_audience: Option<String>,
     /// JWKS endpoint for verifying GitHub OIDC tokens.
     github_jwks_url: String,
+    /// Trusted generic OIDC issuers for `/v1/token/oidc` (K8s SA
+    /// tokens, SPIRE OIDC, corporate IdPs). Empty = endpoint disabled.
+    oidc_issuers: Vec<keyden_core::oidc::OidcIssuerConfig>,
     webhooks_file: PathBuf,
     disabled_file: PathBuf,
     revocations_file: PathBuf,
@@ -101,6 +104,15 @@ impl Config {
                 .ok()
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| keyden_core::github::GITHUB_OIDC_JWKS_URL.to_string()),
+            oidc_issuers: std::env::var("KEYDEN_OIDC_ISSUERS")
+                .ok()
+                .filter(|t| !t.is_empty())
+                .map(|raw| {
+                    serde_json::from_str::<Vec<keyden_core::oidc::OidcIssuerConfig>>(&raw)
+                        .map_err(|e| anyhow::anyhow!("KEYDEN_OIDC_ISSUERS is not valid JSON: {e}"))
+                })
+                .transpose()?
+                .unwrap_or_default(),
             webhooks_file: path("KEYDEN_WEBHOOKS_FILE")
                 .unwrap_or_else(|| PathBuf::from("webhooks.json")),
             disabled_file: path("KEYDEN_DISABLED_FILE")
@@ -134,6 +146,8 @@ struct AppState {
     proxy_client: reqwest::Client,
     /// Cached GitHub OIDC JWKS: (fetched_at, document).
     github_jwks: Mutex<Option<(SystemTime, serde_json::Value)>>,
+    /// Cached JWKS per generic OIDC issuer, keyed by jwks_url.
+    oidc_jwks: Mutex<HashMap<String, (SystemTime, serde_json::Value)>>,
     /// Registered webhook endpoints (API.md §4).
     webhooks: Mutex<keyden_core::webhooks::WebhookStore>,
     /// Disabled principal ids — the kill switch (API.md §3).
@@ -694,6 +708,7 @@ async fn main() -> anyhow::Result<()> {
         approvals: Mutex::new(approvals),
         proxy_client,
         github_jwks: Mutex::new(None),
+        oidc_jwks: Mutex::new(HashMap::new()),
         webhooks: Mutex::new(webhooks),
         disabled: Mutex::new(disabled),
         revocations: std::sync::Mutex::new(revocations),
@@ -709,6 +724,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/whoami", get(whoami))
         .route("/v1/token", axum::routing::post(issue_token))
         .route("/v1/token/github", axum::routing::post(issue_github_token))
+        .route("/v1/token/oidc", axum::routing::post(issue_oidc_token))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
@@ -952,11 +968,12 @@ async fn request_id_middleware(
         .get::<ConnectInfo<MtlsConnectInfo>>()
         .map(|c| (c.0.addr, c.0.principal.clone()));
 
-    // Unauthenticated bootstrap: GitHub Actions OIDC exchange. The
-    // caller has no keyden identity yet — the GitHub signature is the
-    // credential — so principal resolution is skipped and the request
-    // is rate-limited by source IP instead.
-    if req.uri().path() == "/v1/token/github" {
+    // Unauthenticated bootstrap: OIDC token exchanges (GitHub Actions,
+    // generic OIDC issuers). The caller has no keyden identity yet —
+    // the provider signature is the credential — so principal
+    // resolution is skipped and the request is rate-limited by source
+    // IP instead.
+    if req.uri().path() == "/v1/token/github" || req.uri().path() == "/v1/token/oidc" {
         let ip = peer
             .as_ref()
             .map(|(a, _)| a.ip())
@@ -979,7 +996,9 @@ async fn request_id_middleware(
             Err(retry_after) => {
                 let mut event = AuditEvent::new("rate_limit.exceeded");
                 event.request_id = Some(request_id.clone());
-                event.extra.insert("scope".into(), "github_oidc_ip".into());
+                event
+                    .extra
+                    .insert("scope".into(), "oidc_bootstrap_ip".into());
                 event.extra.insert("remote".into(), ip);
                 record_audit(&state, event).await;
                 let mut resp = api_error(
@@ -1337,6 +1356,159 @@ async fn issue_github_token(
             if let Some(ev_name) = principal.attributes.get("event_name") {
                 event.extra.insert("event_name".into(), ev_name.clone());
             }
+            record_audit(&state, event).await;
+            let out = json!({
+                "object": "token",
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": 900,
+                "principal": {
+                    "id": principal.id,
+                    "type": format!("{:?}", principal.principal_type),
+                    "attributes": principal.attributes,
+                },
+            });
+            if let Some(key) = idem_key {
+                state
+                    .idempotency
+                    .lock()
+                    .await
+                    .insert(&principal.id, key, 200, out.clone());
+            }
+            Ok(Json(out).into_response())
+        }
+        Err(e) => Err(api_error(
+            &request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            e.to_string(),
+        )),
+    }
+}
+
+// ---------- Generic OIDC exchange (K8s SA tokens, issue #3) ----------
+
+/// Fetch (and cache per jwks_url) an OIDC issuer's JWKS document.
+async fn oidc_jwks(
+    state: &Arc<AppState>,
+    jwks_url: &str,
+    request_id: &str,
+) -> Result<serde_json::Value, ApiError> {
+    if let Some((at, jwks)) = state.oidc_jwks.lock().await.get(jwks_url) {
+        if at.elapsed().is_ok_and(|e| e < GITHUB_JWKS_TTL) {
+            return Ok(jwks.clone());
+        }
+    }
+    let upstream_err = |e: &dyn std::fmt::Display| {
+        tracing::warn!(error = %e, jwks_url, "oidc jwks fetch failed");
+        api_error(
+            request_id,
+            StatusCode::BAD_GATEWAY,
+            "UPSTREAM_ERROR",
+            "cannot reach OIDC issuer JWKS",
+        )
+    };
+    let resp = state
+        .proxy_client
+        .get(jwks_url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| upstream_err(&e))?;
+    let jwks: serde_json::Value = resp.json().await.map_err(|e| {
+        tracing::warn!(error = %e, jwks_url, "oidc jwks parse failed");
+        api_error(
+            request_id,
+            StatusCode::BAD_GATEWAY,
+            "UPSTREAM_ERROR",
+            "invalid JWKS response from OIDC issuer",
+        )
+    })?;
+    state
+        .oidc_jwks
+        .lock()
+        .await
+        .insert(jwks_url.to_string(), (SystemTime::now(), jwks.clone()));
+    Ok(jwks)
+}
+
+#[derive(Deserialize)]
+struct OidcTokenRequest {
+    /// The OIDC JWT — e.g. a K8s projected ServiceAccount token.
+    token: String,
+}
+
+/// POST /v1/token/oidc — exchange a JWT from a configured OIDC issuer
+/// for a keyden principal token. Unauthenticated bootstrap like
+/// `/v1/token/github`: the issuer's signature is the credential, and
+/// the endpoint is rate-limited by source IP in middleware.
+///
+/// Configure trusted issuers with `KEYDEN_OIDC_ISSUERS`:
+/// `[{"issuer":"https://oidc.eks...","jwks_url":"https://.../keys.json","audiences":["keyden"]}]`
+async fn issue_oidc_token(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(request_id): axum::extract::Extension<String>,
+    headers: HeaderMap,
+    Json(body): Json<OidcTokenRequest>,
+) -> Result<Response, ApiError> {
+    if state.config.oidc_issuers.is_empty() {
+        return Err(api_error(
+            &request_id,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "no OIDC issuers configured (KEYDEN_OIDC_ISSUERS)",
+        ));
+    }
+    let iss = keyden_core::oidc::unverified_issuer(&body.token).ok_or_else(|| {
+        api_error(
+            &request_id,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+            "token is not a decodable JWT",
+        )
+    })?;
+    let issuer = state
+        .config
+        .oidc_issuers
+        .iter()
+        .find(|i| i.issuer == iss)
+        .ok_or_else(|| {
+            api_error(
+                &request_id,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHENTICATED",
+                format!("oidc issuer '{iss}' is not trusted"),
+            )
+        })?;
+    let jwks = oidc_jwks(&state, &issuer.jwks_url, &request_id).await?;
+    let claims = keyden_core::oidc::verify_oidc_token(&body.token, &jwks, issuer).map_err(|e| {
+        let code = match e {
+            keyden_core::oidc::OidcError::Expired => "TOKEN_EXPIRED",
+            _ => "UNAUTHENTICATED",
+        };
+        api_error(&request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
+    })?;
+    let principal = keyden_core::oidc::principal_from_oidc_claims(issuer, &claims);
+
+    let idem_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 255);
+    if let Some(key) = idem_key {
+        if let Some(stored) = state.idempotency.lock().await.get(&principal.id, key) {
+            return Ok(replayed_response(&stored));
+        }
+    }
+
+    match state.tokens.issue(&principal) {
+        Ok(token) => {
+            state.metrics.inc("keyden_tokens_issued_total", &[]);
+            let mut event = AuditEvent::new("token.issue");
+            event.request_id = Some(request_id.clone());
+            event.principal_id = Some(principal.id.clone());
+            event.principal_type = Some(format!("{:?}", principal.principal_type));
+            event.extra.insert("auth_method".into(), "oidc".into());
+            event.extra.insert("issuer".into(), issuer.issuer.clone());
             record_audit(&state, event).await;
             let out = json!({
                 "object": "token",

@@ -4,6 +4,7 @@ pub mod audit_log;
 pub mod audit_sink;
 pub mod github;
 pub mod identity;
+pub mod oidc;
 pub mod policy;
 pub mod token;
 pub mod webhooks;

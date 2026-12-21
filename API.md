@@ -124,6 +124,44 @@ Response `200`:
   the workflow's `audience:` input. Unset accepts any audience (dev).
 - CLI: `keyden auth github` performs the whole exchange inside a job.
 
+### 2.1b Generic OIDC exchange (Kubernetes SA tokens)
+
+Workloads that can mint an OIDC JWT — Kubernetes projected
+ServiceAccount tokens, SPIRE OIDC, corporate IdPs — exchange it for a
+keyden principal token. Same unauthenticated-bootstrap + per-IP rate
+limit model as §2.1a.
+
+```
+POST /v1/token/oidc
+```
+
+Request:
+
+```json
+{ "token": "eyJhbGciOiJSUzI1NiIs..." }
+```
+
+Configure trusted issuers at startup:
+
+```
+KEYDEN_OIDC_ISSUERS='[{"issuer":"https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE",
+  "jwks_url":"https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE/keys",
+  "audiences":["keyden"]}]'
+```
+
+- The token's `iss` must exactly match a configured issuer; `aud` must
+  contain one of its `audiences` (empty list accepts any — dev only).
+  JWKS documents are cached per `jwks_url` for 1h.
+- K8s ServiceAccount tokens (`sub = "system:serviceaccount:<ns>:<sa>"`)
+  map to principal `k8s:<ns>/<sa>` — identical shape to SPIFFE-derived
+  identities, so policies treat both the same. The structured
+  `kubernetes.io` claim contributes `namespace`, `service_account`,
+  and `pod` attributes when present.
+- Non-K8s subjects become `oidc:<issuer-host>:<sub>` with `subject`
+  and `issuer` attributes.
+- Errors: `UNAUTHENTICATED` (bad signature/untrusted issuer/audience),
+  `TOKEN_EXPIRED`.
+
 ### 2.2 Inject
 
 Fetch a secret and return it to the caller (Mode A). The caller decides what to do with it — set env before `exec`, write a file, use in-process.
