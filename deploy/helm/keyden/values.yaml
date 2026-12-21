@@ -1,0 +1,78 @@
+# Default values for keyden. See README "Production checklist" for the
+# env vars that matter (TLS, signing key, admin token).
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/keyfort/keyden
+  tag: ""          # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+# Container env — rendered verbatim into the Deployment.
+env:
+  KEYDEN_PORT: "8400"
+  KEYDEN_BIND: "0.0.0.0"
+  KEYDEN_POLICY_DIR: /etc/keyden/policies
+  KEYDEN_AUDIT_LOG: /var/lib/keyden/audit.jsonl
+  KEYDEN_APPROVALS_FILE: /var/lib/keyden/approvals.json
+  KEYDEN_WEBHOOKS_FILE: /var/lib/keyden/webhooks.json
+  KEYDEN_DISABLED_FILE: /var/lib/keyden/disabled.json
+  KEYDEN_REVOCATIONS_FILE: /var/lib/keyden/revocations.json
+  # Production requires all of these — set via `env` overrides or a
+  # Secret-backed envFrom (see templates/deployment.yaml).
+  KEYDEN_TLS_CERT: /etc/keyden/tls/tls.crt
+  KEYDEN_TLS_KEY: /etc/keyden/tls/tls.key
+  KEYDEN_TLS_CLIENT_CA: /etc/keyden/tls/ca.crt
+  KEYDEN_SIGNING_KEY: /etc/keyden/signing-key.pem
+  KEYDEN_ADMIN_TOKEN: ""
+
+# Extra env from Secrets/ConfigMaps.
+envFrom: []
+#  - secretRef:
+#      name: keyden-secrets
+
+service:
+  type: ClusterIP
+  port: 8400
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+persistence:
+  enabled: true
+  # Audit + approval + webhook + revocation state.
+  size: 1Gi
+  storageClass: ""
+
+# Policy YAML — mount via policies.files or an existing Secret/CM.
+policies:
+  files: {}
+  #  example.yaml: |
+  #    policyVersion: 1
+  #    name: prod
+  #    rules: [...]
+  existingSecret: ""
+
+tls:
+  # Mount server cert/key + client CA for mTLS (ADR-0008).
+  existingSecret: ""
+
+signingKey:
+  # Ed25519 PKCS8 PEM — REQUIRED in production (ephemeral keys
+  # invalidate all tokens on restart).
+  existingSecret: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]

@@ -1,0 +1,13 @@
+{{- if .Values.policies.files }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "keyden.fullname" . }}-policies
+  labels:
+    {{- include "keyden.labels" . | nindent 4 }}
+data:
+  {{- range $name, $content := .Values.policies.files }}
+  {{ $name }}: |
+{{ $content | indent 4 }}
+  {{- end }}
+{{- end }}

@@ -289,6 +289,78 @@ pub async fn list_audit(
     })))
 }
 
+/// GET /admin/v1/agents — principals observed in the audit log.
+/// There is no enrollment registry in v1: identities are
+/// cert/GitHub-derived, so "registered" means "seen by the broker".
+/// Cursor-paginated by principal id; `starting_after` is the last id
+/// of the previous page.
+pub async fn list_agents(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, &ctx.request_id)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+
+    #[derive(Default)]
+    struct Seen {
+        principal_type: Option<String>,
+        first_seen: Option<String>,
+        last_seen: Option<String>,
+        requests: u64,
+    }
+    let text = std::fs::read_to_string(&state.config.audit_log).unwrap_or_default();
+    let mut agents: std::collections::BTreeMap<String, Seen> = Default::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(ev) = serde_json::from_str::<AuditEvent>(line) else {
+            continue;
+        };
+        let Some(id) = ev.principal_id else { continue };
+        let s = agents.entry(id).or_default();
+        if s.principal_type.is_none() {
+            s.principal_type = ev.principal_type.clone();
+        }
+        if s.first_seen.is_none() || ev.ts < *s.first_seen.as_ref().unwrap() {
+            s.first_seen = Some(ev.ts.clone());
+        }
+        if s.last_seen.is_none() || ev.ts > *s.last_seen.as_ref().unwrap() {
+            s.last_seen = Some(ev.ts.clone());
+        }
+        s.requests += 1;
+    }
+
+    let mut ids: Vec<String> = agents.keys().cloned().collect();
+    if let Some(after) = &q.starting_after {
+        ids.retain(|id| id > after);
+    }
+    let has_more = ids.len() > limit;
+    let page: Vec<String> = ids.into_iter().take(limit).collect();
+    let next_cursor = if has_more { page.last().cloned() } else { None };
+
+    let data: Vec<Value> = page
+        .iter()
+        .map(|id| {
+            let s = &agents[id];
+            json!({
+                "object": "agent",
+                "id": id,
+                "type": s.principal_type,
+                "first_seen": s.first_seen,
+                "last_seen": s.last_seen,
+                "requests": s.requests,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    })))
+}
+
 /// GET /admin/v1/audit/verify — hash-chain integrity check.
 pub async fn verify_audit(
     State(state): State<Arc<AppState>>,

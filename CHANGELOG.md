@@ -100,6 +100,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the bearer token dies on next request; `secret_ref` → quarantined
   for all principals including grant holders. Revocations persist
   (0600) in `KEYDEN_REVOCATIONS_FILE`
+- `GET /admin/v1/agents` — principals observed in the audit log
+  (id, type, first/last seen, request count), cursor-paginated.
+  v1 has no enrollment registry; identities are cert/GitHub-derived
+- `GET /metrics` — real Prometheus exposition: HTTP request counters
+  by path+status class, secret-access decisions by op+outcome,
+  proxy latency histogram, token-issuance and webhook-delivery
+  counters, pending-approvals gauge
+- Packaging: multi-stage `Dockerfile` (rust build → debian-slim,
+  non-root uid 10001, state volume) + `deploy/helm/keyden` chart
+  (Deployment/Service/PVC/ConfigMap policies, mTLS + signing-key
+  secret mounts, probes, restricted pod security)
 - CLI admin commands: `keyden explain`, `keyden breakglass`,
   `keyden revoke`, `keyden principal disable|enable|disabled`,
   `keyden audit query`
