@@ -37,14 +37,14 @@ const BACKOFF: [Duration; 3] = [
 const DEFAULT_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Parsed `KEYDEN_AUDIT_EXPORT` value.
-pub fn sinks_from_env() -> Vec<Box<dyn AuditSink>> {
+pub fn sinks_from_env(egress_policy: crate::egress::EgressPolicy) -> Vec<Box<dyn AuditSink>> {
     let Ok(spec) = std::env::var("KEYDEN_AUDIT_EXPORT") else {
         return Vec::new();
     };
     spec.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter_map(|spec| match sink_from_spec(spec) {
+        .filter_map(|spec| match sink_from_spec(spec, egress_policy) {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::warn!("ignoring audit export spec {spec:?}: {e}");
@@ -54,7 +54,10 @@ pub fn sinks_from_env() -> Vec<Box<dyn AuditSink>> {
         .collect()
 }
 
-fn sink_from_spec(spec: &str) -> Result<Box<dyn AuditSink>, String> {
+fn sink_from_spec(
+    spec: &str,
+    egress_policy: crate::egress::EgressPolicy,
+) -> Result<Box<dyn AuditSink>, String> {
     if spec == "stdout" {
         return Ok(Box::new(StdoutSink));
     }
@@ -68,7 +71,7 @@ fn sink_from_spec(spec: &str) -> Result<Box<dyn AuditSink>, String> {
         return Ok(Box::new(RotatingFileSink::new(PathBuf::from(path), max)));
     }
     if let Some(url) = spec.strip_prefix("webhook:") {
-        return Ok(Box::new(WebhookSink::from_env(url)?));
+        return Ok(Box::new(WebhookSink::from_env(url, egress_policy)?));
     }
     Err("unknown sink spec (want stdout|file:PATH|webhook:URL)".to_string())
 }
@@ -82,21 +85,21 @@ struct WebhookSink {
 }
 
 impl WebhookSink {
-    fn from_env(url: &str) -> Result<Self, String> {
-        let url = validate_url(url)?;
+    fn from_env(url: &str, egress_policy: crate::egress::EgressPolicy) -> Result<Self, String> {
+        let url = validate_url(url, egress_policy)?;
         let secret = std::env::var("KEYDEN_AUDIT_WEBHOOK_SECRET")
             .map_err(|_| "webhook audit sink requires KEYDEN_AUDIT_WEBHOOK_SECRET".to_string())?;
         if secret.is_empty() {
             return Err("KEYDEN_AUDIT_WEBHOOK_SECRET must not be empty".into());
         }
+        let client =
+            crate::egress::build_upstream_client(egress_policy, Duration::from_secs(10), None)
+                .map_err(|e| e.to_string())?;
         Ok(Self {
             name: format!("webhook:{}", url.host_str().unwrap_or("")),
             url: url.to_string(),
             secret,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|e| e.to_string())?,
+            client,
         })
     }
 }

@@ -45,15 +45,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SIGNATURE_MAX_AGE_SECS: u64 = 300;
 const SLACK_API: &str = "https://slack.com/api/chat.postMessage";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct MappedUser {
     id: String,
     #[serde(default)]
     roles: Vec<String>,
 }
 
-#[derive(Debug, Default)]
-struct SlackConfig {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SlackConfig {
     signing_secret: String,
     bot_token: String,
     channel: String,
@@ -61,10 +61,16 @@ struct SlackConfig {
 }
 
 impl SlackConfig {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         let user_map = std::env::var("KEYDEN_SLACK_USER_MAP")
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| match serde_json::from_str(&s) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!("ignoring invalid KEYDEN_SLACK_USER_MAP JSON: {e}");
+                    None
+                }
+            })
             .unwrap_or_default();
         Self {
             signing_secret: std::env::var("KEYDEN_SLACK_SIGNING_SECRET").unwrap_or_default(),
@@ -83,6 +89,24 @@ impl SlackConfig {
     fn can_notify(&self) -> bool {
         self.enabled() && !self.bot_token.is_empty() && !self.channel.is_empty()
     }
+}
+
+/// Defense-in-depth validation on Slack's `response_url`: must be
+/// `https://hooks.slack.com/...` (or a `*.slack.com` HTTPS endpoint),
+/// preventing any crafted payload from turning interaction callbacks
+/// into an outbound request to an arbitrary host.
+fn is_valid_slack_response_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("hooks.slack.com")
+        || host.to_ascii_lowercase().ends_with(".slack.com")
 }
 
 fn unix_now() -> u64 {
@@ -163,8 +187,8 @@ fn percent_decode(s: &str) -> String {
 /// Fire-and-forget: post an approve/deny card to the configured
 /// channel. Called from `webhooks::emit` for `approval.requested`
 /// events; silently no-ops when Slack isn't configured.
-pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
-    let cfg = SlackConfig::from_env();
+pub fn notify_approval(state: &Arc<AppState>, data: &Value) {
+    let cfg = &state.config.slack;
     if !cfg.can_notify() {
         return;
     }
@@ -172,6 +196,9 @@ pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
     if approval_id.is_empty() {
         return;
     }
+    let bot_token = cfg.bot_token.clone();
+    let channel = cfg.channel.clone();
+    let client = state.proxy_client.clone();
     // Extract owned fields — the spawned task outlives `data`.
     // `bound_request` is only present for exact_request approvals;
     // secret-scoped approvals fall back to the justification text.
@@ -204,16 +231,21 @@ pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
             format!("`{} {}`", method, path)
         };
         let text = format!("Approval required: {} — {}", request_line, secret_ref);
+        let service_line = if service.is_empty() {
+            String::new()
+        } else {
+            format!("\n*Service:* `{service}`")
+        };
         let blocks = json!([
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": format!(
-                        "*Approval required*\n*Request:* {}\n*Secret:* `{}`\n*Service:* `{}`\n*Requester:* `{}`\n*Expires:* {}",
+                        "*Approval required*\n*Request:* {}\n*Secret:* `{}`{}\n*Requester:* `{}`\n*Expires:* {}",
                         request_line,
                         secret_ref,
-                        service,
+                        service_line,
                         requester,
                         expires_at,
                     )
@@ -239,12 +271,11 @@ pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
                 ]
             }
         ]);
-        let client = reqwest::Client::new();
         let resp = client
             .post(SLACK_API)
-            .bearer_auth(&cfg.bot_token)
+            .bearer_auth(&bot_token)
             .json(&json!({
-                "channel": cfg.channel,
+                "channel": channel,
                 "text": text,
                 "blocks": blocks,
             }))
@@ -317,7 +348,7 @@ pub async fn handle_interactions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let cfg = SlackConfig::from_env();
+    let cfg = &state.config.slack;
     if !cfg.enabled() {
         return Err(api_error(
             "slack-not-configured",
@@ -377,7 +408,7 @@ pub async fn handle_interactions(
         return Ok(Json(json!({ "ok": true })));
     };
 
-    let principal = slack_principal(&cfg, &payload.user.id);
+    let principal = slack_principal(cfg, &payload.user.id);
     let ctx = keyden_types::RequestContext {
         request_id: format!("slack-{}", uuid::Uuid::now_v7()),
         principal,
@@ -400,33 +431,76 @@ pub async fn handle_interactions(
     )
     .await;
 
-    // Best-effort: update the original card via response_url.
+    // Best-effort: update the original card via response_url (strictly
+    // validated to Slack's HTTPS hooks domain).
+    // Only replace the original card once the approval reaches a terminal
+    // state — errors are returned ephemerally and partial M-of-N votes
+    // leave the Approve/Deny buttons intact for remaining approvers.
     if let Some(url) = payload.response_url {
-        let text = match &result {
-            Ok(_) => format!("✅ Approval {} recorded for `{approval_id}`", decision_str),
-            Err(e) => format!(
-                "⚠️ Could not record decision for `{approval_id}`: {}",
-                e.message
-            ),
-        };
-        let state2 = Arc::clone(&state);
-        tokio::spawn(async move {
-            let _ = state2
-                .proxy_client
-                .post(&url)
-                .json(&json!({
-                    "replace_original": true,
-                    "text": text,
-                }))
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-                .await;
-        });
+        if is_valid_slack_response_url(&url) {
+            let reply_body = slack_callback_payload(&approval_id, decision_str, &result);
+            let state2 = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = state2
+                    .proxy_client
+                    .post(&url)
+                    .json(&reply_body)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await;
+            });
+        } else {
+            tracing::warn!(url = %url, "ignoring non-Slack response_url in interaction payload");
+        }
     }
 
     // Slack requires 200 even on decision errors (else it retries and
     // the approver sees "dispatch_failed").
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Build the Slack `response_url` callback payload for an approval click.
+///
+/// - **Decision error** (unauthorized user, self-approval, expired):
+///   reply ephemerally with `replace_original: false` so the interactive
+///   card stays intact for real approvers.
+/// - **Partial M-of-N quorum** (`status == "pending"`): post an
+///   in-channel progress note with `replace_original: false` so
+///   remaining approvers still have the Approve/Deny buttons.
+/// - **Terminal decision** (`approved` / `denied`): replace the original
+///   card so the buttons disappear once finalized.
+fn slack_callback_payload(
+    approval_id: &str,
+    decision_str: &str,
+    result: &Result<Json<Value>, ApiError>,
+) -> Value {
+    match result {
+        Ok(Json(v)) if v.get("status").and_then(|s| s.as_str()) == Some("pending") => json!({
+            "replace_original": false,
+            "response_type": "in_channel",
+            "text": format!(
+                "✅ Vote ({decision_str}) recorded for `{approval_id}` — awaiting remaining quorum."
+            ),
+        }),
+        Ok(Json(v)) => {
+            let final_status = v
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or(decision_str);
+            json!({
+                "replace_original": true,
+                "text": format!("✅ Approval {final_status} for `{approval_id}`"),
+            })
+        }
+        Err(e) => json!({
+            "replace_original": false,
+            "response_type": "ephemeral",
+            "text": format!(
+                "⚠️ Could not record decision for `{approval_id}`: {}",
+                e.message
+            ),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +556,48 @@ mod tests {
         assert_eq!(p.attributes["roles"], "finance");
         let unmapped = slack_principal(&cfg, "U999");
         assert_eq!(unmapped.id, "slack:U999");
+    }
+
+    #[test]
+    fn response_url_validation_rejects_non_slack_hosts() {
+        assert!(is_valid_slack_response_url(
+            "https://hooks.slack.com/actions/T000/123/abc"
+        ));
+        assert!(!is_valid_slack_response_url(
+            "http://hooks.slack.com/actions/T000/123/abc"
+        ));
+        assert!(!is_valid_slack_response_url(
+            "https://hooks.slack.com.evil.example/actions"
+        ));
+        assert!(!is_valid_slack_response_url(
+            "https://169.254.169.254/latest/meta-data"
+        ));
+    }
+
+    #[test]
+    fn callback_payload_preserves_buttons_on_error_and_partial_quorum() {
+        // Decision error must be ephemeral and MUST NOT destroy the card.
+        let err: Result<Json<Value>, ApiError> = Err(api_error(
+            "req-1",
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            "not an approver",
+        ));
+        let p_err = slack_callback_payload("apr_1", "approved", &err);
+        assert_eq!(p_err["replace_original"], false);
+        assert_eq!(p_err["response_type"], "ephemeral");
+
+        // Partial M-of-N quorum must keep buttons alive for remaining approvers.
+        let partial: Result<Json<Value>, ApiError> =
+            Ok(Json(json!({ "id": "apr_1", "status": "pending" })));
+        let p_partial = slack_callback_payload("apr_1", "approved", &partial);
+        assert_eq!(p_partial["replace_original"], false);
+        assert_eq!(p_partial["response_type"], "in_channel");
+
+        // Terminal decision replaces the card to remove stale buttons.
+        let done: Result<Json<Value>, ApiError> =
+            Ok(Json(json!({ "id": "apr_1", "status": "approved" })));
+        let p_done = slack_callback_payload("apr_1", "approved", &done);
+        assert_eq!(p_done["replace_original"], true);
     }
 }

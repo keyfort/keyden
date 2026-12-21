@@ -6,5 +6,6 @@ pub mod github;
 pub mod identity;
 pub mod oidc;
 pub mod policy;
+pub mod rbac;
 pub mod token;
 pub mod webhooks;

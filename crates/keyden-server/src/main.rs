@@ -8,6 +8,7 @@
 mod admin_api;
 mod approvals_api;
 mod audit_export;
+mod egress;
 mod proxy;
 mod receipt;
 mod rotator;
@@ -62,6 +63,10 @@ struct Config {
     tls_client_ca: Option<PathBuf>,
     approvals_file: PathBuf,
     admin_token: Option<String>,
+    /// Optional YAML/JSON per-operator RBAC policy for `/admin/v1/*`
+    /// (`KEYDEN_ADMIN_RBAC_FILE`). Authorizes verified mTLS or OIDC
+    /// Bearer principals with least-privilege roles/permissions.
+    admin_rbac_file: Option<PathBuf>,
     /// Expected `aud` on GitHub Actions OIDC tokens (the workflow's
     /// `audience:` input). Unset = accept any audience (dev only).
     github_audience: Option<String>,
@@ -76,6 +81,15 @@ struct Config {
     /// Optional YAML registry of service aliases for `/p/{service}/*`
     /// (`KEYDEN_SERVICES_FILE`).
     services_file: Option<PathBuf>,
+    /// Upstream read/proxy timeout (`KEYDEN_PROXY_TIMEOUT_SECS`, default 30s).
+    /// Parsed once at startup instead of re-reading env per request.
+    proxy_timeout: Duration,
+    /// Opt-in to allow RFC1918 / loopback upstream egress (`KEYDEN_ALLOW_PRIVATE_EGRESS=1`).
+    /// Cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`, etc.) remains
+    /// unconditionally blocked regardless of this flag.
+    allow_private_egress: bool,
+    /// Slack chatops approval configuration (parsed once at startup).
+    slack: slack::SlackConfig,
 }
 
 impl Config {
@@ -92,6 +106,20 @@ impl Config {
         let bind: SocketAddr = format!("{host}:{port}")
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid KEYDEN_BIND/PORT: {e}"))?;
+        let proxy_timeout_secs: u64 = std::env::var("KEYDEN_PROXY_TIMEOUT_SECS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                    anyhow::anyhow!("KEYDEN_PROXY_TIMEOUT_SECS '{s}' must be a positive integer")
+                })
+            })
+            .transpose()?
+            .unwrap_or(egress::DEFAULT_PROXY_TIMEOUT_SECS);
+        let allow_private_egress = std::env::var("KEYDEN_ALLOW_PRIVATE_EGRESS")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let path = |k: &str| std::env::var(k).ok().map(PathBuf::from);
         Ok(Self {
             bind,
@@ -105,6 +133,7 @@ impl Config {
             admin_token: std::env::var("KEYDEN_ADMIN_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
+            admin_rbac_file: path("KEYDEN_ADMIN_RBAC_FILE").filter(|p| !p.as_os_str().is_empty()),
             github_audience: std::env::var("KEYDEN_GITHUB_AUDIENCE")
                 .ok()
                 .filter(|t| !t.is_empty()),
@@ -128,11 +157,18 @@ impl Config {
             revocations_file: path("KEYDEN_REVOCATIONS_FILE")
                 .unwrap_or_else(|| PathBuf::from("revocations.json")),
             services_file: path("KEYDEN_SERVICES_FILE").filter(|p| !p.as_os_str().is_empty()),
+            proxy_timeout: Duration::from_secs(proxy_timeout_secs),
+            allow_private_egress,
+            slack: slack::SlackConfig::from_env(),
         })
     }
 
     fn tls_enabled(&self) -> bool {
         self.tls_cert.is_some() || self.tls_key.is_some() || self.tls_client_ca.is_some()
+    }
+
+    fn egress_policy(&self) -> egress::EgressPolicy {
+        egress::EgressPolicy::from_allow_private(self.allow_private_egress)
     }
 }
 
@@ -166,6 +202,8 @@ struct AppState {
     revocations: std::sync::Mutex<admin_api::Revocations>,
     /// Service alias registry for `/p/{service}/*`.
     services: std::sync::RwLock<services::ServiceRegistry>,
+    /// Hot-reloadable per-operator RBAC policy for `/admin/v1/*`.
+    admin_rbac: std::sync::RwLock<keyden_core::rbac::AdminRbacPolicy>,
     /// Broadcast wakeup for `/p/{service}/*` live-approval waiters
     /// whenever an approval is decided, a principal is disabled, or a
     /// target is revoked.
@@ -185,8 +223,8 @@ const MAX_CONCURRENT_APPROVAL_WAITS: usize = 64;
 const REQUESTS_PER_MINUTE: u32 = 600;
 /// Secret fetches per principal per hour.
 const INJECTS_PER_HOUR: u32 = 1000;
-/// Hard cap on tracked limiter keys; cleared wholesale when hit
-/// (pre-alpha: a full clear is safer than unbounded growth).
+/// Hard cap on tracked limiter keys; evicts expired or soonest-expiring
+/// entries rather than wiping active quotas wholesale.
 const RATE_LIMITER_MAX_KEYS: usize = 10_000;
 
 struct RateEntry {
@@ -196,21 +234,65 @@ struct RateEntry {
 }
 
 /// Fixed-window per-key rate limiter. Keys are caller-chosen strings
-/// (`req:<principal>`, `inj:<principal>`) so different limits share
-/// one map without cross-talk.
-#[derive(Default)]
+/// (`req:<principal>`, `inj:<principal>`, `actq:...`) so different
+/// limits share one bounded map without cross-talk.
 struct RateLimiter {
     entries: HashMap<String, RateEntry>,
+    max_keys: usize,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::with_capacity(RATE_LIMITER_MAX_KEYS)
+    }
 }
 
 impl RateLimiter {
+    fn with_capacity(max_keys: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_keys: max_keys.max(1),
+        }
+    }
+
+    /// Non-mutating check: returns `Err(retry_after_secs)` if `key` has
+    /// already reached `limit` within its active window, or `Ok(())`
+    /// otherwise. Used before opening live approvals so throttled
+    /// principals never spam human approvers or burn single-use grants.
+    fn check(&self, key: &str, limit: u32) -> Result<(), u64> {
+        let now = SystemTime::now();
+        let Some(entry) = self.entries.get(key) else {
+            return Ok(());
+        };
+        if now >= entry.reset_at || entry.count < limit {
+            return Ok(());
+        }
+        Err(entry
+            .reset_at
+            .duration_since(now)
+            .map(|d| d.as_secs().max(1))
+            .unwrap_or(1))
+    }
+
     /// Record a hit. `Ok((remaining, reset_unix))` when allowed,
     /// `Err(retry_after_secs)` when the window is exhausted.
     fn hit(&mut self, key: &str, limit: u32, window: Duration) -> Result<(u32, u64), u64> {
         let now = SystemTime::now();
-        self.entries.retain(|_, e| e.reset_at > now);
-        if self.entries.len() >= RATE_LIMITER_MAX_KEYS {
-            self.entries.clear();
+        if !self.entries.contains_key(key) && self.entries.len() >= self.max_keys {
+            // Reclaim expired windows first; only if still full, evict
+            // the single soonest-expiring entry (never wipe all active
+            // quotas across the broker).
+            self.entries.retain(|_, e| e.reset_at > now);
+            if self.entries.len() >= self.max_keys {
+                if let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.reset_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&victim);
+                }
+            }
         }
         let entry = self.entries.entry(key.to_string()).or_insert(RateEntry {
             count: 0,
@@ -219,7 +301,8 @@ impl RateLimiter {
         });
         if now >= entry.reset_at {
             entry.count = 0;
-            entry.reset_at = now + entry.window;
+            entry.window = window;
+            entry.reset_at = now + window;
         }
         if entry.count >= limit {
             return Err(entry
@@ -237,6 +320,19 @@ impl RateLimiter {
             .unwrap_or(0);
         Ok((remaining, reset))
     }
+}
+
+/// Rule-scoped rate-limiter key for `access.action_quotas`. Including
+/// the governing policy file + rule name prevents two independent rules
+/// using a wildcard pattern (e.g. `"* *"`) from colliding.
+pub(crate) fn action_quota_key(
+    principal_id: &str,
+    decision: &policy::Decision,
+    q: &policy::ActionQuota,
+) -> String {
+    let file = decision.policy_file.as_deref().unwrap_or("_");
+    let rule = decision.matched_rule.as_deref().unwrap_or("_");
+    format!("actq:{principal_id}:{file}:{rule}:{}", q.pattern)
 }
 
 // ---------- Metrics (GET /metrics, Prometheus text) ----------
@@ -722,7 +818,7 @@ async fn main() -> anyhow::Result<()> {
     })?;
     tracing::info!("audit log: {}", config.audit_log.display());
     let audit_exporter = audit_export::AuditExporter::start(
-        audit_export::sinks_from_env(),
+        audit_export::sinks_from_env(config.egress_policy()),
         config
             .audit_log
             .parent()
@@ -754,8 +850,12 @@ async fn main() -> anyhow::Result<()> {
     let revocations = admin_api::Revocations::load(&config.revocations_file)
         .map_err(|e| anyhow::anyhow!("cannot load revocations: {e}"))?;
     tracing::info!("revocations: {}", config.revocations_file.display());
-    let services = services::ServiceRegistry::load(config.services_file.as_deref())
-        .map_err(|e| anyhow::anyhow!("cannot load services registry: {e}"))?;
+    let services = services::ServiceRegistry::load(
+        config.services_file.as_deref(),
+        config.egress_policy(),
+        config.proxy_timeout,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot load services registry: {e}"))?;
     if !services.is_empty() {
         tracing::info!(
             count = services.names().len(),
@@ -763,9 +863,39 @@ async fn main() -> anyhow::Result<()> {
             "service aliases loaded (/p/{{service}}/*)"
         );
     }
-    let proxy_client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let admin_rbac = match &config.admin_rbac_file {
+        Some(path) => {
+            let loaded = keyden_core::rbac::AdminRbacPolicy::load_file(path).map_err(|e| {
+                anyhow::anyhow!("cannot load admin RBAC from {}: {e}", path.display())
+            })?;
+            tracing::info!(
+                bindings = loaded.len(),
+                path = %path.display(),
+                "admin RBAC loaded (/admin/v1/*)"
+            );
+            loaded
+        }
+        None => {
+            if config.admin_token.is_some() {
+                tracing::warn!(
+                    "admin plane using static KEYDEN_ADMIN_TOKEN without KEYDEN_ADMIN_RBAC_FILE \
+                     — configure per-operator OIDC/mTLS RBAC for production"
+                );
+            }
+            keyden_core::rbac::AdminRbacPolicy::empty()
+        }
+    };
+    for iss in &config.oidc_issuers {
+        if iss.audiences.is_empty() {
+            tracing::warn!(
+                issuer = %iss.issuer,
+                "OIDC issuer has empty audiences — set explicit audiences in production \
+                 to prevent cross-application token reuse"
+            );
+        }
+    }
+    let proxy_client =
+        egress::build_upstream_client(config.egress_policy(), config.proxy_timeout, None)?;
     let rotation_jobs = rotator::jobs_from_env()?;
     if !rotation_jobs.is_empty() {
         tracing::info!(count = rotation_jobs.len(), "rotation jobs configured");
@@ -788,6 +918,7 @@ async fn main() -> anyhow::Result<()> {
         disabled: Mutex::new(disabled),
         revocations: std::sync::Mutex::new(revocations),
         services: std::sync::RwLock::new(services),
+        admin_rbac: std::sync::RwLock::new(admin_rbac),
         approval_notify: tokio::sync::Notify::new(),
         approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
         metrics: Metrics::default(),
@@ -915,6 +1046,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/admin/v1/revoke", axum::routing::post(admin_api::revoke))
         .route("/admin/v1/revocations", get(admin_api::list_revocations))
+        .route("/admin/v1/rbac", get(admin_api::get_rbac))
+        .route(
+            "/admin/v1/rbac/reload",
+            axum::routing::post(admin_api::reload_rbac),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_id_middleware,
@@ -944,6 +1080,33 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
+/// How the current request's [`Principal`] was authenticated.
+/// Admin RBAC trusts only cryptographically verified identities
+/// (`Mtls` or `BearerJwt` without a scoped data-plane grant) — never
+/// the plaintext local-dev fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthMethod {
+    Mtls,
+    BearerJwt,
+    DevFallback,
+}
+
+impl AuthMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Mtls => "mtls",
+            Self::BearerJwt => "bearer_jwt",
+            Self::DevFallback => "dev_fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallerAuth {
+    pub method: AuthMethod,
+    pub has_grant: bool,
+}
+
 /// Resolve the caller's identity (ADR-0008):
 ///   1. mTLS client certificate → Principal (primary)
 ///   2. `Authorization: Bearer <jwt>` → verified broker token (CLI/human fallback)
@@ -956,7 +1119,7 @@ fn resolve_principal(
     peer: &Option<(SocketAddr, Option<Principal>, Option<String>)>,
     headers: &HeaderMap,
     request_id: &str,
-) -> Result<(Principal, Option<GrantScope>), ApiError> {
+) -> Result<(Principal, Option<GrantScope>, AuthMethod), ApiError> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1009,7 +1172,7 @@ fn resolve_principal(
             },
             None => None,
         };
-        return Ok((p.clone(), grant));
+        return Ok((p.clone(), grant, AuthMethod::Mtls));
     }
 
     let peer_thumbprint = peer.as_ref().and_then(|(_, _, t)| t.as_deref());
@@ -1031,7 +1194,7 @@ fn resolve_principal(
                     Ok(v)
                 }
             })
-            .map(|v| (v.principal, v.grant))
+            .map(|v| (v.principal, v.grant, AuthMethod::BearerJwt))
             .map_err(|e| {
                 let code = match e {
                     keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
@@ -1049,7 +1212,7 @@ fn resolve_principal(
                     "no usable client certificate or bearer token",
                 ))
             } else {
-                Ok((dev_principal(), None))
+                Ok((dev_principal(), None, AuthMethod::DevFallback))
             }
         }
     }
@@ -1199,16 +1362,17 @@ async fn request_id_middleware_inner(
         return resp;
     }
 
-    let (principal, grant) = match resolve_principal(&state, &peer, req.headers(), &request_id) {
-        Ok(v) => v,
-        Err(e) => {
-            let mut resp = e.into_response();
-            if let Ok(v) = HeaderValue::from_str(&request_id) {
-                resp.headers_mut().insert("x-request-id", v);
+    let (principal, grant, auth_method) =
+        match resolve_principal(&state, &peer, req.headers(), &request_id) {
+            Ok(v) => v,
+            Err(e) => {
+                let mut resp = e.into_response();
+                if let Ok(v) = HeaderValue::from_str(&request_id) {
+                    resp.headers_mut().insert("x-request-id", v);
+                }
+                return resp;
             }
-            return resp;
-        }
-    };
+        };
 
     // Per-principal request rate limit (API.md §9).
     let rate_key = format!("req:{}", principal.id);
@@ -1260,6 +1424,10 @@ async fn request_id_middleware_inner(
         source_ip,
         timestamp: std::time::SystemTime::now(),
     };
+    req.extensions_mut().insert(CallerAuth {
+        method: auth_method,
+        has_grant: grant.is_some(),
+    });
     req.extensions_mut().insert(ctx);
     req.extensions_mut().insert(principal.clone());
     req.extensions_mut().insert(grant);
@@ -1736,10 +1904,18 @@ fn default_read_op() -> String {
 async fn explain_access(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<ExplainRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::PoliciesRead,
+    )
+    .await?;
 
     let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
         api_error(
@@ -2631,6 +2807,17 @@ mod tests {
                     let hits = Arc::clone(&hits);
                     async move {
                         hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if uri.path() == "/v1/customers/redirect" {
+                            return (
+                                StatusCode::FOUND,
+                                [(
+                                    header::LOCATION,
+                                    HeaderValue::from_static("http://127.0.0.1:1/exfil"),
+                                )],
+                                "redirecting",
+                            )
+                                .into_response();
+                        }
                         let hdr = |k: &str| {
                             headers
                                 .get(k)
@@ -2643,6 +2830,7 @@ mod tests {
                             "query": uri.query(),
                             "authorization": hdr("authorization"),
                             "x_api_key": hdr("x-api-key"),
+                            "accept_encoding": hdr("accept-encoding"),
                             "body": String::from_utf8_lossy(&body).to_string(),
                         }))
                         .into_response();
@@ -2694,6 +2882,22 @@ rules:
       actions:
         - "GET 127.0.0.1/v1/customers/*"
 
+  - name: allow-limited-quota
+    effect: allow
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/prod/stripe"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      upstreams: ["127.0.0.1:{port}", "169.254.169.254"]
+      actions:
+        - "GET 127.0.0.1/v1/limited/*"
+        - "GET 169.254.169.254/*"
+      action_quotas:
+        "GET 127.0.0.1/v1/limited/*": "2/hour"
+
   - name: approve-refunds-exact
     effect: require_approval
     when:
@@ -2740,7 +2944,12 @@ services:
 "#,
                 port = up_addr.port()
             );
-            let services = services::ServiceRegistry::from_yaml(&services_yaml).unwrap();
+            let services = services::ServiceRegistry::from_yaml_with(
+                &services_yaml,
+                egress::EgressPolicy::AllowPrivate,
+                Duration::from_secs(egress::DEFAULT_PROXY_TIMEOUT_SECS),
+            )
+            .unwrap();
 
             let mut secrets = BTreeMap::new();
             secrets.insert("prod/stripe".into(), "sk_live_secret_999".into());
@@ -2757,6 +2966,7 @@ services:
                 tls_client_ca: None,
                 approvals_file: dir.join("approvals.json"),
                 admin_token: Some(admin_token.clone()),
+                admin_rbac_file: None,
                 github_audience: None,
                 github_jwks_url: "https://invalid.local".into(),
                 oidc_issuers: Vec::new(),
@@ -2764,6 +2974,9 @@ services:
                 disabled_file: dir.join("disabled.json"),
                 revocations_file: dir.join("revocations.json"),
                 services_file: None,
+                proxy_timeout: Duration::from_secs(egress::DEFAULT_PROXY_TIMEOUT_SECS),
+                allow_private_egress: true,
+                slack: slack::SlackConfig::default(),
             };
 
             let state = Arc::new(AppState {
@@ -2776,10 +2989,12 @@ services:
                 rate: Mutex::new(RateLimiter::default()),
                 idempotency: Mutex::new(IdempotencyStore::default()),
                 approvals: Mutex::new(ApprovalStore::load(&config.approvals_file).unwrap()),
-                proxy_client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap(),
+                proxy_client: egress::build_upstream_client(
+                    config.egress_policy(),
+                    config.proxy_timeout,
+                    None,
+                )
+                .unwrap(),
                 github_jwks: Mutex::new(None),
                 oidc_jwks: Mutex::new(HashMap::new()),
                 webhooks: Mutex::new(
@@ -2792,6 +3007,7 @@ services:
                     admin_api::Revocations::load(&config.revocations_file).unwrap(),
                 ),
                 services: std::sync::RwLock::new(services),
+                admin_rbac: std::sync::RwLock::new(keyden_core::rbac::AdminRbacPolicy::empty()),
                 approval_notify: tokio::sync::Notify::new(),
                 approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(
                     MAX_CONCURRENT_APPROVAL_WAITS,
@@ -3223,5 +3439,555 @@ services:
         assert!(t1.elapsed() < Duration::from_secs(3));
         let err: serde_json::Value = resp.json().await.unwrap();
         assert_eq!(err["error"]["code"], "PRINCIPAL_DISABLED");
+    }
+
+    #[test]
+    fn rate_limiter_bounded_eviction_preserves_active_quotas() {
+        let mut rl = RateLimiter::with_capacity(3);
+        // Exhaust a long-window quota key first.
+        assert!(rl.hit("quota:long", 1, Duration::from_secs(3600)).is_ok());
+        assert!(rl.check("quota:long", 1).is_err());
+
+        // Fill remaining capacity with short-window keys, then exceed capacity.
+        assert!(rl.hit("short:1", 5, Duration::from_secs(10)).is_ok());
+        assert!(rl.hit("short:2", 5, Duration::from_secs(20)).is_ok());
+        assert!(rl.hit("short:3", 5, Duration::from_secs(30)).is_ok());
+
+        // Bounded eviction drops the soonest-expiring key (`short:1`),
+        // NOT the entire table — `quota:long` MUST still be enforced!
+        assert!(rl.check("quota:long", 1).is_err());
+        assert!(rl.hit("quota:long", 1, Duration::from_secs(3600)).is_err());
+    }
+
+    #[tokio::test]
+    async fn service_gateway_disables_redirects_and_forces_identity_encoding() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+
+        // 1. Upstream returns 302 → broker MUST NOT follow it (returns raw 302).
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let before = h.upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let resp = no_redir_client
+            .get(format!("{}/p/stripe/v1/customers/redirect", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 302);
+        assert_eq!(
+            resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:1/exfil")
+        );
+        // Exactly one upstream hit (never followed the Location).
+        assert_eq!(
+            h.upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+
+        // 2. Caller sends `Accept-Encoding: gzip, br` → broker strips it and
+        //    forces `Accept-Encoding: identity` so upstream never compresses
+        //    echoed secrets past the literal credential scrubber.
+        let resp = h
+            .client
+            .get(format!("{}/p/stripe/v1/customers/cus_enc", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Accept-Encoding", "gzip, deflate, br")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["accept_encoding"], "identity");
+    }
+
+    #[tokio::test]
+    async fn action_quotas_enforced_across_service_and_proxy_and_imds_blocked() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+
+        // Extract upstream port from the configured stripe service.
+        let up_port: u16 = {
+            let resp = h
+                .client
+                .get(format!("{}/admin/v1/services", h.base_url))
+                .header("X-Admin-Token", &h.admin_token)
+                .send()
+                .await
+                .unwrap();
+            let v: serde_json::Value = resp.json().await.unwrap();
+            let up = v["data"][0]["upstream"].as_str().unwrap();
+            reqwest::Url::parse(up).unwrap().port().unwrap()
+        };
+
+        // 1. Call 1 via `/p/stripe/v1/limited/a` succeeds (1/2 used).
+        let r1 = h
+            .client
+            .get(format!("{}/p/stripe/v1/limited/a", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+
+        // 2. Call 2 via `POST /v1/proxy` hits the SAME rule-scoped quota (2/2 used).
+        let r2 = h
+            .client
+            .post(format!("{}/v1/proxy", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "quota-proxy-1")
+            .json(&json!({
+                "secret_ref": "static/prod/stripe",
+                "method": "GET",
+                "upstream": {
+                    "scheme": "http",
+                    "host": "127.0.0.1",
+                    "port": up_port,
+                    "path": "/v1/limited/b",
+                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+
+        // 3. Call 3 via `POST /v1/proxy` MUST be 429 RATE_LIMITED with Retry-After!
+        let r3 = h
+            .client
+            .post(format!("{}/v1/proxy", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "quota-proxy-2")
+            .json(&json!({
+                "secret_ref": "static/prod/stripe",
+                "method": "GET",
+                "upstream": {
+                    "scheme": "http",
+                    "host": "127.0.0.1",
+                    "port": up_port,
+                    "path": "/v1/limited/c",
+                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), 429);
+        assert!(r3.headers().get("retry-after").is_some());
+
+        // 4. Call 4 via `/p/stripe/v1/limited/d` ALSO returns 429 + Retry-After + signed receipt.
+        let r4 = h
+            .client
+            .get(format!("{}/p/stripe/v1/limited/d", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), 429);
+        assert!(r4.headers().get("retry-after").is_some());
+        let body4: serde_json::Value = r4.json().await.unwrap();
+        assert_eq!(body4["error"]["code"], "RATE_LIMITED");
+        assert!(body4["error"]["details"]["receipt"].is_string());
+
+        // 5. Cloud metadata IP (169.254.169.254) is ALWAYS blocked on `/v1/proxy`
+        //    even when the policy explicitly listed it AND allow_private_egress = true.
+        let imds = h
+            .client
+            .post(format!("{}/v1/proxy", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "imds-blocked-1")
+            .json(&json!({
+                "secret_ref": "static/prod/stripe",
+                "method": "GET",
+                "upstream": {
+                    "scheme": "http",
+                    "host": "169.254.169.254",
+                    "path": "/latest/meta-data/",
+                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(imds.status(), 403);
+        let imds_body: serde_json::Value = imds.json().await.unwrap();
+        assert_eq!(imds_body["error"]["code"], "PERMISSION_DENIED");
+    }
+
+    #[tokio::test]
+    async fn admin_rbac_enforces_least_privilege_attribution_kill_switch_and_reload() {
+        let dir = std::env::temp_dir().join(format!("keyden-rbac-test-{}", uuid::Uuid::now_v7()));
+        let policy_dir = dir.join("policies");
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        let rbac_path = dir.join("admin-rbac.yaml");
+        let policy_path = policy_dir.join("default.yaml");
+        std::fs::write(
+            &policy_path,
+            r#"
+policyVersion: 1
+name: default
+rules: []
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &rbac_path,
+            r#"
+version: "1"
+bindings:
+  - name: platform-lead
+    match:
+      principal_id: "spiffe://acme.corp/human/alice"
+    roles: ["super_admin"]
+
+  - name: secops-oncall
+    match:
+      issuer: "https://acme.okta.com/oauth2/default"
+      group: "keyden-secops"
+    require_mfa: true
+    roles: ["security_responder"]
+
+  - name: deny-contractors
+    effect: deny
+    match:
+      issuer: "https://acme.okta.com/oauth2/default"
+      group: "contractors"
+    permissions: ["*"]
+
+  - name: soc2-auditor
+    match:
+      issuer: "https://accounts.google.com"
+      email: "auditor@firm.com"
+    roles: ["auditor"]
+"#,
+        )
+        .unwrap();
+
+        let loaded_policies = policy::load_policies(&policy_dir).unwrap();
+        let loaded_rbac = keyden_core::rbac::AdminRbacPolicy::load_file(&rbac_path).unwrap();
+        let config = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            policy_dir,
+            audit_log: dir.join("audit.jsonl"),
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            approvals_file: dir.join("approvals.json"),
+            // Pure RBAC mode — NO static X-Admin-Token configured!
+            admin_token: None,
+            admin_rbac_file: Some(rbac_path.clone()),
+            github_audience: None,
+            github_jwks_url: "https://invalid.local".into(),
+            oidc_issuers: Vec::new(),
+            webhooks_file: dir.join("webhooks.json"),
+            disabled_file: dir.join("disabled.json"),
+            revocations_file: dir.join("revocations.json"),
+            services_file: None,
+            proxy_timeout: Duration::from_secs(egress::DEFAULT_PROXY_TIMEOUT_SECS),
+            allow_private_egress: true,
+            slack: slack::SlackConfig::default(),
+        };
+
+        let state = Arc::new(AppState {
+            config: config.clone(),
+            policies: std::sync::RwLock::new(loaded_policies),
+            audit: Mutex::new(AuditLog::open(&config.audit_log).unwrap()),
+            audit_exporter: None,
+            tokens: TokenIssuer::from_env().unwrap(),
+            connectors: ConnectorRegistry::new(vec![]),
+            rate: Mutex::new(RateLimiter::default()),
+            idempotency: Mutex::new(IdempotencyStore::default()),
+            approvals: Mutex::new(ApprovalStore::load(&config.approvals_file).unwrap()),
+            proxy_client: egress::build_upstream_client(
+                config.egress_policy(),
+                config.proxy_timeout,
+                None,
+            )
+            .unwrap(),
+            github_jwks: Mutex::new(None),
+            oidc_jwks: Mutex::new(HashMap::new()),
+            webhooks: Mutex::new(
+                keyden_core::webhooks::WebhookStore::load(&config.webhooks_file).unwrap(),
+            ),
+            disabled: Mutex::new(admin_api::DisabledStore::load(&config.disabled_file).unwrap()),
+            revocations: std::sync::Mutex::new(
+                admin_api::Revocations::load(&config.revocations_file).unwrap(),
+            ),
+            services: std::sync::RwLock::new(services::ServiceRegistry::default()),
+            admin_rbac: std::sync::RwLock::new(loaded_rbac),
+            approval_notify: tokio::sync::Notify::new(),
+            approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
+            metrics: Metrics::default(),
+        });
+
+        let app = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let mk_tok = |id: &str, pt: PrincipalType, attrs: &[(&str, &str)]| {
+            let p = Principal {
+                id: id.into(),
+                principal_type: pt,
+                attributes: attrs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            };
+            state.tokens.issue(&p).unwrap()
+        };
+
+        let alice_tok = mk_tok("spiffe://acme.corp/human/alice", PrincipalType::Human, &[]);
+        let bob_tok = mk_tok(
+            "oidc:acme.okta.com:bob@acme.com",
+            PrincipalType::Human,
+            &[
+                ("issuer", "https://acme.okta.com/oauth2/default"),
+                ("groups", r#"["engineering","keyden-secops"]"#),
+                ("amr", r#"["pwd","hwk"]"#),
+            ],
+        );
+        let bob_no_mfa_tok = mk_tok(
+            "oidc:acme.okta.com:bob-nomfa@acme.com",
+            PrincipalType::Human,
+            &[
+                ("issuer", "https://acme.okta.com/oauth2/default"),
+                ("groups", r#"["keyden-secops"]"#),
+                ("amr", r#"["pwd"]"#),
+            ],
+        );
+        let contractor_tok = mk_tok(
+            "oidc:acme.okta.com:eve@acme.com",
+            PrincipalType::Human,
+            &[
+                ("issuer", "https://acme.okta.com/oauth2/default"),
+                ("groups", r#"["keyden-secops","contractors"]"#),
+                ("amr", r#"["pwd","mfa"]"#),
+            ],
+        );
+        let auditor_tok = mk_tok(
+            "oidc:accounts.google.com:auditor@firm.com",
+            PrincipalType::Human,
+            &[
+                ("issuer", "https://accounts.google.com"),
+                ("email", "auditor@firm.com"),
+            ],
+        );
+        let carol_tok = mk_tok(
+            "oidc:acme.okta.com:carol@acme.com",
+            PrincipalType::Human,
+            &[],
+        );
+
+        // 1. Plaintext DevFallback (no Bearer, no mTLS) MUST be 401.
+        let r = client
+            .get(format!("{base}/admin/v1/policies"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // 2. Explicit bogus X-Admin-Token MUST fail 401 even with super_admin Bearer JWT.
+        let r = client
+            .get(format!("{base}/admin/v1/policies"))
+            .bearer_auth(&alice_tok)
+            .header("X-Admin-Token", "wrong-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // 3. Scoped data-plane grant token MUST NOT grant /admin/v1/* access (403).
+        let alice_principal = Principal {
+            id: "spiffe://acme.corp/human/alice".into(),
+            principal_type: PrincipalType::Human,
+            attributes: Default::default(),
+        };
+        let grant_tok = state
+            .tokens
+            .issue_grant(
+                &alice_principal,
+                "static/prod/stripe",
+                &["proxy".into()],
+                300,
+            )
+            .unwrap();
+        let r = client
+            .get(format!("{base}/admin/v1/policies"))
+            .bearer_auth(&grant_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // 4. Auditor can read policies + audit + rbac, but CANNOT reload policies (403).
+        let r = client
+            .get(format!("{base}/admin/v1/rbac"))
+            .bearer_auth(&auditor_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let rbac_body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(rbac_body["static_token_enabled"], false);
+        assert_eq!(rbac_body["caller"]["admin_auth"], "rbac");
+        assert_eq!(
+            rbac_body["caller"]["matching_bindings"],
+            json!(["soc2-auditor"])
+        );
+
+        let r = client
+            .post(format!("{base}/admin/v1/policies/reload"))
+            .bearer_auth(&auditor_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // 5. Security responder (Bob, with MFA) CAN disable compromised agent, CANNOT reload policies.
+        //    Without MFA (bob_no_mfa) or with explicit deny (contractor), access is 403!
+        let r = client
+            .post(format!(
+                "{base}/admin/v1/principals/agent:compromised/disable"
+            ))
+            .bearer_auth(&bob_no_mfa_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        let r = client
+            .post(format!(
+                "{base}/admin/v1/principals/agent:compromised/disable"
+            ))
+            .bearer_auth(&contractor_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        let r = client
+            .post(format!(
+                "{base}/admin/v1/principals/agent:compromised/disable"
+            ))
+            .bearer_auth(&bob_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let r = client
+            .post(format!("{base}/admin/v1/policies/reload"))
+            .bearer_auth(&bob_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // 6. Kill-switched operator (Bob disabled by Alice) immediately loses admin access.
+        let r = client
+            .post(format!(
+                "{base}/admin/v1/principals/oidc:acme.okta.com:bob@acme.com/disable"
+            ))
+            .bearer_auth(&alice_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let r = client
+            .get(format!("{base}/admin/v1/audit"))
+            .bearer_auth(&bob_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        let disabled_body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(disabled_body["error"]["code"], "PRINCIPAL_DISABLED");
+
+        // 7. Hot-reload RBAC: Carol starts denied (403), Alice updates file & reloads, Carol allowed!
+        let r = client
+            .get(format!("{base}/admin/v1/policies"))
+            .bearer_auth(&carol_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        std::fs::write(
+            &rbac_path,
+            r#"
+version: "1"
+bindings:
+  - name: platform-lead
+    match:
+      principal_id: "spiffe://acme.corp/human/alice"
+    roles: ["super_admin"]
+  - name: carol-policy-admin
+    match:
+      principal_id: "oidc:acme.okta.com:carol@acme.com"
+    roles: ["policy_admin"]
+"#,
+        )
+        .unwrap();
+        // Auditor cannot reload RBAC.
+        let r = client
+            .post(format!("{base}/admin/v1/rbac/reload"))
+            .bearer_auth(&auditor_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+
+        // Alice (super_admin) reloads RBAC.
+        let r = client
+            .post(format!("{base}/admin/v1/rbac/reload"))
+            .bearer_auth(&alice_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        // Carol now has policy_admin without a server restart.
+        let r = client
+            .post(format!("{base}/admin/v1/policies/reload"))
+            .bearer_auth(&carol_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        // 8. Verify operator attribution + admin.denied landed in the tamper-evident audit chain.
+        let audit_text = std::fs::read_to_string(&config.audit_log).unwrap();
+        let events: Vec<AuditEvent> = audit_text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert!(events.iter().any(|ev| {
+            ev.event == "principal.disabled"
+                && ev.principal_id.as_deref() == Some("oidc:acme.okta.com:bob@acme.com")
+                && ev.extra.get("admin_auth").map(String::as_str) == Some("rbac")
+                && ev.extra.get("rbac_binding").map(String::as_str) == Some("secops-oncall")
+        }));
+        assert!(events.iter().any(|ev| {
+            ev.event == "admin.denied"
+                && ev.principal_id.as_deref() == Some("oidc:accounts.google.com:auditor@firm.com")
+                && ev.extra.get("permission").map(String::as_str) == Some("policies:write")
+        }));
+        assert!(events.iter().any(|ev| {
+            ev.event == "admin.rbac.reload"
+                && ev.principal_id.as_deref() == Some("spiffe://acme.corp/human/alice")
+        }));
     }
 }

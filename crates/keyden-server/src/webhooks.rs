@@ -63,21 +63,30 @@ pub fn signature_header(secret: &str, timestamp: u64, body: &[u8]) -> String {
 }
 
 /// Validate a webhook URL: http(s) only; plain http allowed solely
-/// for loopback (dev receivers). Returns the parsed URL.
-pub(crate) fn validate_url(raw: &str) -> Result<reqwest::Url, String> {
+/// for loopback (dev receivers). Also enforces the server's egress
+/// policy so cloud-metadata or disallowed private IP literals fail fast
+/// at registration time rather than only at delivery time.
+pub(crate) fn validate_url(
+    raw: &str,
+    policy: crate::egress::EgressPolicy,
+) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "webhook URL missing host".to_string())?;
     match url.scheme() {
-        "https" => Ok(url),
+        "https" => {}
         "http" => {
-            let host = url.host_str().unwrap_or("");
-            if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
-                Ok(url)
-            } else {
-                Err("webhook URLs must be https (http allowed only for loopback)".into())
+            if host != "localhost" && host != "127.0.0.1" && host != "::1" && host != "[::1]" {
+                return Err("webhook URLs must be https (http allowed only for loopback)".into());
             }
         }
-        other => Err(format!("unsupported scheme '{other}'")),
+        other => return Err(format!("unsupported scheme '{other}'")),
     }
+    crate::egress::check_host_literal(host, policy)
+        .map_err(|reason| format!("webhook host blocked: {reason}"))?;
+    Ok(url)
 }
 
 /// Fire `event_type` with `data` to every subscribed endpoint.
@@ -196,9 +205,17 @@ fn endpoint_json(e: &WebhookEndpoint, include_secret: bool) -> Value {
 pub async fn list_webhooks(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::WebhooksRead,
+    )
+    .await?;
     let store = state.webhooks.lock().await;
     let data: Vec<Value> = store
         .list()
@@ -223,11 +240,19 @@ pub struct CreateWebhook {
 pub async fn create_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<CreateWebhook>,
 ) -> Result<axum::response::Response, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
-    let url = validate_url(&body.url)
+    crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::WebhooksWrite,
+    )
+    .await?;
+    let url = validate_url(&body.url, state.config.egress_policy())
         .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
     let events = if body.events.is_empty() {
         keyden_core::webhooks::KNOWN_EVENTS
@@ -306,10 +331,18 @@ pub async fn create_webhook(
 pub async fn delete_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::WebhooksWrite,
+    )
+    .await?;
     let removed = state.webhooks.lock().await.remove(&id).map_err(|e| {
         api_error(
             &ctx.request_id,
@@ -335,10 +368,18 @@ pub async fn delete_webhook(
 pub async fn test_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::WebhooksWrite,
+    )
+    .await?;
     {
         let store = state.webhooks.lock().await;
         if store.get(&id).is_none() {
@@ -359,4 +400,25 @@ pub async fn test_webhook(
     Ok(Json(
         json!({"object": "webhook_test", "webhook_id": id, "queued": true}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egress::EgressPolicy;
+
+    #[test]
+    fn validate_url_blocks_imds_and_enforces_egress_policy() {
+        assert!(validate_url("https://hooks.example.com/keyden", EgressPolicy::PublicOnly).is_ok());
+        assert!(validate_url("https://169.254.169.254/hook", EgressPolicy::PublicOnly).is_err());
+        assert!(validate_url("https://169.254.169.254/hook", EgressPolicy::AllowPrivate).is_err());
+        assert!(validate_url(
+            "https://[::ffff:169.254.169.254]/hook",
+            EgressPolicy::AllowPrivate
+        )
+        .is_err());
+        assert!(validate_url("http://127.0.0.1:9000/hook", EgressPolicy::PublicOnly).is_err());
+        assert!(validate_url("http://127.0.0.1:9000/hook", EgressPolicy::AllowPrivate).is_ok());
+        assert!(validate_url("http://hooks.example.com/hook", EgressPolicy::AllowPrivate).is_err());
+    }
 }

@@ -375,7 +375,7 @@ pub fn approver_matches(pattern: &str, principal: &Principal) -> bool {
         return principal
             .attributes
             .get("roles")
-            .map(|roles| roles.split(',').any(|r| r.trim() == role))
+            .map(|roles| crate::rbac::multi_attr_contains(roles, role))
             .unwrap_or(false);
     }
     false

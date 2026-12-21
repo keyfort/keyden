@@ -29,14 +29,17 @@ icon: "shield-ban"
 
 | Threat | Mitigation | Status |
 |---|---|---|
-| Secret in logs/errors | `SecretValue`/`SecretString` type; never `String`; CI grep test | Implemented (types) / TODO (log scrubber test) |
-| Policy bypass | Fail-closed eval; deny-first; lint at load; default-deny | Implemented |
-| Token theft/replay | ≤15min TTL, `jti`, denylist on revoke | TODO (sprint 3) |
-| Approval abuse/spam | Rate limits, min_approvals, TTL caps, audit | TODO (sprint 7–8) |
-| Audit tampering | SHA-256 hash chain; `verify` endpoint | Implemented (core) / TODO (persistence) |
-| Backend credential leak | Env/mounted secrets only; never in DB | Implemented (design) |
+| Secret in logs/errors | `SecretValue`/`SecretString` type; never `String`; never serialized/logged | Implemented |
+| Credential echo / exfiltration via upstream response | Streaming byte-level credential scrubber across bodies & headers (`proxy.rs`), `Accept-Encoding: identity` forced upstream | Implemented |
+| Policy bypass / path smuggling | Fail-closed eval; deny-first; lint at load; default-deny; `canonicalize_action_path` rejects `..`, `%2e`, `%2f`, `%5c`, `\`, NULs | Implemented |
+| Token theft / replay | ≤15min TTL, `jti` revocation denylist, RFC 8705 sender-constrained `cnf.x5t#S256` mTLS cert binding | Implemented |
+| Approval TOCTOU / spam / abuse | `approval_binding: exact_request` (`sha256(method+host+path+query+body)` single-use burn), 20/day limit, M-of-N quorum, self-approval denied, bounded wait pool (64) | Implemented |
+| Quota / rate-limit evasion | Per-principal request/inject/approval limits + rule-scoped `access.action_quotas` enforced across `/p` and `/v1/proxy` with bounded non-destructive eviction | Implemented |
+| Audit tampering | SHA-256 hash chain; persisted JSONL + `keyden audit verify` + `/admin/v1/audit/verify` + Ed25519 signed `X-Keyden-Receipt` linked to audit hash | Implemented |
+| Backend credential leak | Env/mounted secrets only; never persisted to disk or DB | Implemented |
+| SSRF / DNS rebinding / redirect leakage | Redirects disabled (`Policy::none()`) on all upstream clients; DNS-pinning `SsrfSafeResolver` + IP-literal guard unconditionally blocking cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`, `100.100.100.200`), link-local, unspecified, and (by default) RFC1918/loopback; per-rule `access.upstreams` + global `egress.allow` | Implemented |
+| Admin plane takeover | Per-operator OIDC/mTLS RBAC (`KEYDEN_ADMIN_RBAC_FILE`) with least-privilege roles (`super_admin`, `auditor`, `approver`, `security_responder`, `policy_admin`), fine-grained permissions, kill-switch enforcement, grant-token rejection, operator-attributed audit logs, and hot-reload (`/admin/v1/rbac/reload`); legacy constant-time `X-Admin-Token` optional | Implemented |
 | Broker memory disclosure | Accepted residual risk v1; `mlock`/secrecy hardening Phase 2 | Accepted |
-| SSRF via proxy mode | Upstream allowlist per policy (planned) | TODO — must land before proxy ships |
 | Broker compromise | Self-hostable; open source; no secret persistence | Design property |
 
 ## Explicitly out of scope (v1)

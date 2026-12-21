@@ -529,15 +529,17 @@ struct BrokerClient {
     base: String,
     token: Option<String>,
     admin_token: Option<String>,
+    has_mtls: bool,
 }
 
 impl BrokerClient {
     fn new(base: &str) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
 
-        // Optional mTLS client identity for the data plane.
+        // Optional mTLS client identity for the data & admin planes.
         let cert_path = std::env::var("KEYDEN_TLS_CERT").ok();
         let key_path = std::env::var("KEYDEN_TLS_KEY").ok();
+        let mut has_mtls = false;
         match (cert_path, key_path) {
             (Some(c), Some(k)) => {
                 let mut pem = std::fs::read(&c)
@@ -549,6 +551,7 @@ impl BrokerClient {
                 let identity = reqwest::Identity::from_pem(&pem)
                     .map_err(|e| anyhow::anyhow!("invalid client cert/key PEM: {e}"))?;
                 builder = builder.identity(identity);
+                has_mtls = true;
             }
             (Some(_), None) | (None, Some(_)) => {
                 anyhow::bail!("KEYDEN_TLS_CERT and KEYDEN_TLS_KEY must be set together");
@@ -570,7 +573,12 @@ impl BrokerClient {
             admin_token: std::env::var("KEYDEN_ADMIN_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
+            has_mtls,
         })
+    }
+
+    fn has_admin_auth(&self) -> bool {
+        self.admin_token.is_some() || self.token.is_some() || self.has_mtls
     }
 
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -585,11 +593,33 @@ impl BrokerClient {
         }
     }
 
-    /// GET a JSON endpoint (admin endpoints included — the client
-    /// attaches X-Admin-Token whenever KEYDEN_ADMIN_TOKEN is set).
+    /// GET a JSON endpoint (admin endpoints included — attaches Bearer
+    /// token, mTLS identity, and/or X-Admin-Token as configured).
     async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let resp = self
             .authed(self.http.get(format!("{}{path}", self.base)))
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            let msg = json
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("broker request failed");
+            let code = json
+                .pointer("/error/code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("ERROR");
+            anyhow::bail!("{code}: {msg}");
+        }
+        Ok(json)
+    }
+
+    /// DELETE a JSON endpoint with full auth headers (Bearer / mTLS / X-Admin-Token).
+    async fn delete(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .authed(self.http.delete(format!("{}{path}", self.base)))
             .send()
             .await?;
         let status = resp.status();
@@ -783,9 +813,7 @@ async fn cmd_approvals(
     let base = require_url(url)?;
     let client = BrokerClient::new(base)?;
     let path = if queue {
-        if client.admin_token.is_none() {
-            anyhow::bail!("set KEYDEN_ADMIN_TOKEN to view the approver queue");
-        }
+        require_admin(&client, "view the approver queue")?;
         match &status {
             Some(s) => format!("/admin/v1/approvals?status={s}"),
             None => "/admin/v1/approvals".to_string(),
@@ -843,9 +871,7 @@ async fn cmd_decision(
 ) -> anyhow::Result<()> {
     let base = require_url(url)?;
     let client = BrokerClient::new(base)?;
-    if client.admin_token.is_none() {
-        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to use admin endpoints");
-    }
+    require_admin(&client, "decide approvals")?;
     let mut body = serde_json::json!({ "decision": decision });
     if let Some(n) = note {
         body["note"] = serde_json::json!(n);
@@ -1069,9 +1095,7 @@ async fn cmd_auth_github(url: Option<&str>, audience: &str) -> anyhow::Result<()
 async fn cmd_webhook(url: Option<&str>, cmd: WebhookCmd) -> anyhow::Result<()> {
     let base = require_url(url)?;
     let client = BrokerClient::new(base)?;
-    if client.admin_token.is_none() {
-        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to manage webhooks");
-    }
+    require_admin(&client, "manage webhooks")?;
     match cmd {
         WebhookCmd::List => {
             let resp = client.get("/admin/v1/webhooks").await?;
@@ -1117,15 +1141,7 @@ async fn cmd_webhook(url: Option<&str>, cmd: WebhookCmd) -> anyhow::Result<()> {
             eprintln!("store this secret — it is shown only once and verifies X-Broker-Signature");
         }
         WebhookCmd::Remove { id } => {
-            let resp = client
-                .http
-                .delete(format!("{}/admin/v1/webhooks/{id}", client.base))
-                .header("X-Admin-Token", client.admin_token.as_deref().unwrap())
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                anyhow::bail!("delete failed: {}", resp.status());
-            }
+            client.delete(&format!("/admin/v1/webhooks/{id}")).await?;
             println!("webhook {id} deleted");
         }
         WebhookCmd::Test { id } => {
@@ -1267,8 +1283,11 @@ async fn cmd_audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> {
 }
 
 fn require_admin(client: &BrokerClient, what: &str) -> anyhow::Result<()> {
-    if client.admin_token.is_none() {
-        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to {what}");
+    if !client.has_admin_auth() {
+        anyhow::bail!(
+            "authenticate with KEYDEN_TOKEN (OIDC), mTLS (KEYDEN_TLS_CERT/KEY), \
+             or KEYDEN_ADMIN_TOKEN to {what}"
+        );
     }
     Ok(())
 }

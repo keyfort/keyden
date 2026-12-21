@@ -1,17 +1,18 @@
 //! Admin-plane endpoints (API.md §3): audit query + hash-chain
 //! verification, policy list/lint/reload, connector health, principal
-//! disable, and break-glass grants (§10).
+//! disable, break-glass grants (§10), and RBAC inspection/reload.
 //!
-//! All routes are gated by `require_admin` (X-Admin-Token). Mutations
-//! are audited; break-glass additionally emits an `access.breakglass`
-//! webhook alert per spec.
+//! All routes are gated by `require_admin` with per-operator OIDC/mTLS
+//! RBAC (`KEYDEN_ADMIN_RBAC_FILE`) or legacy `X-Admin-Token`. Mutations
+//! are audited with operator attribution; break-glass additionally emits
+//! an `access.breakglass` webhook alert per spec.
 
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
-use keyden_core::{audit::AuditEvent, audit_log, policy, policy::Delivery};
+use keyden_core::{audit::AuditEvent, audit_log, policy, policy::Delivery, rbac::AdminPermission};
 use keyden_types::{Operation, Principal, PrincipalType, RequestContext, SecretRef};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +20,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::approvals_api::require_admin;
-use crate::{api_error, ApiError, AppState};
+use crate::approvals_api::{require_admin, AdminGrant};
+use crate::{api_error, ApiError, AppState, CallerAuth};
 
 // ---------- Disabled principals ----------
 
@@ -204,10 +205,18 @@ pub struct AuditQuery {
 pub async fn list_audit(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::AuditRead,
+    )
+    .await?;
 
     let since_unix = match q.since.as_deref() {
         Some(s) => Some(parse_since(s).map_err(|e| {
@@ -297,10 +306,18 @@ pub async fn list_audit(
 pub async fn list_agents(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::AuditRead,
+    )
+    .await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
 
     #[derive(Default)]
@@ -365,15 +382,24 @@ pub async fn list_agents(
 pub async fn verify_audit(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::AuditRead,
+    )
+    .await?;
     match audit_log::verify_file(&state.config.audit_log) {
         Ok(n) => {
             let mut ev = AuditEvent::new("audit.verified");
             ev.request_id = Some(ctx.request_id.clone());
             ev.principal_id = Some(ctx.principal.id.clone());
             ev.extra.insert("events".into(), n.to_string());
+            admin_grant.annotate_audit(&mut ev);
             crate::record_audit(&state, ev).await;
             Ok(Json(json!({
                 "object": "audit_verification",
@@ -422,9 +448,17 @@ fn event_unix(ev: &AuditEvent) -> Option<u64> {
 pub async fn list_policies(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PoliciesRead,
+    )
+    .await?;
     let policies = state.policies.read().unwrap();
     let data: Vec<Value> = policies
         .iter()
@@ -450,9 +484,17 @@ pub async fn list_policies(
 pub async fn reload_policies(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PoliciesWrite,
+    )
+    .await?;
     let loaded = policy::load_policies(&state.config.policy_dir).map_err(|e| {
         api_error(
             &ctx.request_id,
@@ -471,6 +513,7 @@ pub async fn reload_policies(
     ev.extra.insert("files".into(), count.to_string());
     ev.extra
         .insert("warnings".into(), warnings.len().to_string());
+    admin_grant.annotate_audit(&mut ev);
     crate::record_audit(&state, ev).await;
 
     Ok(Json(json!({
@@ -490,10 +533,18 @@ pub struct LintRequest {
 pub async fn lint_policy(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<LintRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PoliciesRead,
+    )
+    .await?;
     let parsed: Result<policy::PolicyFile, _> = serde_yaml::from_str(&body.yaml);
     let (name, errors) = match parsed {
         Ok(file) => {
@@ -508,6 +559,7 @@ pub async fn lint_policy(
     ev.principal_id = Some(ctx.principal.id.clone());
     ev.extra.insert("policy".into(), name.clone());
     ev.extra.insert("errors".into(), errors.len().to_string());
+    admin_grant.annotate_audit(&mut ev);
     crate::record_audit(&state, ev).await;
 
     Ok(Json(json!({
@@ -525,9 +577,17 @@ pub async fn lint_policy(
 pub async fn list_connectors(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::ConnectorsRead,
+    )
+    .await?;
     let probe_ctx = RequestContext {
         request_id: ctx.request_id.clone(),
         principal: Principal {
@@ -559,6 +619,7 @@ pub async fn list_connectors(
 async fn set_disabled(
     state: &Arc<AppState>,
     ctx: &keyden_types::RequestContext,
+    admin_grant: &AdminGrant,
     id: &str,
     disabled: bool,
 ) -> Result<Json<Value>, ApiError> {
@@ -582,6 +643,7 @@ async fn set_disabled(
     ev.principal_id = Some(ctx.principal.id.clone());
     ev.extra.insert("target_principal".into(), id.to_string());
     ev.extra.insert("changed".into(), changed.to_string());
+    admin_grant.annotate_audit(&mut ev);
     crate::record_audit(state, ev).await;
     Ok(Json(json!({
         "object": "principal_status",
@@ -595,9 +657,17 @@ async fn set_disabled(
 pub async fn list_disabled(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PrincipalsRead,
+    )
+    .await?;
     let ids = state.disabled.lock().await.list();
     Ok(Json(json!({
         "object": "list",
@@ -610,10 +680,18 @@ pub async fn disable_principal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
-    set_disabled(&state, &ctx, &id, true).await
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PrincipalsWrite,
+    )
+    .await?;
+    set_disabled(&state, &ctx, &admin_grant, &id, true).await
 }
 
 /// POST /admin/v1/principals/{id}/enable
@@ -621,10 +699,18 @@ pub async fn enable_principal(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
-    set_disabled(&state, &ctx, &id, false).await
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::PrincipalsWrite,
+    )
+    .await?;
+    set_disabled(&state, &ctx, &admin_grant, &id, false).await
 }
 
 // ---------- Break-glass (API.md §10) ----------
@@ -658,10 +744,18 @@ fn default_workload() -> PrincipalType {
 pub async fn breakglass(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<BreakglassRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::BreakglassIssue,
+    )
+    .await?;
 
     if body.justification.trim().is_empty() {
         return Err(api_error(
@@ -754,6 +848,7 @@ pub async fn breakglass(
     let mut ev = AuditEvent::new("access.breakglass");
     ev.request_id = Some(ctx.request_id.clone());
     ev.principal_id = Some(ctx.principal.id.clone());
+    admin_grant.annotate_audit(&mut ev);
     ev.extra
         .insert("target_principal".into(), principal.id.clone());
     ev.extra.insert("secret_ref".into(), secret_ref.as_full());
@@ -828,9 +923,17 @@ fn jwt_jti(token: &str) -> Option<String> {
 pub async fn list_revocations(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::RevocationsRead,
+    )
+    .await?;
     let (secrets, grant_jtis) = state.revocations.lock().unwrap().list();
     Ok(Json(json!({
         "object": "revocations",
@@ -849,14 +952,23 @@ pub async fn list_revocations(
 pub async fn revoke(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<RevokeRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::RevocationsWrite,
+    )
+    .await?;
     let reason = body.reason.clone().unwrap_or_default();
     let mut ev = AuditEvent::new("access.revoked");
     ev.request_id = Some(ctx.request_id.clone());
     ev.principal_id = Some(ctx.principal.id.clone());
+    admin_grant.annotate_audit(&mut ev);
     ev.extra
         .insert("target_type".into(), body.target.kind.clone());
     ev.extra.insert("target".into(), body.target.value.clone());
@@ -1028,5 +1140,104 @@ pub async fn revoke(
         "object": "revocation",
         "target": { "type": body.target.kind, "value": body.target.value },
         "revoked": true,
+    })))
+}
+
+// ---------- Admin RBAC inspection + hot-reload ----------
+
+/// GET /admin/v1/rbac — inspect loaded per-operator RBAC bindings and
+/// the calling operator's effective admin permissions.
+pub async fn get_rbac(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::RbacRead,
+    )
+    .await?;
+    let rbac = state.admin_rbac.read().unwrap();
+    let summaries = rbac.summaries();
+    let auth_ctx = keyden_core::rbac::AdminAuthContext {
+        auth_method: caller_auth.method.as_str(),
+        now_unix: keyden_core::audit::unix_now(),
+    };
+    let effective = if admin_grant.auth_mode == "static_token" {
+        vec!["*"]
+    } else {
+        rbac.effective_permissions(&ctx.principal, auth_ctx)
+    };
+    let matching: Vec<String> = rbac
+        .matching_bindings(&ctx.principal, auth_ctx)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    Ok(Json(json!({
+        "object": "admin_rbac",
+        "rbac_file": state.config.admin_rbac_file.as_ref().map(|p| p.display().to_string()),
+        "static_token_enabled": state.config.admin_token.is_some(),
+        "bindings_count": summaries.len(),
+        "bindings": summaries,
+        "caller": {
+            "principal_id": ctx.principal.id,
+            "auth_method": caller_auth.method.as_str(),
+            "admin_auth": admin_grant.auth_mode,
+            "matching_bindings": matching,
+            "effective_permissions": effective,
+        },
+    })))
+}
+
+/// POST /admin/v1/rbac/reload — atomically re-read `KEYDEN_ADMIN_RBAC_FILE`
+/// without restarting the server. Invalid files leave the active RBAC
+/// policy untouched.
+pub async fn reload_rbac(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let admin_grant = require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        AdminPermission::RbacWrite,
+    )
+    .await?;
+    let path = state.config.admin_rbac_file.clone().ok_or_else(|| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "KEYDEN_ADMIN_RBAC_FILE is not configured",
+        )
+    })?;
+    let loaded = keyden_core::rbac::AdminRbacPolicy::load_file(&path).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "RBAC_INVALID",
+            format!("RBAC reload failed: {e}"),
+        )
+    })?;
+    let count = loaded.len();
+    *state.admin_rbac.write().unwrap() = loaded;
+
+    let mut ev = AuditEvent::new("admin.rbac.reload");
+    ev.request_id = Some(ctx.request_id.clone());
+    ev.principal_id = Some(ctx.principal.id.clone());
+    ev.extra.insert("bindings".into(), count.to_string());
+    admin_grant.annotate_audit(&mut ev);
+    crate::record_audit(&state, ev).await;
+
+    Ok(Json(json!({
+        "object": "admin_rbac_reload",
+        "bindings_loaded": count,
     })))
 }

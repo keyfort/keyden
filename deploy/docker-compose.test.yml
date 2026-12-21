@@ -59,6 +59,7 @@ services:
       KEYDEN_BIND: 0.0.0.0
       KEYDEN_PORT: "8400"
       KEYDEN_DEV_MODE: "1"
+      KEYDEN_ALLOW_PRIVATE_EGRESS: "1"
       KEYDEN_ADMIN_TOKEN: test-admin-token
       KEYDEN_POLICY_DIR: /policies
       KEYDEN_AUDIT_LOG: /data/audit.jsonl

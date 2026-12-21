@@ -100,6 +100,11 @@ pub struct ServiceConfig {
     /// together with `client_cert`.
     #[serde(default)]
     pub client_key: Option<String>,
+    /// Opt-in for internal VPC services on RFC1918 / loopback IPs.
+    /// Cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`, etc.) is
+    /// still unconditionally blocked.
+    #[serde(default)]
+    pub allow_private_ip: bool,
 }
 
 #[derive(Debug)]
@@ -115,9 +120,14 @@ struct Service {
     secret_ref: SecretRef,
     credential: crate::proxy::Credential,
     approval_wait_secs: Option<u64>,
-    /// Per-service HTTP client — carries the mTLS identity when
-    /// `client_cert`/`client_key` are configured.
-    client: reqwest::Client,
+    allow_private_ip: bool,
+    has_mtls: bool,
+    /// Dedicated HTTP client when this service configures upstream mTLS
+    /// or overrides the global egress policy (`allow_private_ip: true`).
+    /// `None` reuses the shared `state.proxy_client` connection pool.
+    /// Always built via `egress::build_upstream_client` (redirects
+    /// disabled, DNS-pinning SSRF resolver, streaming-safe read timeout).
+    custom_client: Option<reqwest::Client>,
 }
 
 /// Loaded service aliases. Empty registry = `/p/*` answers 404.
@@ -129,16 +139,34 @@ pub struct ServiceRegistry {
 impl ServiceRegistry {
     /// Load + validate `KEYDEN_SERVICES_FILE`. `None` path → empty
     /// registry (feature disabled, `/p/*` 404s).
-    pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
+    pub fn load(
+        path: Option<&std::path::Path>,
+        default_egress: crate::egress::EgressPolicy,
+        read_timeout: Duration,
+    ) -> Result<Self, String> {
         let Some(path) = path else {
             return Ok(Self::default());
         };
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::from_yaml(&text).map_err(|e| format!("{}: {e}", path.display()))
+        Self::from_yaml_with(&text, default_egress, read_timeout)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    #[cfg(test)]
     pub fn from_yaml(yaml: &str) -> Result<Self, String> {
+        Self::from_yaml_with(
+            yaml,
+            crate::egress::EgressPolicy::PublicOnly,
+            Duration::from_secs(crate::egress::DEFAULT_PROXY_TIMEOUT_SECS),
+        )
+    }
+
+    pub fn from_yaml_with(
+        yaml: &str,
+        default_egress: crate::egress::EgressPolicy,
+        read_timeout: Duration,
+    ) -> Result<Self, String> {
         let file: ServicesFile =
             serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
         let mut services = BTreeMap::new();
@@ -176,6 +204,16 @@ impl ServiceRegistry {
             if host.is_empty() {
                 return Err(format!("service '{name}': upstream has no host"));
             }
+            let eff_egress = if cfg.allow_private_ip {
+                crate::egress::EgressPolicy::AllowPrivate
+            } else {
+                default_egress
+            };
+            if let Err(reason) = crate::egress::check_host_literal(&host, eff_egress) {
+                return Err(format!(
+                    "service '{name}': upstream host '{host}' blocked: {reason}"
+                ));
+            }
             let port = upstream
                 .port_or_known_default()
                 .ok_or_else(|| format!("service '{name}': unknown upstream port"))?;
@@ -192,7 +230,10 @@ impl ServiceRegistry {
             let upstream_base = format!("{scheme}://{host}:{port}{path_prefix}");
 
             // Optional upstream mTLS: PEM cert + key file paths.
-            let client = match (&cfg.client_cert, &cfg.client_key) {
+            // Every client (mTLS or custom egress) is built through
+            // `egress::build_upstream_client` so redirects are ALWAYS
+            // disabled and DNS-pinning SSRF protection is ALWAYS active.
+            let identity = match (&cfg.client_cert, &cfg.client_key) {
                 (Some(cert_path), Some(key_path)) => {
                     let cert_pem = std::fs::read(cert_path).map_err(|e| {
                         format!("service '{name}': cannot read client_cert '{cert_path}': {e}")
@@ -202,20 +243,28 @@ impl ServiceRegistry {
                     })?;
                     let mut pem = cert_pem;
                     pem.extend_from_slice(&key_pem);
-                    let identity = reqwest::Identity::from_pem(&pem).map_err(|e| {
+                    Some(reqwest::Identity::from_pem(&pem).map_err(|e| {
                         format!("service '{name}': invalid client cert/key PEM: {e}")
-                    })?;
-                    reqwest::Client::builder()
-                        .identity(identity)
-                        .build()
-                        .map_err(|e| format!("service '{name}': cannot build mTLS client: {e}"))?
+                    })?)
                 }
-                (None, None) => reqwest::Client::new(),
+                (None, None) => None,
                 _ => {
                     return Err(format!(
                         "service '{name}': client_cert and client_key must be set together"
                     ))
                 }
+            };
+            let has_mtls = identity.is_some();
+            let needs_custom_client = has_mtls || eff_egress != default_egress;
+            let custom_client = if needs_custom_client {
+                Some(
+                    crate::egress::build_upstream_client(eff_egress, read_timeout, identity)
+                        .map_err(|e| {
+                            format!("service '{name}': cannot build upstream HTTP client: {e}")
+                        })?,
+                )
+            } else {
+                None
             };
 
             services.insert(
@@ -229,7 +278,9 @@ impl ServiceRegistry {
                     secret_ref,
                     credential: cfg.credential,
                     approval_wait_secs: cfg.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
-                    client,
+                    allow_private_ip: cfg.allow_private_ip,
+                    has_mtls,
+                    custom_client,
                 }),
             );
         }
@@ -267,6 +318,8 @@ impl ServiceRegistry {
                     "secret_ref": s.secret_ref.as_full(),
                     "credential_type": cred_type,
                     "approval_wait_secs": s.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS),
+                    "allow_private_ip": s.allow_private_ip,
+                    "mtls_upstream": s.has_mtls,
                 })
             })
             .collect()
@@ -279,9 +332,17 @@ impl ServiceRegistry {
 pub async fn admin_list_services(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
+    Extension(caller_auth): Extension<crate::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::ServicesRead,
+    )
+    .await?;
     let data = state.services.read().unwrap().describe();
     Ok(Json(json!({
         "object": "list",
@@ -295,9 +356,17 @@ pub async fn admin_list_services(
 pub async fn admin_reload_services(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
+    Extension(caller_auth): Extension<crate::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(&state, &headers, &ctx.request_id)?;
+    let admin_grant = crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::ServicesWrite,
+    )
+    .await?;
     let path = state.config.services_file.clone().ok_or_else(|| {
         api_error(
             &ctx.request_id,
@@ -306,7 +375,12 @@ pub async fn admin_reload_services(
             "KEYDEN_SERVICES_FILE is not configured",
         )
     })?;
-    let registry = ServiceRegistry::load(Some(&path)).map_err(|e| {
+    let registry = ServiceRegistry::load(
+        Some(&path),
+        state.config.egress_policy(),
+        state.config.proxy_timeout,
+    )
+    .map_err(|e| {
         api_error(
             &ctx.request_id,
             StatusCode::BAD_REQUEST,
@@ -320,6 +394,12 @@ pub async fn admin_reload_services(
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     *state.services.write().unwrap() = registry;
+    let mut ev = AuditEvent::new("services.reload");
+    ev.request_id = Some(ctx.request_id.clone());
+    ev.principal_id = Some(ctx.principal.id.clone());
+    ev.extra.insert("count".into(), names.len().to_string());
+    admin_grant.annotate_audit(&mut ev);
+    crate::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_reload",
         "services": names,
@@ -613,6 +693,34 @@ pub async fn handle(
         .with_details(json!({ "receipt": receipt })));
     }
 
+    // ---- Pre-check per-action quota before live approvals ----
+    // If the principal has already exhausted its quota for this action,
+    // reject immediately BEFORE opening a human approval (prevents
+    // spamming Slack approvers or burning a single-use approval only to
+    // fail with 429).
+    if decision.kind == policy::DecisionKind::RequireApproval {
+        if let Some(q) = &decision.action_quota {
+            let key = crate::action_quota_key(&ctx.principal.id, &decision, q);
+            if let Err(retry_after) = state.rate.lock().await.check(&key, q.max) {
+                return Err(quota_exceeded_error(
+                    &state,
+                    service_name,
+                    &service,
+                    &method_str,
+                    &full_path,
+                    raw_query,
+                    &request_hash,
+                    &body_sha256,
+                    &ctx,
+                    &decision,
+                    q,
+                    retry_after,
+                )
+                .await);
+            }
+        }
+    }
+
     // ---- Live approval-on-the-wire (`approval_binding: exact_request`) ----
     let mut bound_record: Option<BoundApprovalRecord> = None;
     if decision.kind == policy::DecisionKind::RequireApproval {
@@ -680,24 +788,15 @@ pub async fn handle(
     }
 
     // ---- Per-action quota (access.action_quotas) ----
-    // Checked after approval resolution but before the backend fetch so a
-    // throttled request never touches the secret store. Fixed-window,
-    // per-principal, keyed by the policy pattern that matched.
+    // Consumed after approval resolution and before the backend secret
+    // fetch so throttled requests never touch the secret store. Scoped
+    // by principal + governing rule + pattern so independent rules never
+    // collide.
     if let Some(q) = &decision.action_quota {
-        let key = format!("actq:{}:{}", ctx.principal.id, q.pattern);
+        let key = crate::action_quota_key(&ctx.principal.id, &decision, q);
         let window = Duration::from_secs(q.window_secs);
-        let hit = state.rate.lock().await.hit(&key, q.max, window);
-        if hit.is_err() {
-            let mut event = AuditEvent::new("rate_limit.exceeded");
-            event.request_id = Some(ctx.request_id.clone());
-            event.principal_id = Some(ctx.principal.id.clone());
-            event.secret_ref = Some(service.secret_ref.as_full_with_version());
-            event.decision = Some("quota_exceeded".into());
-            event.matched_rule = decision.matched_rule.clone();
-            event.policy_file = decision.policy_file.clone();
-            event.extra.insert("action_quota".into(), q.pattern.clone());
-            let sealed = crate::record_audit(&state, event).await;
-            let receipt = deny_receipt(
+        if let Err(retry_after) = state.rate.lock().await.hit(&key, q.max, window) {
+            return Err(quota_exceeded_error(
                 &state,
                 service_name,
                 &service,
@@ -708,22 +807,10 @@ pub async fn handle(
                 &body_sha256,
                 &ctx,
                 &decision,
-                "quota_exceeded",
-                sealed
-                    .as_ref()
-                    .and_then(|e| e.hash.as_deref())
-                    .unwrap_or(""),
-            );
-            return Err(api_error(
-                &ctx.request_id,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                format!(
-                    "action quota exceeded: '{}' allows {} per {}s",
-                    q.pattern, q.max, q.window_secs
-                ),
+                q,
+                retry_after,
             )
-            .with_details(json!({ "receipt": receipt })));
+            .await);
         }
     }
 
@@ -771,25 +858,26 @@ pub async fn handle(
     )
     .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
-    let mut req = service
-        .client
-        .request(
-            reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| {
-                api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
-                    "bad method",
-                )
-            })?,
-            url,
-        )
-        .timeout(Duration::from_secs(
-            std::env::var("KEYDEN_PROXY_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30),
-        ));
+    // Use the service's custom client (mTLS or allow_private_ip override)
+    // or fall back to the shared SSRF-safe, redirect-disabled pool.
+    // Note: no total-request `.timeout(...)` here — the client enforces
+    // `connect_timeout` + per-chunk `read_timeout` so SSE/LLM streams
+    // and large downloads stay open while data flows.
+    let client = service
+        .custom_client
+        .as_ref()
+        .unwrap_or(&state.proxy_client);
+    let mut req = client.request(
+        reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                "bad method",
+            )
+        })?,
+        url,
+    );
 
     let injected_headers: Vec<String> = credential_headers
         .headers
@@ -799,13 +887,15 @@ pub async fn handle(
     for (k, v) in &headers {
         let name = k.as_str().to_ascii_lowercase();
         // Strip hop-by-hop framing, caller's Keyden auth token, broker
-        // control headers, and any header colliding with the injected
-        // backend credential (prevents credential smuggling).
+        // control headers, compression negotiation (so upstream returns
+        // plaintext that the streaming credential scrubber can inspect),
+        // and any header colliding with the injected backend credential.
         if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
             || matches!(
                 name.as_str(),
                 "host"
                     | "content-length"
+                    | "accept-encoding"
                     | "authorization"
                     | "prefer"
                     | "x-keyden-receipt"
@@ -823,6 +913,9 @@ pub async fn handle(
             req = req.header(n, val);
         }
     }
+    // Force identity encoding so upstream responses are never compressed
+    // past the literal credential scrubber.
+    req = req.header("accept-encoding", "identity");
     for (k, v) in &credential_headers.headers {
         req = req.header(k.as_str(), v.as_str());
     }
@@ -849,10 +942,13 @@ pub async fn handle(
         )
     })?;
 
-    // ---- Stream response, capped at MAX_RESP_BODY ----
-    // Scrub credential material: an upstream that echoes the injected
-    // secret must never hand it back to the agent.
-    let needles = crate::proxy::scrub_needles(&value, &credential_headers);
+    // ---- Scrub response headers & stream body (256 MiB cap) ----
+    // An upstream that echoes the injected secret (in headers, UTF-8 or
+    // raw bytes, or across streaming body chunks) must never hand it
+    // back to the agent. Compile the needle set once and reuse it.
+    let needle_set = std::sync::Arc::new(crate::proxy::NeedleSet::from_strings(
+        &crate::proxy::scrub_needles(&value, &credential_headers),
+    ));
     let upstream_status = upstream_resp.status();
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream_resp.headers() {
@@ -864,27 +960,19 @@ pub async fn handle(
         {
             continue;
         }
-        let scrubbed;
-        let v_bytes: &[u8] = match std::str::from_utf8(v.as_bytes()) {
-            Ok(s) => {
-                scrubbed = crate::proxy::scrub_response_header(s, &needles);
-                scrubbed.as_bytes()
-            }
-            Err(_) => v.as_bytes(),
-        };
+        let scrubbed = needle_set.scrub_bytes(v.as_bytes());
         if let (Ok(hn), Ok(hv)) = (
             axum::http::header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(v_bytes),
+            HeaderValue::from_bytes(&scrubbed),
         ) {
             resp_headers.append(hn, hv);
         }
     }
-    // ---- Stream response through the credential scrubber ----
-    // Bodies are no longer fully buffered: `scrub_response_stream`
-    // redacts needles across chunk boundaries and caps total input at
-    // 256MB, so large upstream downloads stream without holding the
-    // whole response in memory. Content-Length was already stripped.
-    let resp_stream = crate::proxy::scrub_response_stream(upstream_resp, needles);
+    // Bodies are streamed without buffering the full payload in memory;
+    // `scrub_response_stream` redacts across chunk boundaries with zero
+    // hold-back on clean SSE chunks and caps total input at 256 MiB.
+    // Content-Length was already stripped above.
+    let resp_stream = crate::proxy::scrub_response_stream(upstream_resp, needle_set);
     let elapsed = started.elapsed().as_millis() as u64;
     state.metrics.observe_proxy(elapsed);
 
@@ -1477,6 +1565,62 @@ fn deny_receipt(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn quota_exceeded_error(
+    state: &Arc<AppState>,
+    service_name: &str,
+    service: &Service,
+    method: &str,
+    full_path: &str,
+    raw_query: Option<&str>,
+    request_hash: &str,
+    body_sha256: &str,
+    ctx: &RequestContext,
+    decision: &policy::Decision,
+    quota: &policy::ActionQuota,
+    retry_after: u64,
+) -> ApiError {
+    let mut event = AuditEvent::new("rate_limit.exceeded");
+    event.request_id = Some(ctx.request_id.clone());
+    event.principal_id = Some(ctx.principal.id.clone());
+    event.secret_ref = Some(service.secret_ref.as_full_with_version());
+    event.decision = Some("quota_exceeded".into());
+    event.matched_rule = decision.matched_rule.clone();
+    event.policy_file = decision.policy_file.clone();
+    event
+        .extra
+        .insert("action_quota".into(), quota.pattern.clone());
+    let sealed = crate::record_audit(state, event).await;
+    let receipt = deny_receipt(
+        state,
+        service_name,
+        service,
+        method,
+        full_path,
+        raw_query,
+        request_hash,
+        body_sha256,
+        ctx,
+        decision,
+        "quota_exceeded",
+        sealed
+            .as_ref()
+            .and_then(|e| e.hash.as_deref())
+            .unwrap_or(""),
+    );
+    api_error(
+        &ctx.request_id,
+        StatusCode::TOO_MANY_REQUESTS,
+        "RATE_LIMITED",
+        format!(
+            "action quota exceeded: '{}' allows {} per {}s",
+            quota.pattern, quota.max, quota.window_secs
+        ),
+    )
+    .retry_after(retry_after)
+    .with_details(json!({ "receipt": receipt }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,5 +1672,36 @@ services:
     credential: { type: basic }
 "#;
         assert!(ServiceRegistry::from_yaml(bad_name).is_err());
+
+        // Cloud metadata is ALWAYS rejected even with allow_private_ip: true.
+        let imds = r#"
+services:
+  - name: imds
+    upstream: http://169.254.169.254
+    secret_ref: static/prod/stripe
+    credential: { type: basic }
+    allow_private_ip: true
+"#;
+        assert!(ServiceRegistry::from_yaml(imds).is_err());
+
+        // Loopback is rejected under PublicOnly unless allow_private_ip: true.
+        let loopback_denied = r#"
+services:
+  - name: local
+    upstream: http://127.0.0.1:8080
+    secret_ref: static/prod/stripe
+    credential: { type: basic }
+"#;
+        assert!(ServiceRegistry::from_yaml(loopback_denied).is_err());
+
+        let loopback_opt_in = r#"
+services:
+  - name: local
+    upstream: http://127.0.0.1:8080
+    secret_ref: static/prod/stripe
+    credential: { type: basic }
+    allow_private_ip: true
+"#;
+        assert!(ServiceRegistry::from_yaml(loopback_opt_in).is_ok());
     }
 }

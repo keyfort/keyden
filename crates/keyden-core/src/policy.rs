@@ -662,9 +662,31 @@ pub fn parse_quota_spec(spec: &str) -> Option<(u32, u64)> {
     Some((max, secs))
 }
 
-/// First `access.action_quotas` entry whose pattern matches `action`.
-/// When several patterns match, the most specific (longest pattern
-/// string) wins — a catch-all `"* *"` never shadows a targeted rule.
+/// Specificity key for ranking matching `access.action_quotas` patterns.
+///
+/// Prefers more concrete (non-wildcard) characters, an exact HTTP method,
+/// an exact host, and finally pattern length + lexicographic order so
+/// `"GET api.stripe.com/*"` always beats `"* api.stripe.com/*"` and
+/// ties break deterministically.
+fn quota_pattern_specificity(pattern: &str) -> (usize, bool, bool, usize, &str) {
+    let literal_chars = pattern
+        .chars()
+        .filter(|&c| c != '*' && c != '?' && !c.is_whitespace())
+        .count();
+    let (exact_method, exact_host) = parse_action_pattern(pattern)
+        .map(|(m, h, _)| (m != "*", !h.contains('*') && !h.contains('?')))
+        .unwrap_or((false, false));
+    (
+        literal_chars,
+        exact_method,
+        exact_host,
+        pattern.len(),
+        pattern,
+    )
+}
+
+/// Most specific `access.action_quotas` entry whose pattern matches
+/// `action`. A catch-all `"* *"` never shadows a targeted rule.
 fn action_quota_for(
     quotas: &BTreeMap<String, String>,
     action: Option<&Action>,
@@ -676,7 +698,9 @@ fn action_quota_for(
         .filter_map(|(pattern, spec)| {
             parse_quota_spec(spec).map(|(max, window_secs)| (pattern, max, window_secs))
         })
-        .max_by_key(|(pattern, _, _)| pattern.len())
+        .max_by(|(pa, _, _), (pb, _, _)| {
+            quota_pattern_specificity(pa).cmp(&quota_pattern_specificity(pb))
+        })
         .map(|(pattern, max, window_secs)| ActionQuota {
             pattern: pattern.clone(),
             max,

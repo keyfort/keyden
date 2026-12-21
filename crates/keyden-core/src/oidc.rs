@@ -28,6 +28,38 @@ pub struct OidcIssuerConfig {
     /// ServiceAccount token projection, conventionally `keyden`).
     #[serde(default)]
     pub audiences: Vec<String>,
+    /// Optional principal type for non-K8s tokens from this issuer
+    /// (`"human" | "workload" | "agent"`, default `"workload"`). Set to
+    /// `"human"` for corporate IdPs (Okta, Entra ID, Google Workspace)
+    /// used by human operators for `/admin/v1/*` RBAC.
+    #[serde(default)]
+    pub principal_type: Option<String>,
+    /// Optional claim to use instead of `sub` when constructing non-K8s
+    /// principal IDs (`oidc:<host>:<value>`), e.g. `"email"`. Falls back
+    /// to `sub` if absent or unverified (`email_verified == false`).
+    #[serde(default)]
+    pub id_claim: Option<String>,
+    /// Claim containing group memberships (default `"groups"`).
+    /// Encoded as a JSON string array in `principal.attributes["groups"]`
+    /// to prevent comma-delimiter injection attacks.
+    #[serde(default)]
+    pub groups_claim: Option<String>,
+    /// Claim containing role memberships (default `"roles"`).
+    /// Encoded as a JSON string array in `principal.attributes["roles"]`.
+    #[serde(default)]
+    pub roles_claim: Option<String>,
+    /// Exact claim values that MUST be present in the verified OIDC token
+    /// before Keyden will issue a principal token (analogous to Vault/OpenBao
+    /// `bound_claims` and Kubernetes `claimValidationRules`), e.g.
+    /// `{"hd": "acme.com"}` for Google Workspace or `{"tid": "<tenant-id>"}`
+    /// for Microsoft Entra ID.
+    #[serde(default)]
+    pub required_claims: BTreeMap<String, String>,
+    /// By default (matching Teleport & Kubernetes), the `email` claim is
+    /// only trusted when `email_verified` is boolean `true` (fail closed).
+    /// Set `true` only for internal IdPs that never emit `email_verified`.
+    #[serde(default)]
+    pub allow_unverified_email: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +72,8 @@ pub enum OidcError {
     AudienceMismatch,
     #[error("oidc token issuer '{0}' is not trusted")]
     UntrustedIssuer(String),
+    #[error("oidc token missing or mismatched required claim '{0}'")]
+    RequiredClaimMismatch(String),
 }
 
 /// Extract the `iss` claim without verifying the signature — used only
@@ -117,6 +151,21 @@ pub fn verify_oidc_token(
             return Err(OidcError::AudienceMismatch);
         }
     }
+
+    // Required / bound claims (e.g. Google Workspace `hd`, Entra `tid`).
+    for (claim_key, expected) in &issuer.required_claims {
+        let matched = match claims.get(claim_key) {
+            Some(Value::String(s)) => s == expected,
+            Some(Value::Bool(b)) => b.to_string() == *expected,
+            Some(Value::Number(n)) => n.to_string() == *expected,
+            Some(Value::Array(items)) => items.iter().any(|v| v.as_str() == Some(expected)),
+            _ => false,
+        };
+        if !matched {
+            return Err(OidcError::RequiredClaimMismatch(claim_key.clone()));
+        }
+    }
+
     Ok(claims)
 }
 
@@ -173,6 +222,45 @@ pub fn principal_from_oidc_claims(issuer: &OidcIssuerConfig, claims: &Value) -> 
             .or_insert_with(|| sa_parts[3].to_string());
     }
 
+    // Corporate IdP claims:
+    // - `email`: fail closed unless `email_verified == true` (or operator
+    //   explicitly opted into `allow_unverified_email: true`).
+    // - `groups`, `roles`, `amr`: stored as JSON string arrays so a group
+    //   name containing `,` can never forge membership in another group.
+    // - `acr` and `auth_time`: preserved for RBAC MFA & fresh-login checks.
+    let email_trusted = issuer.allow_unverified_email
+        || claims.get("email_verified").and_then(|v| v.as_bool()) == Some(true);
+    if email_trusted {
+        if let Some(email) = claims
+            .get("email")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            attributes.insert("email".to_string(), email.to_string());
+        }
+    }
+    let groups_key = issuer.groups_claim.as_deref().unwrap_or("groups");
+    if let Some(encoded) = extract_json_list_claim(claims, groups_key) {
+        attributes.insert("groups".to_string(), encoded);
+    }
+    let roles_key = issuer.roles_claim.as_deref().unwrap_or("roles");
+    if let Some(encoded) = extract_json_list_claim(claims, roles_key) {
+        attributes.insert("roles".to_string(), encoded);
+    }
+    if let Some(encoded) = extract_json_list_claim(claims, "amr") {
+        attributes.insert("amr".to_string(), encoded);
+    }
+    if let Some(acr) = claims
+        .get("acr")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        attributes.insert("acr".to_string(), acr.to_string());
+    }
+    if let Some(auth_time) = claims.get("auth_time").and_then(|v| v.as_u64()) {
+        attributes.insert("auth_time".to_string(), auth_time.to_string());
+    }
+
     let id = if k8s_identity {
         format!("k8s:{}/{}", sa_parts[2], sa_parts[3])
     } else {
@@ -184,13 +272,55 @@ pub fn principal_from_oidc_claims(issuer: &OidcIssuerConfig, claims: &Value) -> 
             .split('/')
             .next()
             .unwrap_or("oidc");
-        format!("oidc:{host}:{sub}")
+        let ident = issuer
+            .id_claim
+            .as_deref()
+            .and_then(|claim| {
+                if claim == "email" && !email_trusted {
+                    return None;
+                }
+                claims.get(claim).and_then(|v| v.as_str())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sub.as_str());
+        format!("oidc:{host}:{ident}")
+    };
+
+    let principal_type = if k8s_identity {
+        PrincipalType::Workload
+    } else {
+        match issuer.principal_type.as_deref() {
+            Some("human") => PrincipalType::Human,
+            Some("agent") => PrincipalType::Agent,
+            _ => PrincipalType::Workload,
+        }
     };
 
     Principal {
         id,
-        principal_type: PrincipalType::Workload,
+        principal_type,
         attributes,
+    }
+}
+
+/// Extract a string or array-of-strings OIDC claim and encode it as a
+/// JSON string array (`["a","b"]`) so values containing commas or
+/// whitespace cannot forge membership in another group/role.
+fn extract_json_list_claim(claims: &Value, key: &str) -> Option<String> {
+    let vals: Vec<&str> = match claims.get(key)? {
+        Value::String(s) if !s.trim().is_empty() => vec![s.trim()],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => return None,
+    };
+    if vals.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&vals).ok()
     }
 }
 
@@ -230,6 +360,12 @@ mod tests {
             issuer: "https://oidc.example.com".into(),
             jwks_url: "https://oidc.example.com/jwks".into(),
             audiences: vec!["keyden".into()],
+            principal_type: None,
+            id_claim: None,
+            groups_claim: None,
+            roles_claim: None,
+            required_claims: BTreeMap::new(),
+            allow_unverified_email: false,
         }
     }
 
@@ -295,6 +431,102 @@ mod tests {
         let p = principal_from_oidc_claims(&issuer, &claims);
         assert!(p.id.starts_with("oidc:oidc.example.com:"));
         assert_eq!(p.attributes["subject"], "user:alice@example.com");
+    }
+
+    #[test]
+    fn corporate_idp_maps_human_email_groups_roles_and_mfa_fail_closed() {
+        let issuer = OidcIssuerConfig {
+            issuer: "https://acme.okta.com/oauth2/default".into(),
+            jwks_url: "https://acme.okta.com/oauth2/default/v1/keys".into(),
+            audiences: vec!["keyden".into()],
+            principal_type: Some("human".into()),
+            id_claim: Some("email".into()),
+            groups_claim: None,
+            roles_claim: None,
+            required_claims: BTreeMap::new(),
+            allow_unverified_email: false,
+        };
+        let claims = json!({
+            "iss": "https://acme.okta.com/oauth2/default",
+            "sub": "00u123456789",
+            "email": "alice@acme.com",
+            "email_verified": true,
+            "groups": ["engineering", "keyden-secops", "foo,spoofed-group"],
+            "roles": ["approver"],
+            "amr": ["pwd", "hwk"],
+            "acr": "phr",
+            "auth_time": 1700000000u64,
+        });
+        let p = principal_from_oidc_claims(&issuer, &claims);
+        assert_eq!(p.id, "oidc:acme.okta.com:alice@acme.com");
+        assert_eq!(p.principal_type, PrincipalType::Human);
+        assert_eq!(p.attributes["email"], "alice@acme.com");
+        assert_eq!(
+            p.attributes["groups"],
+            r#"["engineering","keyden-secops","foo,spoofed-group"]"#
+        );
+        assert!(crate::rbac::multi_attr_contains(
+            &p.attributes["groups"],
+            "keyden-secops"
+        ));
+        // Comma inside a group name MUST NOT forge membership in "spoofed-group"!
+        assert!(!crate::rbac::multi_attr_contains(
+            &p.attributes["groups"],
+            "spoofed-group"
+        ));
+        assert!(crate::rbac::multi_attr_contains(
+            &p.attributes["roles"],
+            "approver"
+        ));
+        assert_eq!(p.attributes["acr"], "phr");
+        assert_eq!(p.attributes["auth_time"], "1700000000");
+
+        // Fail-closed: BOTH omitted `email_verified` AND `email_verified: false`
+        // MUST reject email as id_claim and attribute.
+        for bad in [
+            json!({
+                "iss": "https://acme.okta.com/oauth2/default",
+                "sub": "00u999",
+                "email": "spoof@acme.com",
+                "email_verified": false,
+            }),
+            json!({
+                "iss": "https://acme.okta.com/oauth2/default",
+                "sub": "00u999",
+                "email": "spoof@acme.com",
+            }),
+        ] {
+            let p2 = principal_from_oidc_claims(&issuer, &bad);
+            assert_eq!(p2.id, "oidc:acme.okta.com:00u999");
+            assert!(!p2.attributes.contains_key("email"));
+        }
+    }
+
+    #[test]
+    fn required_claims_enforces_tenant_pinning() {
+        let (jwks, pem) = test_key_and_jwks();
+        let mut iss = issuer();
+        iss.required_claims.insert("hd".into(), "acme.com".into());
+
+        let mut ok_claims = k8s_claims();
+        ok_claims["hd"] = json!("acme.com");
+        let ok_tok = sign(&ok_claims, &pem);
+        assert!(verify_oidc_token(&ok_tok, &jwks, &iss).is_ok());
+
+        // Missing or wrong tenant claim MUST be rejected at exchange time.
+        let missing_tok = sign(&k8s_claims(), &pem);
+        assert!(matches!(
+            verify_oidc_token(&missing_tok, &jwks, &iss),
+            Err(OidcError::RequiredClaimMismatch(k)) if k == "hd"
+        ));
+
+        let mut wrong_claims = k8s_claims();
+        wrong_claims["hd"] = json!("evil.com");
+        let wrong_tok = sign(&wrong_claims, &pem);
+        assert!(matches!(
+            verify_oidc_token(&wrong_tok, &jwks, &iss),
+            Err(OidcError::RequiredClaimMismatch(k)) if k == "hd"
+        ));
     }
 
     #[test]

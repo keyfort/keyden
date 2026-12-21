@@ -4,12 +4,15 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
 
-**Credential governance for the agentic workforce.**
+**Action-bound credential firewall for workloads and autonomous AI agents.**
 
-Keyden is an open-source credential broker: workloads and AI agents get scoped,
-expiring access to secrets without ever holding raw credentials — and sensitive
-keys can be placed under threshold-split custody so no single node, cloud, or
-admin (including us) can ever reconstruct them.
+Keyden is an open-source Rust credential broker and HTTP capability firewall:
+workloads and AI agents route standard SDK calls through `/p/{service}/*`
+without ever holding raw credentials, every outbound request is evaluated
+against git-versioned capability policy and per-action quotas, high-risk calls
+pause live on the wire for request-hash-bound M-of-N human approval, and every
+decision returns an offline-verifiable Ed25519 signed receipt. (Multi-party
+threshold key custody is on the longer-term roadmap — see [`DESIGN.md`](DESIGN.md).)
 
 - Product spec: [`DESIGN.md`](DESIGN.md)
 - System architecture: [`ARCHITECTURE.md`](ARCHITECTURE.md)
