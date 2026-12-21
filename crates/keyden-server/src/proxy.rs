@@ -199,11 +199,7 @@ pub async fn proxy(
             &secret_ref,
             Operation::Read,
             Some(Delivery::Proxy),
-            &EvalContext {
-                source_ip: ctx.source_ip,
-                timestamp: ctx.timestamp,
-                action: Some(action.clone()),
-            },
+            &EvalContext::at(ctx.timestamp, ctx.source_ip).with_action(action.clone()),
             grant.as_ref(),
         );
 
@@ -221,11 +217,7 @@ pub async fn proxy(
             &secret_ref,
             Operation::Read,
             Some(Delivery::Proxy),
-            &EvalContext {
-                source_ip: ctx.source_ip,
-                timestamp: ctx.timestamp,
-                action: Some(action),
-            },
+            &EvalContext::at(ctx.timestamp, ctx.source_ip).with_action(action),
             governing_effect,
         );
         let permitted =

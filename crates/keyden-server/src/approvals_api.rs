@@ -180,11 +180,7 @@ pub async fn request_approval(
 
     // Every requested mode must evaluate to require_approval — modes
     // that are already allowed need no grant, denied modes reject.
-    let eval = EvalContext {
-        source_ip: ctx.source_ip,
-        timestamp: ctx.timestamp,
-        action: None,
-    };
+    let eval = EvalContext::at(ctx.timestamp, ctx.source_ip);
     // Approver metadata unions across modes: any listed approver may
     // vote, quorum is the strictest rule's, TTL cap is the tightest.
     // The RwLock guard must not live across `.await` — the whole scan
@@ -314,6 +310,8 @@ pub async fn request_approval(
             format!("cannot persist approval: {e}"),
         )
     })?;
+
+    state.metrics.inc("keyden_approvals_requested_total", &[]);
 
     let expires_at = unix_now() + keyden_core::approvals::PENDING_TTL.as_secs();
     let mut event = keyden_core::audit::AuditEvent::new("approval.requested");
@@ -773,7 +771,7 @@ pub(crate) async fn decide_approval(
         .map_err(store_err(&ctx.request_id))?;
 
     // Clone what we need, then mutate + persist.
-    let (requester, secret_ref, deliveries, grant_ttl, is_bound, request_hash) = {
+    let (requester, secret_ref, deliveries, grant_ttl, is_bound, request_hash, created_at) = {
         let a = store.get(&id).ok_or_else(|| {
             api_error(
                 &ctx.request_id,
@@ -789,6 +787,7 @@ pub(crate) async fn decide_approval(
             a.grant_ttl_secs,
             a.is_bound(),
             a.request_hash.clone(),
+            a.created_at,
         )
     };
 
@@ -838,6 +837,18 @@ pub(crate) async fn decide_approval(
     event.extra.insert("approval_id".into(), id.clone());
     event.extra.insert("decision".into(), decision.to_string());
     crate::record_audit(state, event).await;
+
+    if !approve {
+        let latency_ms = unix_now().saturating_sub(created_at).saturating_mul(1000);
+        state
+            .metrics
+            .observe_approval_decision("denied", latency_ms);
+    } else if quorum_reached {
+        let latency_ms = unix_now().saturating_sub(created_at).saturating_mul(1000);
+        state
+            .metrics
+            .observe_approval_decision("approved", latency_ms);
+    }
 
     // Quorum reached → for secret-scoped approvals, mint a scoped
     // grant JWT. For `exact_request` bound approvals, NEVER mint a

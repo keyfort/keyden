@@ -103,6 +103,11 @@ pub struct WhenClause {
     pub time: Option<String>,
     #[serde(default)]
     pub env: Option<String>,
+    /// Typed JSON payload predicates matched against the request body
+    /// (REST `/p/{service}/*`) or MCP tool/prompt/resource parameters
+    /// (`args.<field>` → `params.arguments.<field>`).
+    #[serde(default)]
+    pub body: BTreeMap<String, crate::predicate::Predicate>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -191,6 +196,15 @@ pub struct EvalContext {
     /// Upstream action for `access.actions` — `None` for non-proxy
     /// operations (inject/list/explain without `--action`).
     pub action: Option<Action>,
+    /// Parsed JSON payload for `when.body` predicates.
+    pub body: Option<serde_json::Value>,
+    /// Discovery-mode flag (`tools/list`, `resources/list`, `prompts/list`):
+    /// when `true`, `allow`/`require_approval` rules ignore `when.body`
+    /// (a tool conditionally allowed for some args stays discoverable),
+    /// while `deny` rules with non-empty `when.body` do NOT hide the tool
+    /// (only unconditional denies suppress discovery). Never set for
+    /// actual invocations (`tools/call`, HTTP requests).
+    pub ignore_body_predicates: bool,
 }
 
 impl EvalContext {
@@ -201,6 +215,8 @@ impl EvalContext {
             source_ip: None,
             timestamp: SystemTime::now(),
             action: None,
+            body: None,
+            ignore_body_predicates: false,
         }
     }
 
@@ -211,7 +227,31 @@ impl EvalContext {
             source_ip,
             timestamp,
             action: None,
+            body: None,
+            ignore_body_predicates: false,
         }
+    }
+
+    /// Attach an upstream action to this evaluation context.
+    #[must_use]
+    pub fn with_action(mut self, action: Action) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    /// Attach a parsed JSON request body for `when.body` predicates.
+    #[must_use]
+    pub fn with_body(mut self, body: serde_json::Value) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// Enable discovery-mode visibility checks (used only for MCP `*/list`
+    /// response filtering — never for runtime invocation enforcement).
+    #[must_use]
+    pub fn for_discovery(mut self) -> Self {
+        self.ignore_body_predicates = true;
+        self
     }
 }
 
@@ -371,6 +411,9 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                             p.name, rule.name, t
                         ));
                     }
+                }
+                for msg in crate::predicate::validate_map(&w.body) {
+                    errors.push(format!("policy '{}': rule '{}' {msg}", p.name, rule.name));
                 }
             }
             if let Some(ttl) = &rule.access.ttl {
@@ -584,10 +627,37 @@ pub fn upstream_allowed(allowlist: &[String], host: &str, port: u16) -> bool {
         .any(|pat| wildcard_match(pat, host) || wildcard_match(pat, &host_port))
 }
 
+/// Normalize an MCP action path so shorthand patterns like
+/// `"MCP host/refund_charge"` and `"MCP host/delete_*"` map cleanly onto
+/// `"/tools/refund_charge"` and `"/tools/delete_*"`, while explicit
+/// namespaces (`"/tools/..."`, `"/resources/..."`, `"/prompts/..."`,
+/// `"/rpc/..."`) and root wildcards (`"/*"`) stay intact.
+#[must_use]
+pub fn normalize_mcp_action_path(path: &str) -> String {
+    if path == "/"
+        || path == "/*"
+        || path == "/tools"
+        || path == "/resources"
+        || path == "/prompts"
+        || path == "/rpc"
+        || path.starts_with("/tools/")
+        || path.starts_with("/resources/")
+        || path.starts_with("/prompts/")
+        || path.starts_with("/rpc/")
+    {
+        path.to_string()
+    } else {
+        format!("/tools{path}")
+    }
+}
+
 /// Parse an `access.actions` pattern `"METHOD target"` where target is
 /// `*` or `host[/path-glob]` (method may be `*`). Returns
 /// `(method, host, path)` — `path` is `None` when the pattern names a
 /// bare host (matches any path on it).
+///
+/// For `MCP` patterns, shorthand paths without an explicit MCP namespace
+/// (`"MCP host/refund_charge"`) normalize to `"/tools/refund_charge"`.
 pub fn parse_action_pattern(pattern: &str) -> Option<(String, String, Option<String>)> {
     let (method, target) = pattern.split_once(' ')?;
     let method = method.trim().to_ascii_uppercase();
@@ -599,7 +669,15 @@ pub fn parse_action_pattern(pattern: &str) -> Option<(String, String, Option<Str
         return Some((method, "*".to_string(), None));
     }
     let (host, path) = match target.split_once('/') {
-        Some((h, p)) => (h, Some(format!("/{p}"))),
+        Some((h, p)) => {
+            let raw = format!("/{p}");
+            let normalized = if method == "MCP" {
+                normalize_mcp_action_path(&raw)
+            } else {
+                raw
+            };
+            (h, Some(normalized))
+        }
         None => (target, None),
     };
     if host.is_empty() {
@@ -752,8 +830,35 @@ pub fn canonicalize_action_path(raw: &str) -> Result<String, &'static str> {
     Ok(joined)
 }
 
-/// Parse a concrete action `"METHOD host/path"` for `policy test`
-/// simulations. Unlike patterns this is a request, not a glob.
+/// Validate an MCP action path (e.g. `/tools/refund_charge` or
+/// `/resources/db://prod/users`). Rejects control bytes, NUL, backslashes,
+/// and path-traversal dot segments while preserving URI schemes (`://`).
+pub fn canonicalize_mcp_action_path(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err("MCP action path must start with '/'");
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("MCP action path contains control characters");
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err("MCP action path contains forbidden delimiter");
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("%00") || lower.contains("%5c") {
+        return Err("MCP action path contains encoded control byte");
+    }
+    for seg in raw.split('/') {
+        let normalized_dots = seg.replace("%2e", ".").replace("%2E", ".");
+        if normalized_dots == "." || normalized_dots == ".." {
+            return Err("MCP action path traversal segment is not allowed");
+        }
+    }
+    Ok(normalize_mcp_action_path(raw))
+}
+
+/// Parse a concrete action `"METHOD host/path"` for `policy test` and
+/// `/admin/v1/explain` simulations. Unlike patterns this is a request,
+/// not a glob.
 #[must_use]
 pub fn parse_action(spec: &str) -> Option<Action> {
     let (method, target) = spec.split_once(' ')?;
@@ -769,7 +874,11 @@ pub fn parse_action(spec: &str) -> Option<Action> {
     if host.is_empty() {
         return None;
     }
-    let path = canonicalize_action_path(&raw_path).ok()?;
+    let path = if method == "MCP" {
+        canonicalize_mcp_action_path(&raw_path).ok()?
+    } else {
+        canonicalize_action_path(&raw_path).ok()?
+    };
     Some(Action {
         method,
         host: host.to_string(),
@@ -966,13 +1075,18 @@ fn rule_match_reason(
     // `when` clause (optional)
     match &rule.when {
         None => None,
-        Some(w) => when_match_reason(w, principal, eval),
+        Some(w) => when_match_reason(w, rule.effect, principal, eval),
     }
 }
 
 /// `None` when the `when` clause passes; `Some(reason)` for the first
 /// failing condition.
-fn when_match_reason(w: &WhenClause, principal: &Principal, eval: &EvalContext) -> Option<String> {
+fn when_match_reason(
+    w: &WhenClause,
+    effect: Effect,
+    principal: &Principal,
+    eval: &EvalContext,
+) -> Option<String> {
     if let Some(wp) = &w.principal {
         if let Some(t) = wp.principal_type {
             if principal.principal_type != t {
@@ -1036,7 +1150,155 @@ fn when_match_reason(w: &WhenClause, principal: &Principal, eval: &EvalContext) 
             return Some(format!("outside time window '{spec}' (UTC)"));
         }
     }
+    // body: typed JSON payload predicates (REST JSON body or MCP args).
+    if !w.body.is_empty() {
+        if eval.ignore_body_predicates {
+            // Discovery mode (`tools/list`, `resources/list`, `prompts/list`):
+            // A conditional `deny` (one gated on runtime payload args) must NOT
+            // suppress discovery of a tool that is allowed for other payloads;
+            // only unconditional denies hide items from `*/list`. Conversely,
+            // conditional `allow`/`require_approval` rules keep the item visible.
+            if effect == Effect::Deny {
+                return Some(
+                    "conditional deny with when.body skipped during discovery".to_string(),
+                );
+            }
+        } else if let Some(reason) = crate::predicate::evaluate_map(&w.body, eval.body.as_ref()) {
+            return Some(reason);
+        }
+    }
     None
+}
+
+/// Discovery visibility helper for MCP `tools/list`, `resources/list`, and
+/// `prompts/list` response filtering.
+///
+/// Returns `true` iff `principal` is either allowed or able to request
+/// approval for `action` on `secret_ref` (and is not unconditionally denied).
+#[must_use]
+pub fn is_mcp_target_visible(
+    policies: &[PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    action: Action,
+    base_eval: &EvalContext,
+) -> bool {
+    let eval = base_eval.clone().with_action(action).for_discovery();
+    let d = evaluate(
+        policies,
+        principal,
+        secret_ref,
+        Operation::Read,
+        Some(Delivery::Proxy),
+        &eval,
+    );
+    matches!(d.kind, DecisionKind::Allow | DecisionKind::RequireApproval)
+}
+
+/// Does `principal` have at least one non-deny proxy rule for `secret_ref`
+/// that can authorize an MCP action on `host` (allowing safe MCP lifecycle
+/// methods like `initialize`, `ping`, `tools/list` while remaining default-deny
+/// for principals with no access to the service)?
+///
+/// Unconditional whole-service `deny` rules (no `when.body`, and `actions`
+/// either empty or covering all MCP operations on `host`) win over any
+/// allow rule — preserving Keyden's deny-wins invariant on lifecycle calls.
+#[must_use]
+pub fn has_mcp_service_access(
+    policies: &[PolicyFile],
+    principal: &Principal,
+    secret_ref: &SecretRef,
+    host: &str,
+    port: u16,
+    base_eval: &EvalContext,
+) -> bool {
+    let discovery_eval = EvalContext {
+        source_ip: base_eval.source_ip,
+        timestamp: base_eval.timestamp,
+        action: None,
+        body: None,
+        ignore_body_predicates: true,
+    };
+    let full = secret_ref.as_full();
+    let rule_base_matches = |rule: &Rule| -> bool {
+        let secret_ok = rule
+            .access
+            .secrets
+            .iter()
+            .any(|pat| wildcard_match(pat, &full) || wildcard_match(pat, &secret_ref.path));
+        if !secret_ok {
+            return false;
+        }
+        let op_ok = rule
+            .access
+            .operations
+            .iter()
+            .any(|o| o == "*" || Operation::parse(o) == Some(Operation::Read));
+        if !op_ok {
+            return false;
+        }
+        let delivery_ok = rule.access.delivery.is_empty()
+            || rule
+                .access
+                .delivery
+                .iter()
+                .any(|m| m == "any" || Delivery::parse(m) == Some(Delivery::Proxy));
+        if !delivery_ok {
+            return false;
+        }
+        rule.when
+            .as_ref()
+            .is_none_or(|w| when_match_reason(w, rule.effect, principal, &discovery_eval).is_none())
+    };
+
+    // 1. Whole-service unconditional deny wins over everything.
+    for file in policies {
+        for rule in &file.rules {
+            if rule.effect != Effect::Deny {
+                continue;
+            }
+            if !rule_base_matches(rule) {
+                continue;
+            }
+            let denies_whole_service = rule.access.actions.is_empty()
+                || rule.access.actions.iter().any(|pat| {
+                    parse_action_pattern(pat).is_some_and(|(m, h, p)| {
+                        (m == "*" || m == "MCP")
+                            && (h == "*" || wildcard_match(&h, host))
+                            && matches!(p.as_deref(), None | Some("/*") | Some("*"))
+                    })
+                });
+            if denies_whole_service {
+                return false;
+            }
+        }
+    }
+
+    // 2. Otherwise require at least one allow / require_approval rule for this host.
+    for file in policies {
+        for rule in &file.rules {
+            if !matches!(rule.effect, Effect::Allow | Effect::RequireApproval) {
+                continue;
+            }
+            if !upstream_allowed(&rule.access.upstreams, host, port) {
+                continue;
+            }
+            if !rule.access.actions.is_empty() {
+                let any_mcp_for_host = rule.access.actions.iter().any(|pat| {
+                    parse_action_pattern(pat).is_some_and(|(m, h, _)| {
+                        (m == "*" || m == "MCP") && (h == "*" || wildcard_match(&h, host))
+                    })
+                });
+                if !any_mcp_for_host {
+                    continue;
+                }
+            }
+            if rule_base_matches(rule) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parse `"HH:MM-HH:MM"` into (start_minute, end_minute) UTC.
@@ -1542,14 +1804,12 @@ rules:
         );
         let p = principal_with(&[]);
         let r = SecretRef::parse("aws-sm/prod/stripe-key").unwrap();
-        let ctx = |method: &str, path: &str| EvalContext {
-            source_ip: None,
-            timestamp: SystemTime::now(),
-            action: Some(Action {
+        let ctx = |method: &str, path: &str| {
+            EvalContext::now().with_action(Action {
                 method: method.into(),
                 host: "api.stripe.com".into(),
                 path: path.into(),
-            }),
+            })
         };
         let allow = evaluate(
             &files,
@@ -1631,14 +1891,12 @@ rules:
         );
         let p = principal_with(&[]);
         let r = SecretRef::parse("aws-sm/prod/key").unwrap();
-        let ctx = |method: &str, host: &str, path: &str| EvalContext {
-            source_ip: None,
-            timestamp: SystemTime::now(),
-            action: Some(Action {
+        let ctx = |method: &str, host: &str, path: &str| {
+            EvalContext::now().with_action(Action {
                 method: method.into(),
                 host: host.into(),
                 path: path.into(),
-            }),
+            })
         };
         // DELETE anywhere is denied even though an allow rule exists.
         let d = evaluate(
@@ -1832,15 +2090,11 @@ rules:
         );
         let p = principal_with(&[]);
         let r = SecretRef::parse("aws-sm/prod/stripe-key").unwrap();
-        let ctx = EvalContext {
-            source_ip: None,
-            timestamp: SystemTime::now(),
-            action: Some(Action {
-                method: "POST".into(),
-                host: "api.stripe.com".into(),
-                path: "/v1/refunds".into(),
-            }),
-        };
+        let ctx = EvalContext::now().with_action(Action {
+            method: "POST".into(),
+            host: "api.stripe.com".into(),
+            path: "/v1/refunds".into(),
+        });
         let d = evaluate(&files, &p, &r, Operation::Read, Some(Delivery::Proxy), &ctx);
         assert_eq!(d.kind, DecisionKind::Allow);
         let q = d.action_quota.expect("quota should resolve");
@@ -1875,5 +2129,248 @@ rules:
             errs.iter().any(|e| e.contains("action_quotas spec")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn mcp_action_patterns_normalize_shorthand_and_preserve_namespaces() {
+        assert_eq!(
+            parse_action_pattern("MCP mcp.stripe.internal/refund_charge"),
+            Some((
+                "MCP".into(),
+                "mcp.stripe.internal".into(),
+                Some("/tools/refund_charge".into()),
+            ))
+        );
+        assert_eq!(
+            parse_action_pattern("MCP mcp.stripe.internal/tools/delete_*"),
+            Some((
+                "MCP".into(),
+                "mcp.stripe.internal".into(),
+                Some("/tools/delete_*".into()),
+            ))
+        );
+        assert_eq!(
+            parse_action_pattern("MCP mcp.stripe.internal/resources/db://prod/*"),
+            Some((
+                "MCP".into(),
+                "mcp.stripe.internal".into(),
+                Some("/resources/db://prod/*".into()),
+            ))
+        );
+        assert_eq!(
+            parse_action_pattern("MCP mcp.stripe.internal/prompts/*"),
+            Some((
+                "MCP".into(),
+                "mcp.stripe.internal".into(),
+                Some("/prompts/*".into()),
+            ))
+        );
+        assert_eq!(
+            parse_action_pattern("MCP mcp.stripe.internal/*"),
+            Some((
+                "MCP".into(),
+                "mcp.stripe.internal".into(),
+                Some("/*".into()),
+            ))
+        );
+        assert_eq!(
+            parse_action("MCP mcp.stripe.internal/resources/db://prod/users"),
+            Some(Action {
+                method: "MCP".into(),
+                host: "mcp.stripe.internal".into(),
+                path: "/resources/db://prod/users".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn when_body_predicates_and_mcp_discovery_visibility() {
+        let yaml = r#"
+policyVersion: 1
+name: stripe-mcp
+rules:
+  - name: deny-destructive
+    effect: deny
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP mcp.stripe.internal/delete_*"]
+  - name: deny-huge-refund
+    effect: deny
+    when:
+      body:
+        args.amount: { gt: 100000 }
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP mcp.stripe.internal/refund_charge"]
+  - name: approve-medium-refund
+    effect: require_approval
+    when:
+      body:
+        args.amount: { gt: 10000, lte: 100000 }
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP mcp.stripe.internal/refund_charge"]
+      approvers: ["role:finance"]
+      min_approvals: 1
+      approval_binding: exact_request
+  - name: allow-small-refund
+    effect: allow
+    when:
+      body:
+        args.amount: { lte: 10000 }
+        args.currency: { in: ["usd", "eur"] }
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP mcp.stripe.internal/refund_charge"]
+"#;
+        let files = vec![serde_yaml::from_str::<PolicyFile>(yaml).unwrap()];
+        assert!(lint(&files).is_empty());
+
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/stripe-mcp").unwrap();
+        let refund_action = Action {
+            method: "MCP".into(),
+            host: "mcp.stripe.internal".into(),
+            path: "/tools/refund_charge".into(),
+        };
+        let delete_action = Action {
+            method: "MCP".into(),
+            host: "mcp.stripe.internal".into(),
+            path: "/tools/delete_customer".into(),
+        };
+
+        // Small refund → Allow
+        let small = EvalContext::now()
+            .with_action(refund_action.clone())
+            .with_body(serde_json::json!({ "args": { "amount": 5000, "currency": "usd" } }));
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &small
+            )
+            .kind,
+            DecisionKind::Allow
+        );
+
+        // Medium refund → RequireApproval
+        let medium = EvalContext::now()
+            .with_action(refund_action.clone())
+            .with_body(serde_json::json!({ "args": { "amount": 25000, "currency": "usd" } }));
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &medium
+            )
+            .kind,
+            DecisionKind::RequireApproval
+        );
+
+        // Huge refund → Deny
+        let huge = EvalContext::now()
+            .with_action(refund_action.clone())
+            .with_body(serde_json::json!({ "args": { "amount": 500000, "currency": "usd" } }));
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &huge
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+
+        // Missing body fails closed
+        let no_body = EvalContext::now().with_action(refund_action.clone());
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &no_body
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+
+        // Discovery visibility: `refund_charge` stays visible (even though a
+        // conditional `deny-huge-refund` exists!), while unconditionally denied
+        // `delete_customer` is hidden.
+        assert!(is_mcp_target_visible(
+            &files,
+            &p,
+            &r,
+            refund_action,
+            &EvalContext::now()
+        ));
+        assert!(!is_mcp_target_visible(
+            &files,
+            &p,
+            &r,
+            delete_action,
+            &EvalContext::now()
+        ));
+        assert!(has_mcp_service_access(
+            &files,
+            &p,
+            &r,
+            "mcp.stripe.internal",
+            443,
+            &EvalContext::now()
+        ));
+    }
+
+    #[test]
+    fn has_mcp_service_access_respects_whole_service_deny() {
+        let yaml = r#"
+policyVersion: 1
+name: blocked
+rules:
+  - name: allow-all
+    effect: allow
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP mcp.stripe.internal/*"]
+  - name: deny-all-on-service
+    effect: deny
+    access:
+      secrets: ["aws-sm/prod/stripe-mcp"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["MCP *"]
+"#;
+        let files = vec![serde_yaml::from_str::<PolicyFile>(yaml).unwrap()];
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/stripe-mcp").unwrap();
+        assert!(!has_mcp_service_access(
+            &files,
+            &p,
+            &r,
+            "mcp.stripe.internal",
+            443,
+            &EvalContext::now()
+        ));
     }
 }
