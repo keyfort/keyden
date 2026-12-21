@@ -23,7 +23,8 @@ Pre-alpha, sprint 11. Currently implemented:
 - `keyden` CLI: `whoami`, `get`, `list`, `request`, `approvals`,
   `approve`, `deny`, `run` (inject secrets as env vars for a command),
   `auth github` (GitHub Actions OIDC → keyden token), `explain`
-  (remote policy dry-run), `breakglass`, `principal disable|enable|disabled`,
+  (remote policy dry-run), `breakglass`, `revoke`,
+  `principal disable|enable|disabled`,
   `audit query`/`audit verify-remote`, `ca init/issue`,
   `audit verify`, `policy lint`, `policy test` — broker-backed via
   `--url`/`KEYDEN_URL` with bearer JWT or mTLS client certs
@@ -35,7 +36,8 @@ Pre-alpha, sprint 11. Currently implemented:
   trace), `/admin/v1/audit` + `/audit/verify`, `/admin/v1/policies`
   (+`/reload`, `/lint`), `/admin/v1/connectors` (health probes),
   `/admin/v1/principals` kill-switch, `/admin/v1/breakglass`,
-  `/admin/v1/webhooks` — all `X-Admin-Token` gated
+  `/admin/v1/revoke` (+`/revocations`), `/admin/v1/webhooks` —
+  all `X-Admin-Token` gated
 - Auth: mTLS workload identity (primary) + bearer JWT fallback;
   per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →

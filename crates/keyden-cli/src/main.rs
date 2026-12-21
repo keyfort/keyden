@@ -161,6 +161,18 @@ enum Command {
         #[arg(long)]
         second_approver: String,
     },
+    /// Revoke access — kill switch (admin token required; API.md §2.6)
+    Revoke {
+        /// Target value: principal id (default), approval id, or
+        /// backend/path secret ref
+        value: String,
+        /// Target type: principal|approval|secret_ref
+        #[arg(long, default_value = "principal")]
+        target_type: String,
+        /// Reason recorded in the audit chain
+        #[arg(long)]
+        reason: Option<String>,
+    },
     /// Principal kill-switch management (admin token required)
     #[command(subcommand)]
     Principal(PrincipalCmd),
@@ -403,6 +415,11 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Command::Principal(p) => cmd_principal(cli.url.as_deref(), p).await,
+        Command::Revoke {
+            value,
+            target_type,
+            reason,
+        } => cmd_revoke(cli.url.as_deref(), &value, &target_type, reason.as_deref()).await,
     }
 }
 
@@ -1341,6 +1358,30 @@ async fn cmd_breakglass(url: Option<&str>, a: BreakglassArgs<'_>) -> anyhow::Res
         resp["grant_token"].as_str().unwrap_or("?")
     );
     eprintln!("use as: KEYDEN_TOKEN=<grant_token> keyden get <secret_ref>");
+    Ok(())
+}
+
+async fn cmd_revoke(
+    url: Option<&str>,
+    value: &str,
+    target_type: &str,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    require_admin(&client, "revoke access")?;
+    let mut body = serde_json::json!({
+        "target": { "type": target_type, "value": value },
+    });
+    if let Some(r) = reason {
+        body["reason"] = serde_json::json!(r);
+    }
+    let resp = client.post("/admin/v1/revoke", body).await?;
+    println!(
+        "revoked {} '{}'",
+        resp["target"]["type"].as_str().unwrap_or(target_type),
+        resp["target"]["value"].as_str().unwrap_or(value),
+    );
     Ok(())
 }
 

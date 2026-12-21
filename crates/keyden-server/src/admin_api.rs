@@ -84,6 +84,102 @@ impl DisabledStore {
     }
 }
 
+// ---------- Revocations (API.md §2.6) ----------
+
+/// Persistent revocation lists (`KEYDEN_REVOCATIONS_FILE`, default
+/// `revocations.json`):
+///
+/// - `secrets`: quarantined `backend/path` refs — denied for every
+///   principal including grant holders (checked pre-policy).
+/// - `grant_jtis`: revoked grant-token JWT ids — bearer tokens
+///   carrying these are rejected at verification time.
+///
+/// Principal revocation reuses [`DisabledStore`]. std Mutex — the
+/// store is read synchronously inside `resolve_principal`.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RevocationFile {
+    #[serde(default)]
+    secrets: BTreeSet<String>,
+    #[serde(default)]
+    grant_jtis: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct Revocations {
+    path: PathBuf,
+    inner: std::sync::Mutex<RevocationFile>,
+}
+
+impl Revocations {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let inner = match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => {
+                serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?
+            }
+            _ => RevocationFile::default(),
+        };
+        Ok(Self {
+            path,
+            inner: std::sync::Mutex::new(inner),
+        })
+    }
+
+    pub fn is_secret_revoked(&self, secret_ref_full: &str) -> bool {
+        self.inner.lock().unwrap().secrets.contains(secret_ref_full)
+    }
+
+    pub fn is_grant_revoked(&self, jti: &str) -> bool {
+        self.inner.lock().unwrap().grant_jtis.contains(jti)
+    }
+
+    /// Returns true if the set changed.
+    pub fn revoke_secret(&self, secret_ref_full: &str) -> Result<bool, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.secrets.insert(secret_ref_full.to_string()) {
+            return Ok(false);
+        }
+        drop(inner);
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Returns true if the set changed.
+    pub fn revoke_grant_jti(&self, jti: &str) -> Result<bool, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.grant_jtis.insert(jti.to_string()) {
+            return Ok(false);
+        }
+        drop(inner);
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn list(&self) -> (Vec<String>, Vec<String>) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.secrets.iter().cloned().collect(),
+            inner.grant_jtis.iter().cloned().collect(),
+        )
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        let tmp = self.path.with_extension("json.tmp");
+        let body = serde_json::to_string_pretty(&*inner)
+            .map_err(|e| format!("serialize revocations: {e}"))?;
+        std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        }
+        std::fs::rename(&tmp, &self.path)
+            .map_err(|e| format!("rename {}: {e}", self.path.display()))
+    }
+}
+
 // ---------- Audit query + verify ----------
 
 #[derive(Deserialize)]
@@ -622,5 +718,227 @@ pub async fn breakglass(
         "delivery_modes": deliveries,
         "ttl_secs": ttl,
         "expires_at": keyden_core::approvals::unix_now() + ttl,
+    })))
+}
+
+// ---------- Revoke / kill switch (API.md §2.6) ----------
+
+#[derive(Deserialize)]
+pub struct RevokeTarget {
+    /// "principal" | "approval" | "secret_ref"
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Principal id, approval id, or `backend/path` secret ref.
+    pub value: String,
+}
+
+#[derive(Deserialize)]
+pub struct RevokeRequest {
+    pub target: RevokeTarget,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Extract the `jti` claim from a JWT without verifying — used to
+/// denylist an issued grant token. The token was minted by us, so
+/// reading claims is safe; verification already happened at issuance.
+fn jwt_jti(token: &str) -> Option<String> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("jti")?.as_str().map(str::to_string)
+}
+
+/// GET /admin/v1/revocations — current revocation lists.
+pub async fn list_revocations(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, &ctx.request_id)?;
+    let (secrets, grant_jtis) = state.revocations.lock().unwrap().list();
+    Ok(Json(json!({
+        "object": "revocations",
+        "secrets": secrets,
+        "grant_jtis": grant_jtis,
+    })))
+}
+
+/// POST /admin/v1/revoke — kill switch (API.md §2.6).
+///   - principal: disables the identity (all tokens/grants dead on
+///     next request — handlers check the disabled set pre-policy).
+///   - approval: pending → force-denied; approved → its grant token's
+///     jti is denylisted so the bearer token stops working.
+///   - secret_ref: quarantines the ref — denied for everyone,
+///     including valid grant holders.
+pub async fn revoke(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers, &ctx.request_id)?;
+    let reason = body.reason.clone().unwrap_or_default();
+    let mut ev = AuditEvent::new("access.revoked");
+    ev.request_id = Some(ctx.request_id.clone());
+    ev.principal_id = Some(ctx.principal.id.clone());
+    ev.extra
+        .insert("target_type".into(), body.target.kind.clone());
+    ev.extra.insert("target".into(), body.target.value.clone());
+    if !reason.is_empty() {
+        ev.extra.insert("reason".into(), reason.clone());
+    }
+
+    match body.target.kind.as_str() {
+        "principal" => {
+            state
+                .disabled
+                .lock()
+                .await
+                .set(&body.target.value, true)
+                .map_err(|e| {
+                    api_error(
+                        &ctx.request_id,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "STORE_ERROR",
+                        e,
+                    )
+                })?;
+        }
+        "secret_ref" => {
+            let r = SecretRef::parse(&body.target.value).map_err(|e| {
+                api_error(
+                    &ctx.request_id,
+                    StatusCode::BAD_REQUEST,
+                    "VALIDATION",
+                    e.to_string(),
+                )
+            })?;
+            state
+                .revocations
+                .lock()
+                .unwrap()
+                .revoke_secret(&r.as_full())
+                .map_err(|e| {
+                    api_error(
+                        &ctx.request_id,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "STORE_ERROR",
+                        e,
+                    )
+                })?;
+        }
+        "approval" => {
+            let mut approvals = state.approvals.lock().await;
+            let approval = approvals.get_mut(&body.target.value).ok_or_else(|| {
+                api_error(
+                    &ctx.request_id,
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    format!("approval '{}' not found", body.target.value),
+                )
+            })?;
+            let now = keyden_core::approvals::unix_now();
+            match approval.effective_status(now) {
+                keyden_core::approvals::ApprovalStatus::Pending => {
+                    approval.status = keyden_core::approvals::ApprovalStatus::Denied;
+                    approval.decided_at = Some(now);
+                    approval
+                        .decisions
+                        .push(keyden_core::approvals::ApprovalDecision {
+                            approver_id: format!("admin:{}", ctx.principal.id),
+                            decision: "denied".into(),
+                            note: Some(format!("revoked: {reason}")),
+                            break_glass: false,
+                            at: now,
+                        });
+                    approvals.save().map_err(|e| {
+                        api_error(
+                            &ctx.request_id,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "STORE_ERROR",
+                            e.to_string(),
+                        )
+                    })?;
+                }
+                keyden_core::approvals::ApprovalStatus::Approved => {
+                    // The grant JWT is already minted — denylist its
+                    // jti so the bearer token dies on next use.
+                    let token = approval.grant_token.clone().ok_or_else(|| {
+                        api_error(
+                            &ctx.request_id,
+                            StatusCode::CONFLICT,
+                            "CONFLICT",
+                            "approved approval has no stored grant token",
+                        )
+                    })?;
+                    drop(approvals);
+                    let jti = jwt_jti(&token).ok_or_else(|| {
+                        api_error(
+                            &ctx.request_id,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "STORE_ERROR",
+                            "could not read jti from stored grant token",
+                        )
+                    })?;
+                    state
+                        .revocations
+                        .lock()
+                        .unwrap()
+                        .revoke_grant_jti(&jti)
+                        .map_err(|e| {
+                            api_error(
+                                &ctx.request_id,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "STORE_ERROR",
+                                e,
+                            )
+                        })?;
+                    ev.extra.insert("grant_jti".into(), jti);
+                }
+                other => {
+                    return Err(api_error(
+                        &ctx.request_id,
+                        StatusCode::CONFLICT,
+                        "CONFLICT",
+                        format!("approval is already {}", other.as_str()),
+                    ));
+                }
+            }
+        }
+        other => {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                format!(
+                    "unknown revoke target type '{other}' — expected principal|approval|secret_ref"
+                ),
+            ));
+        }
+    }
+
+    let _ = state.audit.lock().await.append(ev);
+    crate::webhooks::emit(
+        &state,
+        "access.denied",
+        json!({
+            "revocation": {
+                "target_type": body.target.kind,
+                "target": body.target.value,
+                "reason": reason,
+                "request_id": ctx.request_id,
+            },
+        }),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "object": "revocation",
+        "target": { "type": body.target.kind, "value": body.target.value },
+        "revoked": true,
     })))
 }

@@ -88,6 +88,8 @@ impl GrantScope {
 pub struct VerifiedToken {
     pub principal: Principal,
     pub grant: Option<GrantScope>,
+    /// JWT id — revocation lists match on this (API.md §2.6).
+    pub jti: String,
 }
 
 /// Issues and describes broker access tokens.
@@ -306,6 +308,7 @@ impl TokenIssuer {
             _ => None,
         };
         Ok(VerifiedToken {
+            jti: c.jti.clone(),
             principal: Principal {
                 id: c.sub,
                 principal_type,
