@@ -32,6 +32,9 @@ Pre-alpha, v0.1.0-rc. Currently implemented:
   `/v1/token` + JWKS, `/v1/token/github` (Actions OIDC exchange),
   `/v1/token/oidc` (generic OIDC issuers — K8s SA tokens →
   `k8s:<ns>/<sa>` principals), `/v1/inject`, `/v1/list`, `/v1/proxy`,
+  `/p/{service}/*` service gateway (zero-rewrite aliases, credential
+  injection, live approvals, `X-Keyden-Receipt` signed receipts,
+  response scrubbing, upstream mTLS), `/slack/interactions`,
   `/v1/approvals` (+`/use`), `/admin/v1/approvals`, `/v1/policy/status`
 - Admin plane (API.md §3): `/admin/v1/explain` (per-rule decision
   trace), `/admin/v1/audit` + `/audit/verify`, `/admin/v1/policies`
@@ -44,10 +47,15 @@ Pre-alpha, v0.1.0-rc. Currently implemented:
   per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →
   allow → default-deny), glob matching, delivery/env/time/cidr clauses,
-  `access.upstreams` egress allowlists for proxy
+  `access.upstreams` egress allowlists for proxy, `access.actions`
+  method+path capability patterns, `approval_binding: exact_request`
+  hash-bound single-use approvals, global `egress.allow` upstream
+  allowlist, sender-constrained tokens (`cnf.x5t#S256`, RFC 8705)
 - Approval workflow: M-of-N approver quorum, self-approval denied,
   24h pending expiry, grant = short-lived secret+delivery-scoped JWT
-  (≤ rule `ttl`, ≤1h hard cap)
+  (≤ rule `ttl`, ≤1h hard cap), live pause-and-approve via
+  `Prefer: wait=N` on `/p`, Slack approve/deny cards,
+  request-hash-bound single-use grants for `exact_request` rules
 - Webhooks (API.md §4): signed event delivery (`approval.requested`,
   `approval.decided` w/ grant token, `access.denied`, `webhook.test`),
   HMAC-SHA256 `X-Broker-Signature`, exponential-backoff retries,

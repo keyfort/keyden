@@ -42,12 +42,16 @@
 
 ```
 crates/
-  broker/            # server binary
-  broker-cli/        # CLI binary
-  broker-core/       # library: identity, policy, delivery, audit, store
-  broker-connectors/# secret backend implementations
-  broker-types/      # shared types (public, for SDK consumers)
-  broker-sdk/        # Rust SDK
+  keyden-server/     # axum server: identity, policy, delivery, gateway, audit
+    src/services.rs  # /p/{service} gateway: aliases, credential injection,
+                     # live approvals, receipts, scrubbing, egress, upstream mTLS
+    src/receipt.rs   # X-Keyden-Receipt JWS sign/verify
+    src/slack.rs     # Slack approval cards + signed interactions endpoint
+    src/approvals_api.rs # /v1/approvals + /admin/v1/approvals (shared decide core)
+    src/webhooks.rs  # signed event delivery (approval.*, access.denied, slack hook)
+    src/proxy.rs     # /v1/proxy upstream client + response scrubbing
+  keyden-cli/        # keyden CLI (token, inject, policy, approvals, receipt verify)
+  keyden-core/       # policy engine, approvals store, token issue/verify
 examples/
   agents/            # example agent integrations
   ci/                # GitHub Actions, GitLab CI examples
@@ -55,7 +59,7 @@ deploy/
   helm/              # Helm chart
 docs/
   adr/               # architecture decision records
-  rfc/               # spec-change proposals
+  rfc/               # spec-change proposals (RFC-0001: Action-Bound Firewall)
   THREAT-MODEL.md
 ```
 

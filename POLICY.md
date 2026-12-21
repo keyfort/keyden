@@ -115,6 +115,8 @@ rules:
 | `access.approvers` | list of roles/users | required for `require_approval` |
 | `access.min_approvals` | int | optional, default 1 — must be ≤ len(approvers) |
 | `access.upstreams` | list of host/`host:port` globs | optional — egress allowlist for `proxy` delivery; empty/absent = any host. The *first* matching rule governs, same as delivery |
+| `access.actions` | list of `"METHOD /path/glob"` strings | optional — HTTP method+path capability patterns (gateway `/p` calls). A rule whose `access.actions` is non-empty matches **only** requests satisfying at least one pattern |
+| `approval_binding` | `none` \| `exact_request` | optional, default `none` — `exact_request` binds approval to the exact method/host/path/query/body hash; grant is single-use and request-specific |
 | `when.time` | `"HH:MM-HH:MM"` daily window OR cron expression | optional |
 | `when.source_cidr` | list of CIDRs | optional |
 | `when.env` | environment name | optional — matches `principal.attributes.env` |
@@ -125,6 +127,48 @@ rules:
 - **Approver authorization**: an approver must authenticate AND map to a role/user listed in `approvers` (via `approvals.yaml` or SPIFFE attributes). Unlisted approvers get `PERMISSION_DENIED`.
 - **Self-approval**: a requester may approve their own request only if they hold `break_glass` (see §5a). Otherwise self-approval is denied and audited.
 - **`min_approvals` must be ≤ len(approvers)** — lint rejects violations.
+
+### Action-bound access (gateway `/p/{service}`)
+
+When a request arrives through a service alias (`/p/stripe/v1/charges`), the policy rule may additionally constrain **which upstream calls** the secret may perform via `access.actions`:
+
+```yaml
+- name: stripe-read
+  effect: allow
+  when: { agent_id: support-bot }
+  access:
+    secrets: ["prod/stripe/sk_live_*"]
+    operations: [read]
+    actions: ["GET /v1/charges*", "GET /v1/customers*"]   # reads only
+- name: stripe-refund
+  effect: require_approval
+  when: { agent_id: support-bot }
+  approval_binding: exact_request                            # hash-bound, single-use
+  access:
+    secrets: ["prod/stripe/sk_live_*"]
+    operations: [write]
+    actions: ["POST /v1/refunds"]
+    approvers: ["role:finance"]
+    min_approvals: 2
+```
+
+- **Pattern syntax**: `"METHOD /path/pattern"` where the path supports `*` (any chars) and `?` (single char) globs. Method is case-insensitive; path matching is case-sensitive and runs against the canonicalized path (traversal and ambiguous encodings rejected before matching).
+- **Fail-closed**: a rule with non-empty `access.actions` that does not match the request's action yields **no grant** — evaluation falls through to the next rule. A `deny` rule with matching `access.actions` denies only that action; `*` in `actions` covers all.
+- **`approval_binding: exact_request`**: the approval is bound to `sha256(method + host + canonical_path + query + body)`. The bound grant is **single-use** — `POST /v1/approvals/{id}/use` consumes it atomically; tampered or replayed uses fail closed. `approval_binding` only applies to `require_approval` rules (lint warns otherwise).
+- **Live approvals**: a request denied by `exact_request` binding can be approved in-band — the caller sends `Prefer: wait=30` (seconds, max 120) and the gateway parks the request until quorum reaches `min_approvals` or the approval expires. The granted request proceeds with the injected credential; the agent still never sees the secret.
+
+### Global egress allowlist
+
+A top-level `egress` block constrains **every** proxied upstream host regardless of which rule allowed the secret:
+
+```yaml
+egress:
+  allow: ["api.stripe.com", "api.github.com:443", "*.internal.corp"]
+```
+
+- Patterns: `host`, `host:port`, or `*.domain` wildcard. All policy files' `egress.allow` lists are unioned at load time.
+- Enforced on both `/p/{service}/*` and `/v1/proxy` before any credential injection; violations are audited and (on `/p`) return a signed `deny_egress` receipt.
+- Absent `egress` = unrestricted (backward compatible).
 
 ### 5a. Break-glass & escalation
 

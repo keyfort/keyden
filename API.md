@@ -74,7 +74,7 @@ Response `200`:
 }
 ```
 
-**Token format**: broker-issued JWT (RS256/ES256), `kid` header for key rotation, claims: `sub` (principal id), `principal_type`, `attributes`, `iat`, `exp` (≤15 min), `jti`. Broker publishes `GET /.well-known/jwks.json` for verification — required so multiple broker instances / SDKs can verify tokens without shared state.
+**Token format**: broker-issued JWT (RS256/ES256), `kid` header for key rotation, claims: `sub` (principal id), `principal_type`, `attributes`, `iat`, `exp` (≤15 min), `jti`, optional `cnf.x5t#S256` (RFC 8705 sender-constraining — when the token is issued over mTLS the JWT is bound to the client certificate's SHA-256 thumbprint and rejected on any other/no cert). Broker publishes `GET /.well-known/jwks.json` for verification — required so multiple broker instances / SDKs can verify tokens without shared state.
 
 **Refresh**: tokens are short-lived by design; callers re-run `IssueToken` with fresh workload credentials. No refresh-token flow in v1 (workload identity is the refresh mechanism).
 
@@ -242,6 +242,45 @@ Response `200`:
 ```
 
 **v1 scope**: HTTP/HTTPS upstreams, request/response bodies ≤ 1MB, upstream timeout 30s (configurable per-policy). Streaming, websocket, and DB-protocol proxying are Phase 2 — the `upstream` object is versioned to allow extension without breaking v1 clients.
+
+### 2.3a Service Gateway (`/p/{service}`)
+
+Zero-rewrite credential brokering for registered services. Agents point an unmodified SDK at `https://keyden-host/p/{service}` and Keyden injects the credential, enforces `access.actions` capability attenuation, and returns a signed receipt.
+
+```
+ANY /p/{service}/{path...}
+Authorization: Bearer <jwt>          # or mTLS client cert
+```
+
+- `{service}` resolves via `KEYDEN_SERVICES_FILE` (see `examples/services.yaml`) to `{upstream_base, credential_template, actions_enabled}`.
+- The request path + query is forwarded verbatim to `upstream_base`; caller-supplied headers/params colliding with the credential name are stripped.
+- Injected credentials + rendered values are scrubbed from upstream **response** bodies/headers before reaching the caller.
+- Upstream host must satisfy global `egress.allow` (POLICY.md §4) — violations return `403` + signed `deny_egress` receipt.
+
+**Live approvals** — when a request hits a `require_approval` + `approval_binding: exact_request` rule:
+
+```
+Prefer: wait=30                     # park up to N seconds (max 120)
+```
+
+The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. On success the response carries `X-Keyden-Approval-Id`; the bound grant is single-use. `412` = approval denied/expired; `429` = wait cap or queue full.
+
+**Receipts** — every gateway response includes `X-Keyden-Receipt`, a compact JWS (`header.payload.sig`) binding `{request_id, principal, action, upstream, status, audit_hash, jti}`. Verify offline:
+
+```
+keyden receipt verify <jwt> [--jwks-url URL] [--audit-log audit.jsonl]
+```
+
+`--audit-log` replays the hash chain and matches `audit_hash` to a sealed log event. Denied requests return a signed `deny`/`deny_egress` receipt in the error body's `details.receipt`.
+
+### 2.3b Admin: services & Slack
+
+```
+POST /admin/v1/services/reload      # atomic services.yaml reload (X-Admin-Token)
+POST /slack/interactions            # Slack v0-signed approval callbacks (public)
+```
+
+Slack approval cards post to `KEYDEN_SLACK_CHANNEL` on `approval.requested`; `Approve`/`Deny` buttons hit `/slack/interactions` (HMAC-verified, 5-min replay window). Configure via `KEYDEN_SLACK_SIGNING_SECRET`, `KEYDEN_SLACK_BOT_TOKEN`, `KEYDEN_SLACK_USER_MAP`.
 
 ### 2.4 GetMetadata
 
