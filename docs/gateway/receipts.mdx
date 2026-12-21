@@ -104,6 +104,21 @@ Because Keyden signs receipts with the same Ed25519 key published at `GET /.well
   ```
 </CodeGroup>
 
+## Denied requests are also signed
+
+Receipts are not allow-only. When the firewall **denies** a request — policy `deny`, `deny_upstream`, or global `egress` rejection — the error response body carries a signed receipt in `details.receipt` (HTTP `403`). The payload records `decision: "deny"` and `upstream.status: 0` (no upstream call was made), giving auditors tamper-proof evidence that a blocked attempt occurred — useful for incident response ("prove the agent tried `DELETE /v1/customers` and we stopped it").
+
+## Audit-chain cross-check
+
+`--audit-log` goes further than signature verification: it replays the broker's SHA-256 hash-chained audit log and proves the receipt's `audit_hash` matches a sealed event — i.e. the authorization decision is part of an **unbroken, untampered** log.
+
+```bash
+keyden receipt verify @receipt.jws --jwks ./keyden-jwks.json \
+  --audit-log /var/log/keyden/audit.jsonl
+```
+
+This fails if any prior audit record was edited, reordered, or deleted — turning the receipt from "Keyden says so" into "the chain of custody is intact."
+
 ## Token-type isolation
 
 `verify_receipt_with_jwks` enforces strict header and claim separation:
