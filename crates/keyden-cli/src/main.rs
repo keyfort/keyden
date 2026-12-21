@@ -104,6 +104,9 @@ enum Command {
     /// Authentication helpers
     #[command(subcommand)]
     Auth(AuthCmd),
+    /// Webhook endpoint management (admin token required)
+    #[command(subcommand)]
+    Webhook(WebhookCmd),
     /// Audit log tooling
     #[command(subcommand)]
     Audit(AuditCmd),
@@ -124,6 +127,32 @@ enum AuthCmd {
         /// and KEYDEN_GITHUB_AUDIENCE on the broker
         #[arg(long, env = "KEYDEN_GITHUB_AUDIENCE", default_value = "keyden")]
         audience: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WebhookCmd {
+    /// List registered webhook endpoints (signing secrets hidden)
+    List,
+    /// Register a webhook endpoint — prints the signing secret once
+    Add {
+        /// HTTPS endpoint URL (http allowed for loopback only)
+        /// NOTE: named `endpoint`, not `url` — a field named `url`
+        /// collides with the global --url arg id in clap.
+        endpoint: String,
+        /// Event names to subscribe (repeatable; default: all known)
+        #[arg(long)]
+        events: Vec<String>,
+    },
+    /// Delete a webhook endpoint
+    Remove {
+        /// Endpoint ID (wh_...)
+        id: String,
+    },
+    /// Send a signed test event to an endpoint
+    Test {
+        /// Endpoint ID (wh_...)
+        id: String,
     },
 }
 
@@ -237,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
             command,
         } => cmd_run(cli.url.as_deref(), secrets, workdir, command).await,
         Command::Auth(a) => cmd_auth(cli.url.as_deref(), a).await,
+        Command::Webhook(w) => cmd_webhook(cli.url.as_deref(), w).await,
         Command::Audit(a) => cmd_audit(a),
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
@@ -830,6 +860,82 @@ async fn cmd_auth_github(url: Option<&str>, audience: &str) -> anyhow::Result<()
         );
     }
     println!("{token}");
+    Ok(())
+}
+
+async fn cmd_webhook(url: Option<&str>, cmd: WebhookCmd) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    if client.admin_token.is_none() {
+        anyhow::bail!("set KEYDEN_ADMIN_TOKEN to manage webhooks");
+    }
+    match cmd {
+        WebhookCmd::List => {
+            let resp = client.get("/admin/v1/webhooks").await?;
+            let data = resp
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if data.is_empty() {
+                println!("no webhook endpoints");
+                return Ok(());
+            }
+            for w in data {
+                println!(
+                    "{}  {:<8} {:<50} events={}",
+                    w["id"].as_str().unwrap_or("?"),
+                    if w["enabled"].as_bool() == Some(true) {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    w["url"].as_str().unwrap_or("?"),
+                    w["events"]
+                        .as_array()
+                        .map(|e| e
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(","))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        WebhookCmd::Add { endpoint, events } => {
+            let mut body = serde_json::json!({ "url": endpoint });
+            if !events.is_empty() {
+                body["events"] = serde_json::json!(events);
+            }
+            let resp = client.post("/admin/v1/webhooks", body).await?;
+            println!("webhook {} registered", resp["id"].as_str().unwrap_or("?"));
+            println!("url:    {}", resp["url"].as_str().unwrap_or("?"));
+            println!("secret: {}", resp["secret"].as_str().unwrap_or("?"));
+            eprintln!("store this secret — it is shown only once and verifies X-Broker-Signature");
+        }
+        WebhookCmd::Remove { id } => {
+            let resp = client
+                .http
+                .delete(format!("{}/admin/v1/webhooks/{id}", client.base))
+                .header("X-Admin-Token", client.admin_token.as_deref().unwrap())
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                anyhow::bail!("delete failed: {}", resp.status());
+            }
+            println!("webhook {id} deleted");
+        }
+        WebhookCmd::Test { id } => {
+            let resp = client
+                .post(
+                    &format!("/admin/v1/webhooks/{id}/test"),
+                    serde_json::json!({}),
+                )
+                .await?;
+            println!("test event queued for {id}");
+            let _ = resp;
+        }
+    }
     Ok(())
 }
 

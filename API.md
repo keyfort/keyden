@@ -282,7 +282,9 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 | `/admin/v1/audit/verify` | GET | Verify hash-chain integrity |
 | `/admin/v1/connectors` | GET | Connector health/status |
 | `/admin/v1/principals/{id}/disable` | POST | Disable a workload/agent identity |
-| `/admin/v1/webhooks` | GET/POST/DELETE | Manage webhook endpoints |
+| `/admin/v1/webhooks` | GET/POST | List/register webhook endpoints (secret shown once) |
+| `/admin/v1/webhooks/{id}` | DELETE | Remove a webhook endpoint |
+| `/admin/v1/webhooks/{id}/test` | POST | Send a signed `webhook.test` event |
 | `/admin/v1/breakglass` | POST | Time-boxed emergency access (see §9) |
 
 **Pagination**: all list endpoints use cursor pagination — `?limit=50&cursor=<opaque>` → response includes `next_cursor`. Never offset pagination (unstable under concurrent writes).
@@ -301,7 +303,7 @@ Async events are pushed to registered HTTPS endpoints (Stripe-style):
 | `principal.disabled` | Identity revoked |
 | `audit.chain.broken` | Hash-chain verification failure — page the on-call |
 
-Delivery: HTTPS POST, JSON body `{id, type, created_at, data}`, `X-Broker-Signature` header = HMAC-SHA256 of body with per-endpoint secret, `X-Broker-Event-Id` for dedup. Retries: exponential backoff, 5 attempts. Endpoints registered via `/admin/v1/webhooks` with a verification challenge (like Stripe's webhook setup).
+Delivery: HTTPS POST (http allowed for loopback only), JSON body `{id, type, created_at, data}`, `X-Broker-Signature: t=<unix>,v1=<HMAC-SHA256(secret, "{t}.{body}")>` — Stripe-style, verifiable with the per-endpoint `whsec_` secret returned once at registration. `X-Broker-Event-Id` carries the event id for dedup. Retries: exponential backoff (1s/2s/4s/8s), 5 attempts; final failures emit a `webhook.delivery_failed` audit event. Registration fires a signed `webhook.test` challenge automatically; `POST /admin/v1/webhooks/{id}/test` re-sends one on demand. Endpoints persist in `KEYDEN_WEBHOOKS_FILE` (0600).
 
 ## 5. Health, Metrics, CLI
 

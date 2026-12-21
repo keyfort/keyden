@@ -68,10 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values)
 - Dev helper: `cargo run -p keyden-core --example mint_github` mints
   a fake GitHub OIDC token + JWKS for local exchange testing
+- Webhooks (API.md §4): admin-registered HTTPS endpoints receive
+  signed events — `approval.requested`, `approval.decided` (includes
+  grant token), `access.denied` (opt-in), `webhook.test` challenge.
+  Stripe-style `X-Broker-Signature: t=,v1=` HMAC-SHA256, event-id
+  dedup header, 5-attempt exponential backoff, failures audited.
+  Endpoints persist (0600) in `KEYDEN_WEBHOOKS_FILE`; http allowed
+  for loopback only. Admin API + `keyden webhook list/add/remove/test`
 - Stripe-style API conventions: `object` field, `Request-Id`,
   idempotency-key spec, cursor pagination spec, error envelope
 - CLI: `whoami`, `get`, `list`, `request`, `approvals`, `approve`,
-  `deny`, `run`, `auth github`, `ca init/issue`, `audit verify`,
+  `deny`, `run`, `auth github`, `webhook`, `ca init/issue`,
+  `audit verify`,
   `policy lint`, `policy test` (with `--delivery`, `--at`, `--source-ip`)
 - CI: fmt, clippy `-D warnings`, tests, `cargo audit`, `cargo deny`,
   policy lint + fixture checks

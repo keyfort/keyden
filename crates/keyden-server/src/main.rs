@@ -7,6 +7,7 @@
 
 mod approvals_api;
 mod proxy;
+mod webhooks;
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -59,6 +60,7 @@ struct Config {
     github_audience: Option<String>,
     /// JWKS endpoint for verifying GitHub OIDC tokens.
     github_jwks_url: String,
+    webhooks_file: PathBuf,
 }
 
 impl Config {
@@ -95,6 +97,8 @@ impl Config {
                 .ok()
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| keyden_core::github::GITHUB_OIDC_JWKS_URL.to_string()),
+            webhooks_file: path("KEYDEN_WEBHOOKS_FILE")
+                .unwrap_or_else(|| PathBuf::from("webhooks.json")),
         })
     }
 
@@ -118,6 +122,8 @@ struct AppState {
     proxy_client: reqwest::Client,
     /// Cached GitHub OIDC JWKS: (fetched_at, document).
     github_jwks: Mutex<Option<(SystemTime, serde_json::Value)>>,
+    /// Registered webhook endpoints (API.md §4).
+    webhooks: Mutex<keyden_core::webhooks::WebhookStore>,
 }
 
 // ---------- Rate limiting (API.md §9) ----------
@@ -518,6 +524,14 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
     tracing::info!("approvals: {}", config.approvals_file.display());
+    let webhooks =
+        keyden_core::webhooks::WebhookStore::load(&config.webhooks_file).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot load webhooks from {}: {e}",
+                config.webhooks_file.display()
+            )
+        })?;
+    tracing::info!("webhooks: {}", config.webhooks_file.display());
     let proxy_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -532,6 +546,7 @@ async fn main() -> anyhow::Result<()> {
         approvals: Mutex::new(approvals),
         proxy_client,
         github_jwks: Mutex::new(None),
+        webhooks: Mutex::new(webhooks),
     });
 
     let app = Router::new()
@@ -562,6 +577,18 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/admin/v1/approvals/{id}/decision",
             axum::routing::post(approvals_api::admin_decision),
+        )
+        .route(
+            "/admin/v1/webhooks",
+            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+        )
+        .route(
+            "/admin/v1/webhooks/{id}",
+            axum::routing::delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/admin/v1/webhooks/{id}/test",
+            axum::routing::post(webhooks::test_webhook),
         )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1607,8 +1634,10 @@ fn encode_value(bytes: &[u8]) -> serde_json::Value {
 }
 
 /// Audit a data-plane decision — records the access, never the value.
+/// Policy denials also emit the opt-in `access.denied` webhook
+/// (API.md §4) for anomaly detection.
 async fn audit_decision(
-    state: &AppState,
+    state: &Arc<AppState>,
     ctx: &RequestContext,
     event_type: &str,
     secret_ref: &SecretRef,
@@ -1634,6 +1663,21 @@ async fn audit_decision(
         event.extra.insert("source_ip".into(), ip.to_string());
     }
     let _ = state.audit.lock().await.append(event);
+
+    if decision.kind == policy::DecisionKind::Deny {
+        webhooks::emit(
+            state,
+            "access.denied",
+            json!({
+                "principal": { "id": ctx.principal.id, "type": format!("{:?}", ctx.principal.principal_type) },
+                "secret_ref": secret_ref.as_full_with_version(),
+                "reason": decision.reason.as_str(),
+                "request_id": ctx.request_id.as_str(),
+                "matched_rule": decision.matched_rule.as_deref(),
+            }),
+        )
+        .await;
+    }
 }
 
 #[cfg(test)]
