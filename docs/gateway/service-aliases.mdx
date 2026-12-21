@@ -43,6 +43,18 @@ services:
       type: query
       name: api_key
       template: "{secret}"
+
+  - name: billing-mtls
+    upstream: https://billing.internal:8443/api
+    secret_ref: vault/secret/data/billing/token
+    credential:
+      type: header
+      name: X-Service-Token
+      template: "{secret}"
+    # Optional mutual TLS — Keyden presents this client certificate to the
+    # upstream. Paths are read at startup; cert and key must be PEM files.
+    client_cert: /etc/keyden/certs/billing-client.crt
+    client_key: /etc/keyden/certs/billing-client.key
 ```
 
 <Warning>
@@ -92,6 +104,8 @@ Every `/p/{service}/*` call enforces strict isolation between the caller and ups
 4. **No redirects**: upstream redirects (`3xx`) are never followed by the broker (following a redirect could leak the injected credential to an untrusted host).
 5. **Bounded memory & metrics**: request bodies are capped at **1 MiB**, upstream responses at **4 MiB**, upstream timeout defaults to `30s` (`KEYDEN_PROXY_TIMEOUT_SECS`), and Prometheus path labels collapse `/p/{service}/...` to `/p/{service}` to prevent cardinality explosion.
 6. **Receipt anti-spoofing**: any `X-Keyden-Receipt` header returned by the upstream server is stripped before Keyden signs and attaches its own receipt.
+7. **Response scrubbing**: the injected secret and every rendered credential form (e.g. `Bearer sk_live_…`, query-param values) are redacted from upstream **response bodies and headers** before they reach the caller. An upstream that echoes the credential in an error message or reflection endpoint cannot exfiltrate it back to the agent. Redaction is literal byte matching (longest match first, minimum 8 bytes); when the body changes, `Content-Length` is dropped so clients re-frame.
+8. **Global egress allowlist**: a top-level `egress.allow` list in your policy files constrains **every** proxied upstream host regardless of which rule allowed the secret (see [Policy Language](/docs/policy-language)). Violations return `403` plus a signed `deny_egress` receipt.
 
 ## Inspecting configured services
 

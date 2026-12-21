@@ -106,3 +106,29 @@ If any check fails (for example, the caller tampers with `amount`), Keyden retur
 - **No grant-token bypass**: secret-scoped approval grants (`GrantKind::Approval`) are rejected on `exact_request` rules. Only dual-approved emergency break-glass (`GrantKind::Breakglass`) or a matching bound approval can satisfy them.
 - **No grant exchange**: `POST /v1/approvals` refuses `exact_request` rules, and `POST /v1/approvals/{id}/use` rejects bound approvals with `400 VALIDATION`.
 - **Instant abort on deny or kill switch**: if an approver denies, or an admin calls `/admin/v1/principals/{id}/disable` or `/admin/v1/revoke` while a request is paused, `approval_notify` wakes the handler immediately and returns `403 APPROVAL_DENIED` / `403 PRINCIPAL_DISABLED` / `403 SECRET_REVOKED`.
+
+## Slack approvals (chatops)
+
+Approvers can decide directly from Slack instead of polling the API. When `approval.requested` fires, Keyden posts a Block Kit card to `KEYDEN_SLACK_CHANNEL` with the request method, canonical path, service, requester, and expiry — plus **Approve** / **Deny** buttons.
+
+<Steps>
+  <Step title="Create a Slack app">
+    Enable **Interactivity** and set the Request URL to `https://keyden.internal:8400/slack/interactions`. Note the app's **Signing Secret** and install a bot token with `chat:write`.
+  </Step>
+  <Step title="Configure Keyden">
+    ```bash
+    export KEYDEN_SLACK_SIGNING_SECRET="..."   # verifies inbound v0 signatures
+    export KEYDEN_SLACK_BOT_TOKEN="xoxb-..."   # posts approval cards
+    export KEYDEN_SLACK_CHANNEL="C01234567"    # default channel for cards
+    # Optional Slack-user → Keyden-principal mapping (JSON):
+    export KEYDEN_SLACK_USER_MAP='{"U0123ABC":{"id":"human:alice","roles":["finance"]}}'
+    ```
+  </Step>
+  <Step title="Approve or deny">
+    Clicking a button POSTs a form-encoded payload to `/slack/interactions`. Keyden verifies the `v0` HMAC-SHA256 signature (5-minute replay window), maps the Slack user to a principal, runs the **same** quorum/grant/bound-approval logic as `POST /admin/v1/approvals/{id}/decide`, and updates the card ephemerally via Slack's `response_url`. Unmapped Slack users default to `slack:{user_id}` and can only satisfy approver patterns that match it.
+  </Step>
+</Steps>
+
+<Note>
+  Slack decisions are recorded in the audit log identically to API decisions (`approval.decide` with `approver.id = slack:{user}` or the mapped principal). Self-approval rules, quorum counting, and deny/expiry wake-ups behave exactly as with CLI or API approvers.
+</Note>

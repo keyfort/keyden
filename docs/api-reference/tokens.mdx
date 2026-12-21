@@ -30,6 +30,10 @@ curl -s -X POST https://keyden.internal:8400/v1/token \
   --cacert ca.crt --cert workload.crt --key workload.key | jq
 ```
 
+<Note>
+  When `/v1/token` is called over mutual TLS, the issued JWT carries `cnf.x5t#S256` — the SHA-256 thumbprint of the client certificate (RFC 8705 sender-constraining). The token is then **rejected on any other or missing certificate**, so a leaked bearer token is useless without the workload's private key. See [mTLS](/docs/auth/mtls).
+</Note>
+
 ---
 
 ## `POST /v1/token/github`

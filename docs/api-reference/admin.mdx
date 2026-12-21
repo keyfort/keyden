@@ -12,6 +12,7 @@ All `/admin/v1/*` routes require `X-Admin-Token` matching `KEYDEN_ADMIN_TOKEN` (
 | Endpoint | Description |
 | --- | --- |
 | `GET /admin/v1/services` | Lists configured `/p/{service}` aliases, upstream bases, `secret_ref` names, and credential types (never values). |
+| `POST /admin/v1/services/reload` | Atomically reloads `KEYDEN_SERVICES_FILE` — add, remove, or re-point service aliases without restarting the broker. Invalid files are rejected and the previous registry stays live. |
 | `GET /admin/v1/connectors` | Lists compiled secret backends and health status. |
 
 ## Policy management & dry-run
