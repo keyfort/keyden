@@ -18,15 +18,17 @@ admin (including us) can ever reconstruct them.
 
 ## Status
 
-Pre-alpha, sprint 8. Currently implemented:
+Pre-alpha, sprint 10. Currently implemented:
 
 - `keyden` CLI: `whoami`, `get`, `list`, `request`, `approvals`,
-  `approve`, `deny` (broker-backed via `--url`/`KEYDEN_URL` with bearer
-  JWT or mTLS client certs, or offline `static/`), `ca init/issue`,
-  `audit verify`, `policy lint`, `policy test`
+  `approve`, `deny`, `run` (inject secrets as env vars for a command),
+  `auth github` (GitHub Actions OIDC → keyden token), `ca init/issue`,
+  `audit verify`, `policy lint`, `policy test` — broker-backed via
+  `--url`/`KEYDEN_URL` with bearer JWT or mTLS client certs
 - `keyden-server`: `/healthz`, `/readyz`, `/metrics`, `/v1/whoami`,
-  `/v1/token` + JWKS, `/v1/inject`, `/v1/list`, `/v1/proxy`,
-  `/v1/approvals` (+`/use`), `/admin/v1/approvals`, `/v1/policy/status`
+  `/v1/token` + JWKS, `/v1/token/github` (Actions OIDC exchange),
+  `/v1/inject`, `/v1/list`, `/v1/proxy`, `/v1/approvals` (+`/use`),
+  `/admin/v1/approvals`, `/v1/policy/status`
 - Auth: mTLS workload identity (primary) + bearer JWT fallback;
   per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →
@@ -39,9 +41,29 @@ Pre-alpha, sprint 8. Currently implemented:
   verification
 - Connectors: `static/` (dev), `aws-sm/`, `vault/` (feature-gated)
 
-Coming in sprints 9–12: webhooks, approval notifications, GCP SM
+Coming in sprints 11–12: webhooks, approval notifications, GCP SM
 connector, remaining admin plane (`/admin/v1/explain`, revoke,
-break-glass), Helm chart.
+break-glass), Helm chart, Docker image, v0.1.0 launch.
+
+## GitHub Actions
+
+Jobs authenticate with their OIDC token — no stored secrets in the
+repo. See [`examples/ci/github-actions-keyden.yml`](examples/ci/github-actions-keyden.yml):
+
+```yaml
+permissions:
+  id-token: write
+
+- run: |
+    KEYDEN_TOKEN="$(keyden auth github --audience keyden)"
+    echo "KEYDEN_TOKEN=$KEYDEN_TOKEN" >> "$GITHUB_ENV"
+- run: keyden run --secret aws-sm/prod/api-key=API_KEY -- ./deploy.sh
+```
+
+The broker verifies the token against GitHub's JWKS and maps claims to
+a `github:{owner}/{repo}` principal — policy gates on `repository`,
+`environment`, `workflow_ref`, `event_name` attributes. Set
+`KEYDEN_GITHUB_AUDIENCE` on the broker to pin the audience.
 
 ## Quick start
 

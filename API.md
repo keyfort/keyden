@@ -78,6 +78,52 @@ Response `200`:
 
 **Refresh**: tokens are short-lived by design; callers re-run `IssueToken` with fresh workload credentials. No refresh-token flow in v1 (workload identity is the refresh mechanism).
 
+### 2.1a GitHub Actions OIDC
+
+GitHub Actions jobs mint an OIDC JWT (`permissions: id-token: write`); the broker verifies it against GitHub's JWKS and issues a principal token — the Vault-JWT-auth pattern. This endpoint is **unauthenticated** (the GitHub signature is the credential) and rate-limited by source IP.
+
+```
+POST /v1/token/github
+```
+
+Request:
+
+```json
+{ "github_token": "eyJhbGciOiJSUzI1NiIs..." }
+```
+
+Response `200`:
+
+```json
+{
+  "object": "token",
+  "access_token": "<keyden JWT>",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "principal": {
+    "id": "github:myorg/myrepo",
+    "type": "Workload",
+    "attributes": {
+      "repository": "myorg/myrepo",
+      "repository_owner": "myorg",
+      "environment": "production",
+      "event_name": "push",
+      "workflow_ref": "myorg/myrepo/.github/workflows/ci.yml@refs/heads/main",
+      "git_ref": "refs/heads/main",
+      "actor": "octocat",
+      "run_id": "12345"
+    }
+  }
+}
+```
+
+- Principal id is repo-scoped (`github:{owner}/{repo}`); workflow,
+  environment, event, ref, actor, and run claims become **attributes**
+  for `when.principal.match.attributes` policy matching.
+- `aud` is enforced when `KEYDEN_GITHUB_AUDIENCE` is set — pin it to
+  the workflow's `audience:` input. Unset accepts any audience (dev).
+- CLI: `keyden auth github` performs the whole exchange inside a job.
+
 ### 2.2 Inject
 
 Fetch a secret and return it to the caller (Mode A). The caller decides what to do with it — set env before `exec`, write a file, use in-process.

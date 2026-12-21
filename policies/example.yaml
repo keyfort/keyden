@@ -52,5 +52,22 @@ rules:
   # Egress control: `upstreams` on the governing allow rule restricts which
   # hosts proxy requests may reach. Empty/absent = any host. See POLICY.md.
 
+  # GitHub Actions identity: `keyden auth github` exchanges the job's OIDC
+  # token for a principal `github:{owner}/{repo}` whose claims become
+  # attributes — gate on repository/environment/workflow_ref/event_name.
+  # - name: github-actions-deploy
+  #   effect: allow
+  #   when:
+  #     principal:
+  #       type: workload
+  #       attributes:
+  #         repository: ["myorg/myrepo"]
+  #         environment: ["production"]
+  #         event_name: ["push", "workflow_dispatch"]
+  #   access:
+  #     secrets: ["aws-sm/prod/deploy/*"]
+  #     operations: ["read"]
+  #     delivery: ["inject"]
+
   # No catch-all deny needed — the engine default-denies unmatched requests.
   # Explicit denies are for carving exceptions out of allow rules.

@@ -87,6 +87,23 @@ enum Command {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Run a command with secrets injected as environment variables.
+    /// Secrets are fetched broker-side and never printed.
+    Run {
+        /// Secret mapping: <secret_ref>=<ENV_VAR> or
+        /// <secret_ref>=<ENV_VAR>:<json.path> (repeatable)
+        #[arg(long = "secret", value_name = "REF=ENV[:FIELD]")]
+        secrets: Vec<String>,
+        /// Working directory for the command
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Command and arguments (everything after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Authentication helpers
+    #[command(subcommand)]
+    Auth(AuthCmd),
     /// Audit log tooling
     #[command(subcommand)]
     Audit(AuditCmd),
@@ -96,6 +113,18 @@ enum Command {
     /// Policy tooling
     #[command(subcommand)]
     Policy(PolicyCmd),
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Exchange a GitHub Actions OIDC token for a keyden token.
+    /// Runs inside a workflow job with `permissions: id-token: write`.
+    Github {
+        /// OIDC audience — must match the workflow's `audience:` input
+        /// and KEYDEN_GITHUB_AUDIENCE on the broker
+        #[arg(long, env = "KEYDEN_GITHUB_AUDIENCE", default_value = "keyden")]
+        audience: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -202,6 +231,12 @@ async fn main() -> anyhow::Result<()> {
             cmd_decision(cli.url.as_deref(), &id, "approved", note).await
         }
         Command::Deny { id, note } => cmd_decision(cli.url.as_deref(), &id, "denied", note).await,
+        Command::Run {
+            secrets,
+            workdir,
+            command,
+        } => cmd_run(cli.url.as_deref(), secrets, workdir, command).await,
+        Command::Auth(a) => cmd_auth(cli.url.as_deref(), a).await,
         Command::Audit(a) => cmd_audit(a),
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
@@ -597,6 +632,204 @@ async fn cmd_decision(
     if resp["grant_token"].is_string() {
         println!("grant issued — the requester collects it via GET /v1/approvals/{id} or POST /v1/approvals/{id}/use");
     }
+    Ok(())
+}
+
+// ---------- run / auth ----------
+
+struct SecretEnv {
+    secret_ref: String,
+    env_name: String,
+    /// Optional dotted path into a JSON secret value.
+    field: Option<String>,
+}
+
+/// Parse `<secret_ref>=<ENV_VAR>` or `<secret_ref>=<ENV_VAR>:<json.path>`.
+/// `:` separates the optional field path — env var names can't contain
+/// it, and secret refs never contain `=` before the separator.
+fn parse_secret_env(spec: &str) -> anyhow::Result<SecretEnv> {
+    let (secret_ref, rest) = spec
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("--secret must be REF=ENV[:FIELD], got '{spec}'"))?;
+    let (env_name, field) = match rest.split_once(':') {
+        Some((e, f)) => (e, Some(f.to_string())),
+        None => (rest, None),
+    };
+    let valid_env = !env_name.is_empty()
+        && env_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !env_name.chars().next().unwrap().is_ascii_digit();
+    if !valid_env {
+        anyhow::bail!("invalid env var name '{env_name}' in --secret '{spec}'");
+    }
+    SecretRef::parse(secret_ref)?;
+    Ok(SecretEnv {
+        secret_ref: secret_ref.to_string(),
+        env_name: env_name.to_string(),
+        field,
+    })
+}
+
+/// Resolve the fetched secret payload to an env value: plain strings
+/// pass through, JSON objects support `:field.path` extraction or
+/// compact-JSON serialization, base64 payloads decode to bytes.
+fn env_value(
+    payload: &serde_json::Value,
+    field: Option<&str>,
+) -> anyhow::Result<std::ffi::OsString> {
+    let inner = payload
+        .get("value")
+        .ok_or_else(|| anyhow::anyhow!("broker response missing secret payload"))?;
+    if payload.get("encoding").and_then(|e| e.as_str()) == Some("base64") {
+        let b64 = inner
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("binary secret is not a string"))?;
+        let bytes = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| anyhow::anyhow!("bad base64 secret: {e}"))?
+        };
+        return Ok(os_string_from_bytes(&bytes));
+    }
+    match field {
+        Some(path) => {
+            let mut cur = inner;
+            for seg in path.split('.') {
+                cur = cur
+                    .get(seg)
+                    .ok_or_else(|| anyhow::anyhow!("secret has no field '{path}'"))?;
+            }
+            match cur {
+                serde_json::Value::String(s) => Ok(std::ffi::OsString::from(s)),
+                serde_json::Value::Null => anyhow::bail!("secret field '{path}' is null"),
+                other => Ok(std::ffi::OsString::from(other.to_string())),
+            }
+        }
+        None => match inner {
+            serde_json::Value::String(s) => Ok(std::ffi::OsString::from(s)),
+            serde_json::Value::Null => anyhow::bail!("secret value is null"),
+            other => Ok(std::ffi::OsString::from(other.to_string())),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `keyden run --secret ref=ENV -- cmd args` — fetch each secret via
+/// the broker, inject as env vars, exec the command. The child gets
+/// the secrets; keyden's own memory is the only other place they
+/// exist, and nothing is ever printed.
+async fn cmd_run(
+    url: Option<&str>,
+    specs: Vec<String>,
+    workdir: Option<PathBuf>,
+    command: Vec<String>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    if specs.is_empty() {
+        anyhow::bail!("nothing to inject — pass at least one --secret REF=ENV");
+    }
+    let mut envs = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let se = parse_secret_env(spec)?;
+        let body = client
+            .post(
+                "/v1/inject",
+                serde_json::json!({
+                    "secret_ref": se.secret_ref,
+                    "format": "raw",
+                }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("fetch {} for ${}: {e}", se.secret_ref, se.env_name))?;
+        let payload = body
+            .get("value")
+            .ok_or_else(|| anyhow::anyhow!("broker response missing 'value'"))?;
+        let value = env_value(payload, se.field.as_deref())?;
+        envs.push((se.env_name, value));
+    }
+
+    let mut proc = std::process::Command::new(&command[0]);
+    proc.args(&command[1..]);
+    for (k, v) in envs {
+        proc.env(k, v);
+    }
+    if let Some(wd) = workdir {
+        proc.current_dir(wd);
+    }
+    let status = proc.status()?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+async fn cmd_auth(url: Option<&str>, cmd: AuthCmd) -> anyhow::Result<()> {
+    match cmd {
+        AuthCmd::Github { audience } => cmd_auth_github(url, &audience).await,
+    }
+}
+
+/// `keyden auth github` — GitHub Actions OIDC → keyden token.
+/// Reads ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN (set in every Actions
+/// job), requests an OIDC JWT for `audience`, exchanges it at
+/// POST /v1/token/github, prints the keyden token to stdout.
+async fn cmd_auth_github(url: Option<&str>, audience: &str) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let req_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
+        anyhow::anyhow!(
+            "ACTIONS_ID_TOKEN_REQUEST_URL not set — `keyden auth github` runs \
+             inside GitHub Actions jobs (needs `permissions: id-token: write`)"
+        )
+    })?;
+    let req_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .map_err(|_| anyhow::anyhow!("ACTIONS_ID_TOKEN_REQUEST_TOKEN not set"))?;
+
+    let resp = reqwest::Client::new()
+        .get(&req_url)
+        .query(&[("audience", audience)])
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("bearer {req_token}"),
+        )
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await?
+        .error_for_status()?;
+    let body: serde_json::Value = resp.json().await?;
+    let github_token = body
+        .get("value")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("GitHub OIDC response missing 'value'"))?;
+
+    let client = BrokerClient::new(base)?;
+    let out = client
+        .post(
+            "/v1/token/github",
+            serde_json::json!({ "github_token": github_token }),
+        )
+        .await?;
+    let token = out
+        .get("access_token")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| anyhow::anyhow!("broker response missing access_token"))?;
+    if let Some(p) = out.get("principal") {
+        eprintln!(
+            "keyden token issued for {} ({})",
+            p["id"].as_str().unwrap_or("?"),
+            p["attributes"]["repository"].as_str().unwrap_or("?")
+        );
+    }
+    println!("{token}");
     Ok(())
 }
 
