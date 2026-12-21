@@ -52,6 +52,43 @@ rules:
   # Egress control: `upstreams` on the governing allow rule restricts which
   # hosts proxy requests may reach. Empty/absent = any host. See POLICY.md.
 
+  # Action-bound firewall (RFC-0001): `access.actions` attenuates a
+  # coarse credential to per-request capabilities — "METHOD host/path"
+  # globs. `approval_binding: exact_request` pauses the HTTP call and
+  # binds the approval to sha256(method+host+path+query+body),
+  # single-use. See docs/rfc/0001-action-bound-gateway.md.
+  # - name: stripe-reads
+  #   effect: allow
+  #   when:
+  #     principal: { type: agent, attributes: { agent: ["support-bot"] } }
+  #   access:
+  #     secrets: ["aws-sm/prod/stripe-key"]
+  #     delivery: ["proxy"]
+  #     actions:
+  #       - "GET api.stripe.com/v1/customers/*"
+  #       - "GET api.stripe.com/v1/charges/*"
+  # - name: stripe-refunds-quorum
+  #   effect: require_approval
+  #   when:
+  #     principal: { type: agent, attributes: { agent: ["support-bot"] } }
+  #   access:
+  #     secrets: ["aws-sm/prod/stripe-key"]
+  #     delivery: ["proxy"]
+  #     actions: ["POST api.stripe.com/v1/refunds"]
+  #     approvers: ["role:finance", "role:lead"]
+  #     min_approvals: 2
+  #     ttl: 5m
+  #     approval_binding: exact_request
+
+  # Global egress allowlist: when declared, EVERY proxied upstream
+  # host must match, regardless of which rules allow the secret —
+  # the literal "agents can only reach these hosts" guarantee.
+  # egress:
+  #   allow:
+  #     - "api.stripe.com"
+  #     - "api.github.com"
+  #     - "*.internal.example.com"
+
   # GitHub Actions identity: `keyden auth github` exchanges the job's OIDC
   # token for a principal `github:{owner}/{repo}` whose claims become
   # attributes — gate on repository/environment/workflow_ref/event_name.

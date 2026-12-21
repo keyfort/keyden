@@ -33,3 +33,15 @@ services:
       name: Authorization
       template: "Bearer {secret}"
     approval_wait_secs: 30
+
+  # Upstream mTLS: vendors that require mutual TLS get a dedicated
+  # client certificate (PEM file paths, loaded at startup / reload).
+  # - name: legacy-vendor
+  #   upstream: https://api.legacy-vendor.example.com
+  #   secret_ref: aws-sm/prod/vendor-key
+  #   client_cert: /etc/keyden/certs/vendor.pem
+  #   client_key: /etc/keyden/certs/vendor-key.pem
+  #   credential:
+  #     type: header
+  #     name: X-Api-Key
+  #     template: "{secret}"
