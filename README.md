@@ -37,13 +37,17 @@ Pre-alpha, sprint 10. Currently implemented:
 - Approval workflow: M-of-N approver quorum, self-approval denied,
   24h pending expiry, grant = short-lived secret+delivery-scoped JWT
   (≤ rule `ttl`, ≤1h hard cap)
+- Webhooks (API.md §4): signed event delivery (`approval.requested`,
+  `approval.decided` w/ grant token, `access.denied`, `webhook.test`),
+  HMAC-SHA256 `X-Broker-Signature`, exponential-backoff retries,
+  admin CRUD + test endpoint, `keyden webhook` CLI
 - Audit primitives: hash-chained JSONL event log with tamper-evidence
   verification
 - Connectors: `static/` (dev), `aws-sm/`, `vault/` (feature-gated)
 
-Coming in sprints 11–12: webhooks, approval notifications, GCP SM
-connector, remaining admin plane (`/admin/v1/explain`, revoke,
-break-glass), Helm chart, Docker image, v0.1.0 launch.
+Coming in sprints 11–12: GCP SM connector, remaining admin plane
+(`/admin/v1/explain`, revoke, break-glass), Helm chart, Docker image,
+v0.1.0 launch.
 
 ## GitHub Actions
 

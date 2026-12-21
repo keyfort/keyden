@@ -245,6 +245,7 @@ pub async fn request_approval(
         )
     })?;
 
+    let expires_at = unix_now() + keyden_core::approvals::PENDING_TTL.as_secs();
     let mut event = keyden_core::audit::AuditEvent::new("approval.requested");
     event.request_id = Some(ctx.request_id.clone());
     event.principal_id = Some(ctx.principal.id.clone());
@@ -254,6 +255,20 @@ pub async fn request_approval(
         .insert("secret_ref".into(), secret_ref.as_full_with_version());
     let _ = state.audit.lock().await.append(event);
 
+    crate::webhooks::emit(
+        &state,
+        "approval.requested",
+        serde_json::json!({
+            "approval_id": id,
+            "secret_ref": secret_ref.as_full(),
+            "justification": body.justification.trim(),
+            "requester": { "id": ctx.principal.id, "type": format!("{:?}", ctx.principal.principal_type) },
+            "delivery_modes": approvable.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+            "expires_at": rfc3339(expires_at),
+        }),
+    )
+    .await;
+
     tracing::info!(
         request_id = %ctx.request_id,
         approval = %id,
@@ -261,7 +276,6 @@ pub async fn request_approval(
         "approval requested"
     );
 
-    let expires_at = unix_now() + keyden_core::approvals::PENDING_TTL.as_secs();
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -366,7 +380,11 @@ pub async fn use_approval(
 
 /// `X-Admin-Token` must equal `KEYDEN_ADMIN_TOKEN`. Constant-time
 /// compare; unset env disables the admin plane entirely (fail closed).
-fn require_admin(state: &AppState, headers: &HeaderMap, request_id: &str) -> Result<(), ApiError> {
+pub(crate) fn require_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<(), ApiError> {
     let expected = state.config.admin_token.as_deref().ok_or_else(|| {
         api_error(
             request_id,
@@ -601,6 +619,12 @@ pub async fn admin_decision(
     }
 
     let approval = store.get(&id).unwrap();
+    // Requester-view JSON carries grant_token once minted (API.md §4:
+    // the decided event includes it so the requester learns without
+    // polling — the webhook endpoint is admin-registered/trusted).
+    let requester_view = approval_json(approval, &approval.requester);
+    crate::webhooks::emit(&state, "approval.decided", requester_view).await;
+
     let mut out = approval_json(approval, &ctx.principal);
     // Admin sees the token too — they minted the decision.
     out["grant_token"] = serde_json::json!(approval.grant_token);
