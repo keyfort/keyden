@@ -121,7 +121,9 @@ fn verify_signature(secret: &str, timestamp: &str, body: &[u8], signature: &str)
 /// the `payload` field, so avoid pulling in a form crate.
 fn form_value(body: &str, key: &str) -> Option<String> {
     for pair in body.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if percent_decode(k) == key {
             return Some(percent_decode(v));
         }
@@ -171,6 +173,8 @@ pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
         return;
     }
     // Extract owned fields — the spawned task outlives `data`.
+    // `bound_request` is only present for exact_request approvals;
+    // secret-scoped approvals fall back to the justification text.
     let fields: Vec<String> = [
         "secret_ref",
         "service",
@@ -192,16 +196,22 @@ pub fn notify_approval(_state: &Arc<AppState>, data: &Value) {
     tokio::spawn(async move {
         let [secret_ref, service, justification, expires_at, requester, method, path] =
             fields.try_into().unwrap_or_default();
-        let text = format!("Approval required: {} {} — {}", method, path, justification);
+        // Non-bound approvals have no bound_request — show the
+        // justification as the request line instead of empty method/path.
+        let request_line = if method.is_empty() {
+            justification.clone()
+        } else {
+            format!("`{} {}`", method, path)
+        };
+        let text = format!("Approval required: {} — {}", request_line, secret_ref);
         let blocks = json!([
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": format!(
-                        "*Approval required*\n*Request:* `{} {}`\n*Secret:* `{}`\n*Service:* `{}`\n*Requester:* `{}`\n*Expires:* {}",
-                        method,
-                        path,
+                        "*Approval required*\n*Request:* {}\n*Secret:* `{}`\n*Service:* `{}`\n*Requester:* `{}`\n*Expires:* {}",
+                        request_line,
                         secret_ref,
                         service,
                         requester,
