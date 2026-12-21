@@ -94,8 +94,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when policy denies outright (deny stays absolute). Grant tokens
   carry `grant_kind` so uses audit as `access.breakglass` + fire the
   webhook alert
+- `POST /admin/v1/revoke` + `GET /admin/v1/revocations`
+  (API.md §2.6): `principal` → kill-switch disable; `approval` →
+  pending force-denied, approved → grant token's jti denylisted so
+  the bearer token dies on next request; `secret_ref` → quarantined
+  for all principals including grant holders. Revocations persist
+  (0600) in `KEYDEN_REVOCATIONS_FILE`
 - CLI admin commands: `keyden explain`, `keyden breakglass`,
-  `keyden principal disable|enable|disabled`, `keyden audit query`
+  `keyden revoke`, `keyden principal disable|enable|disabled`,
+  `keyden audit query`
   (`--since/--event/--principal/--decision/--secret/--limit`) and
   `keyden audit verify-remote` — all via `KEYDEN_ADMIN_TOKEN`
 - CLI: `whoami`, `get`, `list`, `request`, `approvals`, `approve`,

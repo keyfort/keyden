@@ -63,6 +63,7 @@ struct Config {
     github_jwks_url: String,
     webhooks_file: PathBuf,
     disabled_file: PathBuf,
+    revocations_file: PathBuf,
 }
 
 impl Config {
@@ -103,6 +104,8 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("webhooks.json")),
             disabled_file: path("KEYDEN_DISABLED_FILE")
                 .unwrap_or_else(|| PathBuf::from("disabled.json")),
+            revocations_file: path("KEYDEN_REVOCATIONS_FILE")
+                .unwrap_or_else(|| PathBuf::from("revocations.json")),
         })
     }
 
@@ -131,6 +134,9 @@ struct AppState {
     webhooks: Mutex<keyden_core::webhooks::WebhookStore>,
     /// Disabled principal ids — the kill switch (API.md §3).
     disabled: Mutex<admin_api::DisabledStore>,
+    /// Revoked secret refs + grant-token jtis (API.md §2.6).
+    /// std Mutex — read synchronously inside `resolve_principal`.
+    revocations: std::sync::Mutex<admin_api::Revocations>,
 }
 
 // ---------- Rate limiting (API.md §9) ----------
@@ -542,6 +548,9 @@ async fn main() -> anyhow::Result<()> {
     let disabled = admin_api::DisabledStore::load(&config.disabled_file)
         .map_err(|e| anyhow::anyhow!("cannot load disabled principals: {e}"))?;
     tracing::info!("disabled principals: {}", config.disabled_file.display());
+    let revocations = admin_api::Revocations::load(&config.revocations_file)
+        .map_err(|e| anyhow::anyhow!("cannot load revocations: {e}"))?;
+    tracing::info!("revocations: {}", config.revocations_file.display());
     let proxy_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -558,6 +567,7 @@ async fn main() -> anyhow::Result<()> {
         github_jwks: Mutex::new(None),
         webhooks: Mutex::new(webhooks),
         disabled: Mutex::new(disabled),
+        revocations: std::sync::Mutex::new(revocations),
     });
 
     let app = Router::new()
@@ -631,6 +641,8 @@ async fn main() -> anyhow::Result<()> {
             "/admin/v1/breakglass",
             axum::routing::post(admin_api::breakglass),
         )
+        .route("/admin/v1/revoke", axum::routing::post(admin_api::revoke))
+        .route("/admin/v1/revocations", get(admin_api::list_revocations))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_id_middleware,
@@ -713,6 +725,14 @@ fn resolve_principal(
     if let Some((_, Some(p))) = peer {
         let grant = match bearer {
             Some(token) => match state.tokens.verify_scoped(token) {
+                Ok(v) if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) => {
+                    return Err(api_error(
+                        request_id,
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHENTICATED",
+                        "token has been revoked",
+                    ))
+                }
                 Ok(v) if v.principal.id == p.id => v.grant,
                 Ok(_) => {
                     return Err(api_error(
@@ -744,6 +764,15 @@ fn resolve_principal(
         Some(token) => state
             .tokens
             .verify_scoped(token)
+            .and_then(|v| {
+                if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) {
+                    Err(keyden_core::token::TokenError::Invalid(
+                        "token has been revoked".into(),
+                    ))
+                } else {
+                    Ok(v)
+                }
+            })
             .map(|v| (v.principal, v.grant))
             .map_err(|e| {
                 let code = match e {
@@ -1409,38 +1438,57 @@ fn api_error(
     ApiError::new(request_id, status, code, message)
 }
 
-/// Kill-switch check (API.md §3 `principals/{id}/disable`): a disabled
-/// principal is denied before policy evaluation. Denies are audited
-/// and fire the `access.denied` webhook exactly like policy denies.
+/// Pre-policy gate (API.md §2.6/§3): disabled principals and revoked
+/// secret refs are denied before policy evaluation — revocation beats
+/// every rule including grants. Denies are audited and fire the
+/// `access.denied` webhook exactly like policy denies.
 pub(crate) async fn ensure_principal_active(
     state: &Arc<AppState>,
     ctx: &RequestContext,
     secret_ref: Option<&SecretRef>,
 ) -> Result<(), ApiError> {
-    if !state.disabled.lock().await.contains(&ctx.principal.id) {
-        return Ok(());
+    if state.disabled.lock().await.contains(&ctx.principal.id) {
+        let reason = format!("principal '{}' is disabled", ctx.principal.id);
+        match secret_ref {
+            Some(r) => {
+                let decision = policy::Decision::deny(reason.clone());
+                audit_decision(state, ctx, "access.denied", r, &decision).await;
+            }
+            None => {
+                let mut ev = AuditEvent::new("access.denied");
+                ev.request_id = Some(ctx.request_id.clone());
+                ev.principal_id = Some(ctx.principal.id.clone());
+                ev.decision = Some("deny".into());
+                ev.extra.insert("reason".into(), reason.clone());
+                let _ = state.audit.lock().await.append(ev);
+            }
+        }
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "PRINCIPAL_DISABLED",
+            reason,
+        ));
     }
-    let reason = format!("principal '{}' is disabled", ctx.principal.id);
-    match secret_ref {
-        Some(r) => {
+    if let Some(r) = secret_ref {
+        if state
+            .revocations
+            .lock()
+            .unwrap()
+            .is_secret_revoked(&r.as_full())
+        {
+            let reason = format!("secret_ref '{}' is revoked", r.as_full());
             let decision = policy::Decision::deny(reason.clone());
             audit_decision(state, ctx, "access.denied", r, &decision).await;
-        }
-        None => {
-            let mut ev = AuditEvent::new("access.denied");
-            ev.request_id = Some(ctx.request_id.clone());
-            ev.principal_id = Some(ctx.principal.id.clone());
-            ev.decision = Some("deny".into());
-            ev.extra.insert("reason".into(), reason.clone());
-            let _ = state.audit.lock().await.append(ev);
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::FORBIDDEN,
+                "SECRET_REVOKED",
+                reason,
+            ));
         }
     }
-    Err(api_error(
-        &ctx.request_id,
-        StatusCode::FORBIDDEN,
-        "PRINCIPAL_DISABLED",
-        reason,
-    ))
+    Ok(())
 }
 
 /// Map a policy Decision to an HTTP error, or `None` to proceed.
