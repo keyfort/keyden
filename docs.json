@@ -42,7 +42,7 @@
     "preset": "ruled",
     "appearance": "dark"
   },
-  "favicon": "/docs/favicon.svg",
+  "favicon": "/docs/favicon.png",
   "logo": {
     "light": "/docs/logo/light.svg",
     "dark": "/docs/logo/dark.svg"
