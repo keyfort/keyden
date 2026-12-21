@@ -127,9 +127,7 @@ impl TokenIssuer {
                 let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
                 let doc = ed25519_dalek::pkcs8::EncodePrivateKey::to_pkcs8_der(&signing)
                     .map_err(|e| TokenError::Key(e.to_string()))?;
-                let mut issuer = Self::from_pkcs8_der(doc.as_bytes(), true)?;
-                issuer.kid = format!("dev-{}", issuer.kid);
-                Ok(issuer)
+                Self::from_pkcs8_der(doc.as_bytes(), true)
             }
         }
     }
@@ -162,7 +160,8 @@ impl TokenIssuer {
         let verifying_key = jsonwebtoken::DecodingKey::from_ed_components(&x)
             .map_err(|e| TokenError::Key(format!("verifying key: {e}")))?;
 
-        let kid = format!("keyden-{}", &ring_thumbprint(&x)[..16]);
+        let prefix = if ephemeral { "dev-keyden" } else { "keyden" };
+        let kid = format!("{prefix}-{}", &ring_thumbprint(&x)[..16]);
 
         let public_jwk = json!({
             "kty": "OKP",
@@ -320,6 +319,19 @@ impl TokenIssuer {
         })
     }
 
+    /// Sign an arbitrary JSON payload as a compact JWS with the same
+    /// Ed25519 key — used for action receipts (`X-Keyden-Receipt`).
+    /// The payload must already contain `iss`/`aud`/`iat`; `typ` is
+    /// set to `keyden-receipt` so verifiers can distinguish receipts
+    /// from access tokens.
+    pub fn sign_receipt(&self, payload: &Value) -> Result<String, TokenError> {
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some(self.kid.clone());
+        header.typ = Some(RECEIPT_TYP.to_string());
+        jsonwebtoken::encode(&header, payload, &self.encoding_key)
+            .map_err(|e| TokenError::Encode(e.to_string()))
+    }
+
     /// JWKS document for `/.well-known/jwks.json`.
     pub fn jwks(&self) -> Value {
         json!({ "keys": [self.public_jwk.clone()] })
@@ -328,6 +340,65 @@ impl TokenIssuer {
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
     }
+}
+
+/// Expected `aud` and header `typ` for signed action receipts.
+/// Distinct from `AUDIENCE` so a receipt JWS can never verify as a
+/// bearer access token.
+pub const RECEIPT_AUDIENCE: &str = "keyden-receipt";
+pub const RECEIPT_TYP: &str = "keyden-receipt";
+
+/// Verify an `X-Keyden-Receipt` compact JWS offline against a Keyden
+/// JWKS document (`/.well-known/jwks.json`). Returns the verified
+/// receipt claims JSON.
+///
+/// Enforces:
+/// - `alg == EdDSA`, `typ == "keyden-receipt"`, known `kid` in JWKS
+/// - `iss == "keyden"`, `aud == "keyden-receipt"`
+/// - cryptographic signature validity (receipts are historical proofs
+///   of past actions, so `exp` is not required).
+pub fn verify_receipt_with_jwks(jws: &str, jwks: &Value) -> Result<Value, TokenError> {
+    let header = jsonwebtoken::decode_header(jws)
+        .map_err(|e| TokenError::Invalid(format!("invalid receipt header: {e}")))?;
+    if header.alg != jsonwebtoken::Algorithm::EdDSA {
+        return Err(TokenError::Invalid(format!(
+            "unsupported receipt alg {:?} — expected EdDSA",
+            header.alg
+        )));
+    }
+    if header.typ.as_deref() != Some(RECEIPT_TYP) {
+        return Err(TokenError::Invalid(
+            "token is not a keyden-receipt (bad typ header)".into(),
+        ));
+    }
+    let kid = header
+        .kid
+        .ok_or_else(|| TokenError::Invalid("receipt header missing kid".into()))?;
+    let jwk_value = jwks
+        .get("keys")
+        .and_then(|k| k.as_array())
+        .and_then(|keys| {
+            keys.iter()
+                .find(|k| k.get("kid").and_then(|v| v.as_str()) == Some(kid.as_str()))
+        })
+        .ok_or_else(|| TokenError::Invalid(format!("unknown receipt signing key '{kid}'")))?;
+    let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(jwk_value.clone())
+        .map_err(|e| TokenError::Invalid(format!("invalid jwk: {e}")))?;
+    let key = jsonwebtoken::DecodingKey::from_jwk(&jwk)
+        .map_err(|e| TokenError::Invalid(format!("invalid jwk key: {e}")))?;
+
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+    validation.set_issuer(&[ISSUER]);
+    validation.set_audience(&[RECEIPT_AUDIENCE]);
+    validation.validate_exp = false;
+    validation.required_spec_claims.clear();
+    validation.required_spec_claims.insert("iss".to_string());
+    validation.required_spec_claims.insert("aud".to_string());
+    validation.required_spec_claims.insert("iat".to_string());
+
+    let data = jsonwebtoken::decode::<Value>(jws, &key, &validation)
+        .map_err(|e| TokenError::Invalid(format!("receipt verification failed: {e}")))?;
+    Ok(data.claims)
 }
 
 fn ring_thumbprint(x: &str) -> String {
@@ -462,5 +533,38 @@ mod tests {
         assert_eq!(jwks["keys"][0]["kty"], "OKP");
         assert_eq!(jwks["keys"][0]["crv"], "Ed25519");
         assert!(jwks["keys"][0]["x"].is_string());
+    }
+
+    #[test]
+    fn receipt_verifies_offline_and_cannot_act_as_bearer_token() {
+        let issuer = TokenIssuer::from_env().unwrap();
+        let payload = json!({
+            "iss": ISSUER,
+            "aud": RECEIPT_AUDIENCE,
+            "iat": 1_700_000_000u64,
+            "jti": "rcpt_1",
+            "receipt": "keyden-action-v1",
+            "request": { "method": "POST", "request_hash": "abc" }
+        });
+        let jws = issuer.sign_receipt(&payload).unwrap();
+        let claims = verify_receipt_with_jwks(&jws, &issuer.jwks()).unwrap();
+        assert_eq!(claims["jti"], "rcpt_1");
+        assert_eq!(claims["request"]["request_hash"], "abc");
+
+        // Security invariant: a receipt JWS must NEVER verify as a bearer token.
+        assert!(issuer.verify_scoped(&jws).is_err());
+
+        // And a bearer access token must NEVER verify as a receipt.
+        let p = Principal {
+            id: "agent:x".into(),
+            principal_type: PrincipalType::Agent,
+            attributes: Default::default(),
+        };
+        let access = issuer.issue(&p).unwrap();
+        assert!(verify_receipt_with_jwks(&access, &issuer.jwks()).is_err());
+
+        // A foreign JWKS key must fail verification.
+        let other = TokenIssuer::from_env().unwrap();
+        assert!(verify_receipt_with_jwks(&jws, &other.jwks()).is_err());
     }
 }

@@ -24,6 +24,8 @@ fn ctx() -> RequestContext {
             principal_type: PrincipalType::Workload,
             attributes: BTreeMap::new(),
         },
+        source_ip: None,
+        timestamp: std::time::SystemTime::now(),
     }
 }
 

@@ -101,19 +101,59 @@ pub struct Access {
     /// against the upstream `host` (or `host:port`). Empty = any host.
     #[serde(default)]
     pub upstreams: Vec<String>,
+    /// Capability patterns `"METHOD host/path-glob"` (e.g.
+    /// `"GET api.stripe.com/v1/customers/*"`, `"DELETE *"`). Non-empty
+    /// restricts the rule to proxied upstream actions; requests
+    /// without an action context (inject/list) never match.
+    /// Empty = no action restriction.
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// How a `require_approval` rule's grant is bound:
+    /// `"secret"` (default — reusable time-boxed grant token) or
+    /// `"exact_request"` (single-use grant bound to
+    /// method+host+path+body hash, approved live on the wire).
+    #[serde(default)]
+    pub approval_binding: Option<String>,
+}
+
+impl Access {
+    /// True when this rule binds approvals to an exact upstream
+    /// request hash (`approval_binding: exact_request`) rather than a
+    /// reusable secret-scoped grant token.
+    #[must_use]
+    pub fn is_exact_request_binding(&self) -> bool {
+        self.approval_binding.as_deref() == Some("exact_request")
+    }
 }
 
 // ---------- Evaluation context ----------
 
+/// An upstream API action a proxied request performs — the capability
+/// `access.actions` patterns are matched against. `path` includes the
+/// leading `/` and excludes the query string (the query is bound into
+/// the approval request hash instead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    /// Uppercase HTTP method.
+    pub method: String,
+    /// Upstream hostname (no port).
+    pub host: String,
+    /// URL path with leading `/`.
+    pub path: String,
+}
+
 /// Transport metadata a policy `when` clause can match on.
 /// Everything here comes from the request, never from the caller —
 /// a principal cannot forge its own source IP or request time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EvalContext {
     /// Client IP for `when.source_cidr`.
     pub source_ip: Option<IpAddr>,
     /// Request time for `when.time`.
     pub timestamp: SystemTime,
+    /// Upstream action for `access.actions` — `None` for non-proxy
+    /// operations (inject/list/explain without `--action`).
+    pub action: Option<Action>,
 }
 
 impl EvalContext {
@@ -123,6 +163,7 @@ impl EvalContext {
         Self {
             source_ip: None,
             timestamp: SystemTime::now(),
+            action: None,
         }
     }
 
@@ -132,6 +173,7 @@ impl EvalContext {
         Self {
             source_ip,
             timestamp,
+            action: None,
         }
     }
 }
@@ -308,6 +350,43 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
                     ));
                 }
             }
+            for act in &rule.access.actions {
+                if parse_action_pattern(act).is_none() {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has invalid access.actions entry '{}' \
+                         — expected 'METHOD host/path-glob' or 'METHOD *'",
+                        p.name, rule.name, act
+                    ));
+                }
+            }
+            if let Some(binding) = &rule.access.approval_binding {
+                if !["secret", "exact_request"].contains(&binding.as_str()) {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' has unknown approval_binding '{}' \
+                         — expected 'secret' or 'exact_request'",
+                        p.name, rule.name, binding
+                    ));
+                } else if rule.effect != Effect::RequireApproval {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' sets approval_binding '{}' \
+                         but effect is not require_approval",
+                        p.name, rule.name, binding
+                    ));
+                } else if binding == "exact_request"
+                    && !rule.access.delivery.is_empty()
+                    && !rule
+                        .access
+                        .delivery
+                        .iter()
+                        .any(|d| d == "proxy" || d == "any")
+                {
+                    errors.push(format!(
+                        "policy '{}': rule '{}' uses approval_binding 'exact_request' \
+                         which requires proxy delivery",
+                        p.name, rule.name
+                    ));
+                }
+            }
             if !rule.access.delivery.is_empty() {
                 for d in &rule.access.delivery {
                     if !["inject", "proxy", "any"].contains(&d.as_str()) {
@@ -444,6 +523,125 @@ pub fn upstream_allowed(allowlist: &[String], host: &str, port: u16) -> bool {
     allowlist
         .iter()
         .any(|pat| wildcard_match(pat, host) || wildcard_match(pat, &host_port))
+}
+
+/// Parse an `access.actions` pattern `"METHOD target"` where target is
+/// `*` or `host[/path-glob]` (method may be `*`). Returns
+/// `(method, host, path)` — `path` is `None` when the pattern names a
+/// bare host (matches any path on it).
+pub fn parse_action_pattern(pattern: &str) -> Option<(String, String, Option<String>)> {
+    let (method, target) = pattern.split_once(' ')?;
+    let method = method.trim().to_ascii_uppercase();
+    if method.is_empty() || target.trim().is_empty() {
+        return None;
+    }
+    let target = target.trim();
+    if target == "*" {
+        return Some((method, "*".to_string(), None));
+    }
+    let (host, path) = match target.split_once('/') {
+        Some((h, p)) => (h, Some(format!("/{p}"))),
+        None => (target, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((method, host.to_string(), path))
+}
+
+/// Does `action` satisfy one `access.actions` pattern?
+fn action_pattern_matches(pattern: &str, action: &Action) -> bool {
+    let Some((method, host, path)) = parse_action_pattern(pattern) else {
+        return false;
+    };
+    if method != "*" && method != action.method {
+        return false;
+    }
+    if host == "*" {
+        return true;
+    }
+    if !wildcard_match(&host, &action.host) {
+        return false;
+    }
+    match path {
+        None => true,
+        Some(p) => wildcard_match(&p, &action.path),
+    }
+}
+
+/// Does `action` match any pattern in `access.actions`?
+#[must_use]
+pub fn action_allowed(patterns: &[String], action: &Action) -> bool {
+    patterns.iter().any(|p| action_pattern_matches(p, action))
+}
+
+/// Canonicalize and validate an upstream HTTP path BEFORE both policy
+/// evaluation (`access.actions`) and upstream forwarding so Keyden
+/// and the upstream server can never disagree on which resource a
+/// path refers to.
+///
+/// Rejects:
+/// - control characters, backslashes, query/fragment delimiters
+/// - percent-encoded path delimiters (`%2f`, `%5c`) or NUL (`%00`)
+/// - dot segments (`.`, `..`) in raw OR percent-encoded form
+///   (`%2e`, `.%2e`, `%2e.`, `%2e%2e`)
+pub fn canonicalize_action_path(raw: &str) -> Result<String, &'static str> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("path contains control characters");
+    }
+    if raw.contains('\\') || raw.contains('?') || raw.contains('#') {
+        return Err("path contains forbidden delimiter");
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("%00") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err("path contains encoded delimiter or NUL byte");
+    }
+    let trailing_slash = raw.len() > 1 && raw.ends_with('/');
+    let mut out = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        // Decode %2e/%2E to catch encoded dot-segments like `.%2e` or `%2e%2e`.
+        let normalized_dots = seg.replace("%2e", ".").replace("%2E", ".");
+        if normalized_dots == "." || normalized_dots == ".." {
+            return Err("path traversal segment is not allowed");
+        }
+        out.push(seg);
+    }
+    if out.is_empty() {
+        return Ok("/".to_string());
+    }
+    let mut joined = format!("/{}", out.join("/"));
+    if trailing_slash {
+        joined.push('/');
+    }
+    Ok(joined)
+}
+
+/// Parse a concrete action `"METHOD host/path"` for `policy test`
+/// simulations. Unlike patterns this is a request, not a glob.
+#[must_use]
+pub fn parse_action(spec: &str) -> Option<Action> {
+    let (method, target) = spec.split_once(' ')?;
+    let method = method.trim().to_ascii_uppercase();
+    let target = target.trim();
+    if method.is_empty() || target.is_empty() || target == "*" {
+        return None;
+    }
+    let (host, raw_path) = match target.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (target, "/".to_string()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let path = canonicalize_action_path(&raw_path).ok()?;
+    Some(Action {
+        method,
+        host: host.to_string(),
+        path,
+    })
 }
 
 /// Parse a duration spec like `"90s"`, `"30m"`, `"1h"`, `"1h30m"`,
@@ -611,6 +809,24 @@ fn rule_match_reason(
                 d.as_str(),
                 rule.access.delivery.join(", ")
             ));
+        }
+    }
+
+    // Capability actions: non-empty `access.actions` only matches
+    // proxied requests whose method+host+path satisfy a pattern.
+    if !rule.access.actions.is_empty() {
+        let ok = eval
+            .action
+            .as_ref()
+            .is_some_and(|a| action_allowed(&rule.access.actions, a));
+        if !ok {
+            return Some(match &eval.action {
+                Some(a) => format!(
+                    "action '{} {}{}' not matched by access.actions",
+                    a.method, a.host, a.path
+                ),
+                None => "rule requires an upstream action (access.actions)".to_string(),
+            });
         }
     }
 
@@ -1172,5 +1388,246 @@ rules:
             &EvalContext::now(),
         );
         assert_eq!(direct.kind, decision.kind);
+    }
+
+    #[test]
+    fn action_patterns_match_method_host_path() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: stripe-reads
+    effect: allow
+    access:
+      secrets: ["aws-sm/prod/stripe-key"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["GET api.stripe.com/v1/customers/*"]
+"#,
+        );
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/stripe-key").unwrap();
+        let ctx = |method: &str, path: &str| EvalContext {
+            source_ip: None,
+            timestamp: SystemTime::now(),
+            action: Some(Action {
+                method: method.into(),
+                host: "api.stripe.com".into(),
+                path: path.into(),
+            }),
+        };
+        let allow = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &ctx("GET", "/v1/customers/cus_123"),
+        );
+        assert_eq!(allow.kind, DecisionKind::Allow);
+        // POST to the same path doesn't match the GET-only rule.
+        let post = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &ctx("POST", "/v1/customers"),
+        );
+        assert_eq!(post.kind, DecisionKind::Deny);
+        // Different host doesn't match.
+        let other = EvalContext {
+            action: Some(Action {
+                method: "GET".into(),
+                host: "evil.example.com".into(),
+                path: "/v1/customers".into(),
+            }),
+            ..ctx("GET", "/v1/customers")
+        };
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &other
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+        // No action context → action-restricted rules can't match.
+        assert_eq!(
+            evaluate(
+                &files,
+                &p,
+                &r,
+                Operation::Read,
+                Some(Delivery::Proxy),
+                &EvalContext::now()
+            )
+            .kind,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn action_deny_wins_and_wildcard_target() {
+        let files = eval_yaml(
+            r#"
+policyVersion: 1
+name: t
+rules:
+  - name: allow-reads
+    effect: allow
+    access:
+      secrets: ["aws-sm/prod/*"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["GET api.stripe.com/*"]
+  - name: block-deletes
+    effect: deny
+    access:
+      secrets: ["aws-sm/prod/*"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions: ["DELETE *"]
+"#,
+        );
+        let p = principal_with(&[]);
+        let r = SecretRef::parse("aws-sm/prod/key").unwrap();
+        let ctx = |method: &str, host: &str, path: &str| EvalContext {
+            source_ip: None,
+            timestamp: SystemTime::now(),
+            action: Some(Action {
+                method: method.into(),
+                host: host.into(),
+                path: path.into(),
+            }),
+        };
+        // DELETE anywhere is denied even though an allow rule exists.
+        let d = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &ctx("DELETE", "api.stripe.com", "/v1/charges/ch_1"),
+        );
+        assert_eq!(d.kind, DecisionKind::Deny);
+        assert_eq!(d.matched_rule.as_deref(), Some("block-deletes"));
+        // GET on a different host: allow rule's action doesn't match → deny.
+        let d = evaluate(
+            &files,
+            &p,
+            &r,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &ctx("GET", "other.example.com", "/x"),
+        );
+        assert_eq!(d.kind, DecisionKind::Deny);
+    }
+
+    #[test]
+    fn action_pattern_parsing() {
+        assert_eq!(
+            parse_action_pattern("GET api.stripe.com/v1/customers/*"),
+            Some((
+                "GET".to_string(),
+                "api.stripe.com".to_string(),
+                Some("/v1/customers/*".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_action_pattern("DELETE *"),
+            Some(("DELETE".to_string(), "*".to_string(), None))
+        );
+        assert_eq!(
+            parse_action_pattern("* internal.example.com"),
+            Some(("*".to_string(), "internal.example.com".to_string(), None))
+        );
+        assert_eq!(parse_action_pattern("GET"), None);
+        assert_eq!(parse_action_pattern("GET "), None);
+        assert_eq!(
+            parse_action("POST api.stripe.com/v1/refunds"),
+            Some(Action {
+                method: "POST".into(),
+                host: "api.stripe.com".into(),
+                path: "/v1/refunds".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn canonicalize_action_path_rejects_traversal_and_smuggling() {
+        assert_eq!(canonicalize_action_path("/").unwrap(), "/");
+        assert_eq!(canonicalize_action_path("").unwrap(), "/");
+        assert_eq!(
+            canonicalize_action_path("/v1//customers/cus_1/").unwrap(),
+            "/v1/customers/cus_1/"
+        );
+        for bad in [
+            "/v1/customers/../payouts",
+            "/v1/customers/./payouts",
+            "/v1/%2e%2e/payouts",
+            "/v1/.%2E/payouts",
+            "/v1/%2e/payouts",
+            "/v1/a%2fb",
+            "/v1/a%5cb",
+            "/v1/a\\b",
+            "/v1/a%00b",
+            "/v1/a\nb",
+            "/v1/a?x=1",
+            "/v1/a#frag",
+        ] {
+            assert!(
+                canonicalize_action_path(bad).is_err(),
+                "expected traversal/smuggling path '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn lint_rejects_misplaced_approval_binding() {
+        let yaml = r#"
+policyVersion: 1
+name: bad
+rules:
+  - name: allow-with-binding
+    effect: allow
+    access:
+      secrets: ["static/*"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      approval_binding: exact_request
+"#;
+        let p: PolicyFile = serde_yaml::from_str(yaml).unwrap();
+        let errs = lint(&[p]);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("effect is not require_approval")),
+            "expected lint error, got: {errs:?}"
+        );
+
+        let inject_only = r#"
+policyVersion: 1
+name: bad2
+rules:
+  - name: exact-on-inject
+    effect: require_approval
+    access:
+      secrets: ["static/*"]
+      operations: ["read"]
+      delivery: ["inject"]
+      approvers: ["role:lead"]
+      approval_binding: exact_request
+"#;
+        let p2: PolicyFile = serde_yaml::from_str(inject_only).unwrap();
+        let errs2 = lint(&[p2]);
+        assert!(
+            errs2.iter().any(|e| e.contains("requires proxy delivery")),
+            "expected proxy delivery lint error, got: {errs2:?}"
+        );
     }
 }

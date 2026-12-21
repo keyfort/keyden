@@ -65,6 +65,19 @@ pub struct ApprovalDecision {
     pub at: u64,
 }
 
+/// The exact upstream request an `exact_request`-bound approval
+/// authorizes. Approvers see method/host/path and the body hash —
+/// never the body itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundRequest {
+    pub method: String,
+    pub host: String,
+    /// Path plus query string as sent upstream.
+    pub path: String,
+    /// sha256 hex of the request body.
+    pub body_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Approval {
     pub id: String,
@@ -81,6 +94,21 @@ pub struct Approval {
     pub min_approvals: u32,
     /// Requested grant TTL in seconds (already capped by rule+hard max).
     pub grant_ttl_secs: u64,
+    /// `exact_request` bindings: sha256 over
+    /// `method\nhost\npath\nquery\nbody_sha256`. `None` for ordinary
+    /// secret-scoped approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
+    /// Display/audit copy of the bound request (no body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_request: Option<BoundRequest>,
+    /// Single-use semantics for bound approvals: how many times the
+    /// approved request may be consumed (default 1).
+    #[serde(default = "default_max_uses")]
+    pub max_uses: u32,
+    /// How many times a bound approval has been consumed.
+    #[serde(default)]
+    pub uses: u32,
     pub status: ApprovalStatus,
     pub decisions: Vec<ApprovalDecision>,
     /// Minted on approval — a scoped JWT. Stored so `GET` can return
@@ -103,6 +131,10 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
+fn default_max_uses() -> u32 {
+    1
+}
+
 impl Approval {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -113,6 +145,62 @@ impl Approval {
         approvers: Vec<String>,
         min_approvals: u32,
         grant_ttl_secs: u64,
+    ) -> Self {
+        let mut a = Self::new_bound_inner(
+            requester,
+            secret_ref,
+            justification,
+            delivery_modes,
+            approvers,
+            min_approvals,
+            grant_ttl_secs,
+            None,
+            None,
+        );
+        a.max_uses = 0; // secret-scoped approvals are consumed via grant tokens
+        a
+    }
+
+    /// An `exact_request` approval: quorum authorizes exactly one
+    /// in-flight proxied request identified by `request_hash`
+    /// (`method\nhost\npath\nquery\nbody_sha256`, hex sha256). No grant
+    /// token is minted — the waiting request consumes the approval
+    /// directly, single-use by default.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_bound(
+        requester: Principal,
+        secret_ref: String,
+        justification: String,
+        approvers: Vec<String>,
+        min_approvals: u32,
+        grant_ttl_secs: u64,
+        request_hash: String,
+        bound_request: BoundRequest,
+    ) -> Self {
+        Self::new_bound_inner(
+            requester,
+            secret_ref,
+            justification,
+            vec!["proxy".to_string()],
+            approvers,
+            min_approvals,
+            grant_ttl_secs,
+            Some(request_hash),
+            Some(bound_request),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_bound_inner(
+        requester: Principal,
+        secret_ref: String,
+        justification: String,
+        delivery_modes: Vec<String>,
+        approvers: Vec<String>,
+        min_approvals: u32,
+        grant_ttl_secs: u64,
+        request_hash: Option<String>,
+        bound_request: Option<BoundRequest>,
     ) -> Self {
         let now = unix_now();
         Self {
@@ -125,6 +213,10 @@ impl Approval {
             approvers,
             min_approvals,
             grant_ttl_secs,
+            request_hash,
+            bound_request,
+            max_uses: 1,
+            uses: 0,
             status: ApprovalStatus::Pending,
             decisions: Vec::new(),
             grant_token: None,
@@ -132,6 +224,62 @@ impl Approval {
             expires_at: now + PENDING_TTL.as_secs(),
             decided_at: None,
         }
+    }
+
+    /// True when this approval is bound to an exact upstream request
+    /// hash (`approval_binding: exact_request`).
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        self.request_hash.is_some()
+    }
+
+    /// Burn one use of a bound approval. Returns false when the
+    /// approval is not approved or `max_uses` is exhausted — callers
+    /// must treat that as "needs a fresh approval".
+    pub fn try_consume(&mut self) -> bool {
+        if self.status != ApprovalStatus::Approved || self.uses >= self.max_uses {
+            return false;
+        }
+        self.uses += 1;
+        true
+    }
+
+    /// Atomically verify and consume one use of an `exact_request`
+    /// approval. Enforces requester, secret_ref, request_hash, TTL
+    /// since approval, and single-use `max_uses`.
+    pub fn try_consume_bound(
+        &mut self,
+        requester_id: &str,
+        secret_ref: &str,
+        request_hash: &str,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if !self.is_bound() {
+            return Err("approval is not bound to an exact request");
+        }
+        if self.requester.id != requester_id {
+            return Err("approval belongs to a different principal");
+        }
+        if self.secret_ref != secret_ref {
+            return Err("approval is for a different secret_ref");
+        }
+        if self.request_hash.as_deref() != Some(request_hash) {
+            return Err("request does not match approved request digest");
+        }
+        if self.effective_status(now) != ApprovalStatus::Approved {
+            return Err("approval is not in approved state");
+        }
+        let grant_deadline = self
+            .decided_at
+            .unwrap_or(self.created_at)
+            .saturating_add(self.grant_ttl_secs);
+        if now > grant_deadline {
+            return Err("approved grant has expired");
+        }
+        if !self.try_consume() {
+            return Err("approval has already been consumed");
+        }
+        Ok(())
     }
 
     /// Lazily expire: pending past `expires_at` reports `Expired`.
@@ -450,6 +598,54 @@ mod tests {
             a.record_decision(&principal("h", &[("role", "lead")]), true, None, past),
             Err(ApprovalError::NotPending(_))
         ));
+    }
+
+    #[test]
+    fn bound_approval_is_single_use() {
+        let mut a = Approval::new_bound(
+            principal("agent:x", &[]),
+            "aws-sm/prod/key".into(),
+            "live".into(),
+            vec!["role:lead".into()],
+            1,
+            300,
+            "deadbeef".into(),
+            BoundRequest {
+                method: "POST".into(),
+                host: "api.stripe.com".into(),
+                path: "/v1/refunds".into(),
+                body_sha256: "cafe".into(),
+            },
+        );
+        let now = unix_now();
+        // Pending approvals can't be consumed.
+        assert!(!a.try_consume());
+        let lead = principal("h", &[("role", "lead")]);
+        assert!(a.record_decision(&lead, true, None, now).unwrap());
+        // Mismatched requester, secret, or digest all fail closed without burning uses.
+        assert!(a
+            .try_consume_bound("agent:other", "aws-sm/prod/key", "deadbeef", now)
+            .is_err());
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/other", "deadbeef", now)
+            .is_err());
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/key", "tampered", now)
+            .is_err());
+        // Past grant TTL fails without burning uses.
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/key", "deadbeef", now + 301)
+            .is_err());
+        assert_eq!(a.uses, 0);
+        // Exact match consumes once.
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/key", "deadbeef", now)
+            .is_ok());
+        // Second consume fails — the grant is burned.
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/key", "deadbeef", now)
+            .is_err());
+        assert_eq!(a.uses, 1);
     }
 
     #[test]
