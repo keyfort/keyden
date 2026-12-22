@@ -8,9 +8,11 @@ icon: "flask-conical"
 ## Unit + property tests
 
 ```bash
-cargo test --workspace          # all crates
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --check
+cargo test --workspace --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --all -- --check
+cargo audit
+cargo deny check
 ```
 
 ## Live connector tests
@@ -37,9 +39,9 @@ credential injection verified by the echo upstream, SSRF denial
 (metadata IP + Vault admin port), dead-upstream failure injection,
 audit hash-chain verify.
 
-The compose file requires Docker. CI builds the stack and runs
-`scripts/itest.sh` on every push and pull request. Run the same
-commands locally before a release.
+The compose file requires Docker. CI builds the broker image with
+layer cache, starts the stack, and runs `scripts/itest.sh` on every
+push and pull request. Run the same commands locally before a release.
 
 ## Load test
 

@@ -57,6 +57,7 @@ services:
       - ./.test-state:/shared
 
   keyden:
+    image: keyden-ci:local
     build:
       context: ..
       dockerfile: Dockerfile

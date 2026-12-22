@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- CI runs fmt, clippy, nextest, audit, deny, policy, web, SDK, and
+  integration as parallel jobs; audit and deny install prebuilt
+  binaries; integration rebuilds the broker image with Buildx layer
+  cache
+- Clippy and tests compile `--all-features --locked`, matching the
+  Vault and AWS connectors shipped in release and Docker builds
+
 ## [0.1.0] - 2026-12-21
 
 First tagged release. The repository stays private pending a security audit.

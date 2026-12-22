@@ -5,7 +5,12 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
 
 jobs:
   build:
@@ -18,8 +23,11 @@ jobs:
           - { os: macos-15,         target: aarch64-apple-darwin,      arch: aarch64 }
           - { os: macos-15-intel,   target: x86_64-apple-darwin,       arch: x86_64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -28,6 +36,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - uses: actions/setup-node@v4
         with:
@@ -39,6 +49,16 @@ jobs:
         run: |
           npm ci --prefix web
           npm run build --prefix web
+          git diff --exit-code -- web/dist
+
+      - name: Check tag matches workspace version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION="$(awk -F'"' '/^\[workspace.package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match workspace version $VERSION" >&2
+            exit 1
+          fi
 
       - name: Build release binaries
         run: |
@@ -67,12 +87,24 @@ jobs:
         with:
           name: ${{ env.PKG_NAME }}
           path: ${{ env.PKG_NAME }}
+          if-no-files-found: error
 
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -82,8 +114,12 @@ jobs:
 
       - name: SBOM (cargo-cyclonedx)
         run: |
-          cargo install cargo-cyclonedx --locked
-          cargo cyclonedx --format json --output dist/keyden-sbom.cdx.json
+          cargo cyclonedx \
+            --manifest-path crates/keyden-server/Cargo.toml \
+            --features aws-sm,hashicorp-vault \
+            --format json \
+            --override-filename keyden-sbom
+          cp crates/keyden-server/keyden-sbom.cdx.json dist/keyden-sbom.cdx.json
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

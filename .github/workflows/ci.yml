@@ -6,75 +6,155 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+
 jobs:
-  test:
+  fmt:
+    name: fmt
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      checks: write
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          persist-credentials: false
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Format check
         run: cargo fmt --all -- --check
 
-      - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test --workspace
-
-      - name: Security audit
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
-
-      - name: Dependency policy
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check
-
-  policy-check:
+  clippy:
+    name: clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy (deny warnings, all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Nextest
+        run: cargo nextest run --workspace --all-features --locked
+
+      - name: Doctests
+        run: cargo test --doc --workspace --all-features --locked
+
+  audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Security audit
+        run: cargo audit
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Dependency policy
+        run: cargo deny check
+
+  policy-check:
+    name: policy-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build CLI
+        run: cargo build --locked -p keyden-cli
 
       - name: Policy lint on example policies
-        run: |
-          cargo build --release -p keyden-cli
-          ./target/release/keyden policy lint --policy-dir policies
+        run: ./target/debug/keyden policy lint --policy-dir policies
 
       - name: Policy test fixtures
         run: |
-          ./target/release/keyden policy test \
+          ./target/debug/keyden policy test \
             --principal-id ci-agent --principal-type agent \
             --attr team=ml \
             --secret aws-sm/prod/api-key --op read \
             --policy-dir policies | grep -qE "decision:\s+RequireApproval"
-          ./target/release/keyden policy test \
+          ./target/debug/keyden policy test \
             --principal-id ci --principal-type workload \
             --attr env=dev \
             --secret static/dev/x --op read \
             --policy-dir policies | grep -qE "decision:\s+Allow$"
 
   web:
+    name: web
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -91,9 +171,13 @@ jobs:
         run: git diff --exit-code -- web/dist
 
   typescript-sdk:
+    name: typescript-sdk
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -107,12 +191,28 @@ jobs:
           npm run build --prefix sdks/typescript
 
   integration:
+    name: integration
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build broker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: keyden-ci:local
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Start Vault, broker, and echo upstream
-        run: docker compose -f deploy/docker-compose.test.yml up -d --build
+        run: docker compose -f deploy/docker-compose.test.yml up -d --no-build
 
       - name: Integration suite
         run: ./scripts/itest.sh
@@ -127,3 +227,33 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f deploy/docker-compose.test.yml down -v
+
+  ci:
+    name: ci
+    if: always()
+    needs:
+      - fmt
+      - clippy
+      - test
+      - audit
+      - deny
+      - policy-check
+      - web
+      - typescript-sdk
+      - integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI job to succeed
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          failed = {name: job["result"] for name, job in needs.items() if job["result"] != "success"}
+          if failed:
+              print("CI failed:", failed)
+              sys.exit(1)
+          print("all CI jobs succeeded")
+          PY
+        env:
+          NEEDS: ${{ toJSON(needs) }}
