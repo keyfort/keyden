@@ -21,6 +21,8 @@ import {
 import { Badge, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
 import { ConfirmDialog } from "../components/ui/alert-dialog";
+import { EmptyState } from "../components/ui/empty-state";
+import { TableSkeleton } from "../components/ui/list-state";
 import { CheckboxField } from "../components/ui/checkbox";
 import { ModalDialog } from "../components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
@@ -193,7 +195,7 @@ export function IntegrationsPage({
         <div>
           <h1 className="page-title">Integrations</h1>
           <p className="page-subtitle">
-            Deliver HMAC-signed security webhooks to Slack, PagerDuty, or SIEMs and verify live secret backend health.
+            Send signed alerts to your receivers, and check that secret backends are reachable.
           </p>
         </div>
         <div className="page-actions">
@@ -302,11 +304,19 @@ export function IntegrationsPage({
             )}
 
             {loadingWebhooks ? (
-              <div className="empty-state">Loading webhook endpoints…</div>
+              <TableSkeleton columns={5} label="Loading webhook endpoints" />
             ) : webhooks.length === 0 ? (
-              <div className="empty-state">
-                No webhook endpoints registered yet. Register an HTTPS receiver to stream approval, deny, and break-glass alerts.
-              </div>
+              <EmptyState
+                title="No webhook endpoints."
+                description="Register an HTTPS receiver to get approval, deny, and break-glass alerts."
+                action={
+                  canWriteWebhooks ? (
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
+                      Register webhook
+                    </button>
+                  ) : undefined
+                }
+              />
             ) : (
               <div className="table-wrap">
                 <table className="data-table">
@@ -422,9 +432,12 @@ export function IntegrationsPage({
             )}
 
             {loadingConnectors ? (
-              <div className="empty-state">Probing configured secret backends…</div>
+              <TableSkeleton columns={3} rows={3} label="Probing secret backends" />
             ) : connectors.length === 0 ? (
-              <div className="empty-state">No secret connectors configured on this broker.</div>
+              <EmptyState
+                title="No secret connectors."
+                description="Configure Vault, AWS, or a static backend so the broker can fetch credentials."
+              />
             ) : (
               <div className="table-wrap">
                 <table className="data-table">

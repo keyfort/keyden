@@ -250,6 +250,7 @@ Zero-rewrite credential brokering for registered services. Agents point an unmod
 ```
 ANY /p/{service}/{path...}
 Authorization: Bearer <jwt>          # or mTLS client cert
+X-Keyden-Token: <jwt|kd_sess_...>    # preferred when the SDK owns Authorization
 ```
 
 - `{service}` resolves via `KEYDEN_SERVICES_FILE` (see `examples/services.yaml`) to `{upstream_base, credential_template, actions_enabled}`.
@@ -272,6 +273,30 @@ keyden receipt verify <jwt> [--jwks-url URL] [--audit-log audit.jsonl]
 ```
 
 `--audit-log` replays the hash chain and matches `audit_hash` to a sealed log event. Denied requests return a signed `deny`/`deny_egress` receipt in the error body's `details.receipt`.
+
+### 2.3c Agent sessions (RFC-0003)
+
+Short-lived grants for secretless `keyden run`. The starter authenticates with mTLS or a broker JWT. The returned `kd_sess_` token can call `/p/{service}`, `/r/{host}/...`, `GET /v1/sessions/me`, `GET /v1/sessions/me/services`, `DELETE /v1/sessions/me`, and `POST /v1/check` only.
+
+```
+POST   /v1/sessions
+GET    /v1/sessions
+GET    /v1/sessions/{id}
+PATCH  /v1/sessions/{id}
+POST   /v1/sessions/{id}/pause
+POST   /v1/sessions/{id}/resume
+DELETE /v1/sessions/{id}/services/{service}
+DELETE /v1/sessions/{id}
+GET    /v1/sessions/me
+GET    /v1/sessions/me/services
+DELETE /v1/sessions/me
+POST   /v1/check
+ANY    /r/{host}/{path...}
+```
+
+`POST /v1/sessions` requires `Idempotency-Key`. Body: `{ "services": ["stripe"], "ttl": "1h", "label": "claude" }`. Empty `services` snapshots every registered alias. Response includes the token once and a `run_plan` of base-URL env vars and `keyden-managed` placeholders. The token is secret material and is not cached; replaying the same key returns `409`. Labels are at most 64 characters and reject control or invisible characters.
+
+`GET /v1/sessions` lists sessions started by the caller (`limit`, `starting_after`, `status=live|active|paused|ended|expired|all`). `PATCH` accepts `{ "label": "..." }` and/or `{ "ttl": "15m" }` / `{ "expires_at": <unix> }`. Lifetime cannot pass 8h from create. Pause makes the token fail closed with `SESSION_PAUSED` until resume. A session may lose a service; it cannot gain one. Operators use the matching `/admin/v1/sessions` routes (`sessions:read` / `sessions:write`). `/r/{host}/...` is the address form of `/p/{service}`: Keyden maps the vendor host to the registered alias and runs the same firewall. `POST /v1/check` dry-runs policy for one service call and never fetches the secret. GraphQL bodies on a `graphql` path are classified as `/graphql/query` or `/graphql/mutation` for `access.actions`. `GET /admin/v1/audit` accepts `session_id`.
 
 ### 2.3b Admin: services & Slack
 

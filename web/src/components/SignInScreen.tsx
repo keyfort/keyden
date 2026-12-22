@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { ShieldCheck, KeyRound, AlertCircle, Lock, FileCheck2, Cpu } from "lucide-react";
 import { KeydenClient, type AdminSession } from "../api/client";
+import { BrandLockup } from "./BrandLockup";
 import { KeydenMark } from "./KeydenMark";
 import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 
@@ -38,45 +39,32 @@ export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
   return (
     <div className="signin-split">
       <div className="signin-brand-pane">
-        <div className="row-gap" style={{ gap: 10 }}>
-          <span className="brand-mark" style={{ width: 28, height: 28 }}>
-            <KeydenMark width={16} height={16} />
-          </span>
-          <div>
-            <span style={{ fontWeight: 600, fontSize: 15, letterSpacing: "-0.02em", display: "block" }}>
-              Keyden
-            </span>
-            <span className="mono" style={{ fontSize: 10, letterSpacing: "0.08em", color: "#8FA196", textTransform: "uppercase" }}>
-              Credential Firewall
-            </span>
-          </div>
-        </div>
+        <BrandLockup size="lg" subtitle="Credential Firewall" inverted />
 
         <div className="signin-brand-copy">
           <span className="signin-eyebrow">Zero-Trust Credential Boundary</span>
           <h2 className="signin-heading">Agents execute actions. They never hold raw secrets.</h2>
           <p className="signin-lead">
-            Inspect HTTP and MCP gateway traffic, resolve exact-request M-of-N approvals,
-            simulate policy predicates, and verify Ed25519 receipts from a single binary.
+            Review traffic, resolve approvals, and verify receipts from one console.
           </p>
 
           <div className="signin-points">
             <div className="signin-point">
               <Lock size={15} color="#D8ED92" style={{ marginTop: 2, flexShrink: 0 }} />
               <div>
-                <strong>Broker-side injection &amp; echo scrubbing</strong> — credentials attach at TLS egress and are stripped from responses.
+                <strong>Credentials stay on the broker.</strong> They attach at egress and are stripped from responses.
               </div>
             </div>
             <div className="signin-point">
               <Cpu size={15} color="#D8ED92" style={{ marginTop: 2, flexShrink: 0 }} />
               <div>
-                <strong>MCP Streamable HTTP firewall</strong> — typed JSON predicates, anti-smuggling checks, and TOFU schema pinning.
+                <strong>MCP calls are firewalled.</strong> Tools, arguments, and schemas are checked before they leave.
               </div>
             </div>
             <div className="signin-point">
               <FileCheck2 size={15} color="#D8ED92" style={{ marginTop: 2, flexShrink: 0 }} />
               <div>
-                <strong>Cryptographic proof</strong> — SHA-256 hash-chained audit logs and offline Ed25519 action receipts.
+                <strong>Every decision is provable.</strong> Audit events are hash-chained, and receipts verify offline.
               </div>
             </div>
           </div>
@@ -91,14 +79,12 @@ export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
 
       <div className="signin-form-pane">
         <form className="signin-card" onSubmit={handleSubmit}>
-          <div className="row-gap" style={{ gap: 10 }}>
-            <span className="brand-mark">
-              <KeydenMark width={14} height={14} />
+          <div className="signin-card-brand">
+            <span className="brand-mark" aria-hidden="true">
+              <KeydenMark />
             </span>
             <div>
-              <h1 style={{ margin: 0, fontSize: 16.5, fontWeight: 600, letterSpacing: "-0.02em" }}>
-                Sign in to Keyden
-              </h1>
+              <h1 className="signin-card-title">Sign in to Keyden</h1>
               <p className="card-desc">Authenticate with an operator JWT or admin token.</p>
             </div>
           </div>

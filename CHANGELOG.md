@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Secretless agent sessions (RFC-0003): `POST /v1/sessions` mints a
+  `kd_sess_` token that can call `/p/{service}`, `/r/{host}`,
+  `GET /v1/sessions/me`, `GET /v1/sessions/me/services`,
+  `DELETE /v1/sessions/me`, and `POST /v1/check`
+- Sessions can be paused, renamed, shortened or extended within the
+  8h cap, and narrowed by removing a service. They cannot gain a
+  service after create. Lists are cursor-paginated and record
+  request counts
+- `keyden run -- cmd` starts a session, holds the token in a localhost
+  run proxy, and gives the child `keyden-managed` placeholders
+- Session tokens are stored as HMAC-SHA256 under a process pepper and
+  held as `SecretValue` after mint; secretless run strips inherited
+  vendor credential env vars and streams the run proxy
+- GraphQL classification reads top-level operations only, so a field
+  named `mutation` cannot change the policy path
+- Console, CLI, and admin APIs can list, pause, rename, narrow, and
+  end live agent sessions. Audit queries accept `session_id`
+- `/r/{host}/...` address form, `POST /v1/check`, and GraphQL
+  query/mutation classification on the reverse-proxy firewall
+- `/p/{service}` accepts `X-Keyden-Token` so unmodified SDKs can keep
+  sending a vendor or placeholder `Authorization` header
+
 ### Changed
+- `keyden run --secret REF=ENV -- cmd` remains the explicit legacy
+  inject path; omitting `--secret` is now the secretless default
 - CI runs fmt, clippy, nextest, audit, deny, policy, web, SDK, and
   integration as parallel jobs; audit and deny install prebuilt
   binaries; integration rebuilds the broker image with Buildx layer

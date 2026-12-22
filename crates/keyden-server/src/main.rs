@@ -14,6 +14,7 @@ mod proxy;
 mod receipt;
 mod rotator;
 mod services;
+mod sessions_api;
 mod slack;
 mod stats;
 mod ui;
@@ -216,6 +217,9 @@ struct AppState {
     approval_wait_sem: Arc<tokio::sync::Semaphore>,
     /// MCP runtime state: TOFU tool-schema pins & session↔principal bindings.
     mcp: mcp_gateway::McpRuntimeState,
+    /// Short-lived agent sessions (RFC-0003). std Mutex — read inside
+    /// `resolve_principal`.
+    sessions: std::sync::Mutex<keyden_core::session::SessionStore>,
     metrics: Metrics,
 }
 
@@ -609,10 +613,18 @@ impl IdempotencyStore {
             },
         );
     }
+
+    fn remove(&mut self, principal: &str, key: &str) {
+        self.entries
+            .remove(&(principal.to_string(), key.to_string()));
+    }
 }
 
 /// Extract the required `Idempotency-Key` header (API.md §1/§2.2).
-fn require_idempotency_key(headers: &HeaderMap, request_id: &str) -> Result<String, ApiError> {
+pub(crate) fn require_idempotency_key(
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<String, ApiError> {
     headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
@@ -1035,6 +1047,7 @@ async fn main() -> anyhow::Result<()> {
         approval_notify: tokio::sync::Notify::new(),
         approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
         mcp: mcp_gateway::McpRuntimeState::new(),
+        sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
         metrics: Metrics::default(),
     });
     rotator::spawn(state.clone(), rotation_jobs, rotation_locks);
@@ -1092,9 +1105,45 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/inject", axum::routing::post(inject))
         .route("/v1/list", axum::routing::post(list_secrets))
         .route("/v1/proxy", axum::routing::post(proxy::proxy))
+        .route("/v1/check", axum::routing::post(services::check))
+        .route(
+            "/v1/sessions",
+            get(sessions_api::list_own_sessions).post(sessions_api::create_session),
+        )
+        .route(
+            "/v1/sessions/me",
+            get(sessions_api::session_me).delete(sessions_api::session_me_end),
+        )
+        .route(
+            "/v1/sessions/me/services",
+            get(sessions_api::session_me_services),
+        )
+        .route(
+            "/v1/sessions/{id}",
+            get(sessions_api::get_own_session)
+                .patch(sessions_api::patch_own_session)
+                .delete(sessions_api::end_session),
+        )
+        .route(
+            "/v1/sessions/{id}/pause",
+            axum::routing::post(sessions_api::pause_own_session),
+        )
+        .route(
+            "/v1/sessions/{id}/resume",
+            axum::routing::post(sessions_api::resume_own_session),
+        )
+        .route(
+            "/v1/sessions/{id}/services/{service}",
+            axum::routing::delete(sessions_api::remove_own_service),
+        )
         .route(
             "/p/{*rest}",
             axum::routing::any(services::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/r/{*rest}",
+            axum::routing::any(services::handle_address)
                 .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_BODY_BYTES)),
         )
         .route(
@@ -1128,6 +1177,25 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         // ---- Admin plane (API.md §3) ----
         .route("/admin/v1/stats", get(stats::admin_stats))
+        .route("/admin/v1/sessions", get(sessions_api::admin_list_sessions))
+        .route(
+            "/admin/v1/sessions/{id}",
+            get(sessions_api::admin_get_session)
+                .patch(sessions_api::admin_patch_session)
+                .delete(sessions_api::admin_end_session),
+        )
+        .route(
+            "/admin/v1/sessions/{id}/pause",
+            axum::routing::post(sessions_api::admin_pause_session),
+        )
+        .route(
+            "/admin/v1/sessions/{id}/resume",
+            axum::routing::post(sessions_api::admin_resume_session),
+        )
+        .route(
+            "/admin/v1/sessions/{id}/services/{service}",
+            axum::routing::delete(sessions_api::admin_remove_service),
+        )
         .route("/admin/v1/services", get(services::admin_list_services))
         .route(
             "/admin/v1/services/reload",
@@ -1206,6 +1274,7 @@ async fn shutdown_signal() {
 pub(crate) enum AuthMethod {
     Mtls,
     BearerJwt,
+    Session,
     DevFallback,
 }
 
@@ -1214,6 +1283,7 @@ impl AuthMethod {
         match self {
             Self::Mtls => "mtls",
             Self::BearerJwt => "bearer_jwt",
+            Self::Session => "session",
             Self::DevFallback => "dev_fallback",
         }
     }
@@ -1225,104 +1295,177 @@ pub(crate) struct CallerAuth {
     pub has_grant: bool,
 }
 
-/// Resolve the caller's identity (ADR-0008):
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn keyden_token_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-keyden-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn is_keyden_credential(token: &str) -> bool {
+    keyden_core::session::is_session_token(token) || keyden_core::session::looks_like_jwt(token)
+}
+
+fn verify_jwt(
+    state: &AppState,
+    token: &str,
+    thumbprint: Option<&str>,
+    request_id: &str,
+) -> Result<keyden_core::token::VerifiedToken, ApiError> {
+    state
+        .tokens
+        .verify_scoped(token)
+        .and_then(|v| {
+            if !cnf_matches(&v, thumbprint) {
+                return Err(keyden_core::token::TokenError::Invalid(
+                    "token is sender-constrained to a different client certificate".into(),
+                ));
+            }
+            if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) {
+                Err(keyden_core::token::TokenError::Invalid(
+                    "token has been revoked".into(),
+                ))
+            } else {
+                Ok(v)
+            }
+        })
+        .map_err(|e| {
+            let code = match e {
+                keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
+                _ => "UNAUTHENTICATED",
+            };
+            api_error(request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
+        })
+}
+
+fn verify_session(
+    state: &AppState,
+    token: &str,
+    method: &axum::http::Method,
+    path: &str,
+    request_id: &str,
+) -> Result<(Principal, sessions_api::SessionScope), ApiError> {
+    if !sessions_api::session_token_allowed_on(method, path) {
+        return Err(api_error(
+            request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            "session tokens can only call /p/{service}, /r/{host}, GET /v1/sessions/me, GET /v1/sessions/me/services, DELETE /v1/sessions/me, and POST /v1/check",
+        ));
+    }
+    sessions_api::resolve_session_token(state, token).map_err(|e| match e {
+        keyden_core::session::SessionError::Expired => api_error(
+            request_id,
+            StatusCode::UNAUTHORIZED,
+            "TOKEN_EXPIRED",
+            e.to_string(),
+        ),
+        keyden_core::session::SessionError::Paused => api_error(
+            request_id,
+            StatusCode::UNAUTHORIZED,
+            "SESSION_PAUSED",
+            e.to_string(),
+        ),
+        _ => api_error(
+            request_id,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHENTICATED",
+            e.to_string(),
+        ),
+    })
+}
+
+/// Resolve the caller's identity (ADR-0008, RFC-0003):
 ///   1. mTLS client certificate → Principal (primary)
-///   2. `Authorization: Bearer <jwt>` → verified broker token (CLI/human fallback)
-///   3. plaintext dev mode only → dev principal from env
+///   2. `X-Keyden-Token` → broker JWT or session token
+///   3. `Authorization: Bearer` when the value is a Keyden JWT or session token
+///   4. plaintext dev mode only → dev principal from env
 ///
-/// Anything else is `UNAUTHENTICATED` — no silent fallback once TLS
-/// is configured, or a workload could dodge cert identity.
+/// A vendor or placeholder `Authorization` header is ignored for identity
+/// when another Keyden credential is present, and stripped before upstream
+/// dispatch. Session tokens are accepted only on `/p/*`, `/r/*`,
+/// `/v1/sessions/me`, `/v1/sessions/me/services`, `DELETE /v1/sessions/me`,
+/// and `/v1/check`.
 fn resolve_principal(
     state: &AppState,
     peer: &Option<(SocketAddr, Option<Principal>, Option<String>)>,
     headers: &HeaderMap,
+    method: &axum::http::Method,
+    path: &str,
     request_id: &str,
-) -> Result<(Principal, Option<GrantScope>, AuthMethod), ApiError> {
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+) -> Result<
+    (
+        Principal,
+        Option<GrantScope>,
+        AuthMethod,
+        Option<sessions_api::SessionScope>,
+    ),
+    ApiError,
+> {
+    let bearer = bearer_token(headers);
+    let header_token = keyden_token_header(headers);
 
-    // mTLS peer identity wins when present. A bearer token on the same
+    // mTLS peer identity wins when present. A Keyden JWT on the same
     // connection contributes only grant scope — and only when it was
-    // issued to this same principal (grants are bound to their
-    // requester; a mismatched token is rejected, not ignored).
+    // issued to this same principal. Vendor Authorization is ignored.
     if let Some((_, Some(p), thumbprint)) = peer {
-        let grant = match bearer {
-            Some(token) => match state.tokens.verify_scoped(token) {
-                Ok(v) if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) => {
-                    return Err(api_error(
-                        request_id,
-                        StatusCode::UNAUTHORIZED,
-                        "UNAUTHENTICATED",
-                        "token has been revoked",
-                    ))
-                }
-                Ok(v) if !cnf_matches(&v, thumbprint.as_deref()) => {
-                    return Err(api_error(
-                        request_id,
-                        StatusCode::UNAUTHORIZED,
-                        "UNAUTHENTICATED",
-                        "token is sender-constrained to a different client certificate",
-                    ))
-                }
-                Ok(v) if v.principal.id == p.id => v.grant,
-                Ok(_) => {
+        let grant_token = header_token
+            .or(bearer)
+            .filter(|t| keyden_core::session::looks_like_jwt(t));
+        let grant = match grant_token {
+            Some(token) => {
+                let v = verify_jwt(state, token, thumbprint.as_deref(), request_id)?;
+                if v.principal.id != p.id {
                     return Err(api_error(
                         request_id,
                         StatusCode::UNAUTHORIZED,
                         "UNAUTHENTICATED",
                         "bearer token principal does not match client certificate",
-                    ))
-                }
-                Err(e) => {
-                    let code = match e {
-                        keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
-                        _ => "UNAUTHENTICATED",
-                    };
-                    return Err(api_error(
-                        request_id,
-                        StatusCode::UNAUTHORIZED,
-                        code,
-                        e.to_string(),
                     ));
                 }
-            },
+                v.grant
+            }
             None => None,
         };
-        return Ok((p.clone(), grant, AuthMethod::Mtls));
+        return Ok((p.clone(), grant, AuthMethod::Mtls, None));
     }
 
     let peer_thumbprint = peer.as_ref().and_then(|(_, _, t)| t.as_deref());
-    match bearer {
-        Some(token) => state
-            .tokens
-            .verify_scoped(token)
-            .and_then(|v| {
-                if !cnf_matches(&v, peer_thumbprint) {
-                    return Err(keyden_core::token::TokenError::Invalid(
-                        "token is sender-constrained to a different client certificate".into(),
-                    ));
-                }
-                if state.revocations.lock().unwrap().is_grant_revoked(&v.jti) {
-                    Err(keyden_core::token::TokenError::Invalid(
-                        "token has been revoked".into(),
-                    ))
-                } else {
-                    Ok(v)
-                }
-            })
-            .map(|v| (v.principal, v.grant, AuthMethod::BearerJwt))
-            .map_err(|e| {
-                let code = match e {
-                    keyden_core::token::TokenError::Expired => "TOKEN_EXPIRED",
-                    _ => "UNAUTHENTICATED",
-                };
-                api_error(request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
-            }),
+    let credential = match (header_token, bearer) {
+        (Some(token), _) => Some(token),
+        (None, Some(token)) if is_keyden_credential(token) => Some(token),
+        (None, Some(_)) => {
+            return Err(api_error(
+                request_id,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHENTICATED",
+                "Authorization is not a Keyden credential; send X-Keyden-Token or mTLS",
+            ));
+        }
+        (None, None) => None,
+    };
+
+    match credential {
+        Some(token) if keyden_core::session::is_session_token(token) => {
+            let (principal, scope) = verify_session(state, token, method, path, request_id)?;
+            Ok((principal, None, AuthMethod::Session, Some(scope)))
+        }
+        Some(token) => {
+            let v = verify_jwt(state, token, peer_thumbprint, request_id)?;
+            Ok((v.principal, v.grant, AuthMethod::BearerJwt, None))
+        }
         None => {
             if peer.is_some() {
-                // TLS mode: connection had no usable cert identity.
                 Err(api_error(
                     request_id,
                     StatusCode::UNAUTHORIZED,
@@ -1330,7 +1473,7 @@ fn resolve_principal(
                     "no usable client certificate or bearer token",
                 ))
             } else {
-                Ok((dev_principal(), None, AuthMethod::DevFallback))
+                Ok((dev_principal(), None, AuthMethod::DevFallback, None))
             }
         }
     }
@@ -1494,17 +1637,23 @@ async fn request_id_middleware_inner(
         return resp;
     }
 
-    let (principal, grant, auth_method) =
-        match resolve_principal(&state, &peer, req.headers(), &request_id) {
-            Ok(v) => v,
-            Err(e) => {
-                let mut resp = e.into_response();
-                if let Ok(v) = HeaderValue::from_str(&request_id) {
-                    resp.headers_mut().insert("x-request-id", v);
-                }
-                return resp;
+    let (principal, grant, auth_method, session_scope) = match resolve_principal(
+        &state,
+        &peer,
+        req.headers(),
+        req.method(),
+        req.uri().path(),
+        &request_id,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut resp = e.into_response();
+            if let Ok(v) = HeaderValue::from_str(&request_id) {
+                resp.headers_mut().insert("x-request-id", v);
             }
-        };
+            return resp;
+        }
+    };
 
     // Per-principal request rate limit (API.md §9).
     let rate_key = format!("req:{}", principal.id);
@@ -1563,6 +1712,7 @@ async fn request_id_middleware_inner(
     req.extensions_mut().insert(ctx);
     req.extensions_mut().insert(principal.clone());
     req.extensions_mut().insert(grant);
+    req.extensions_mut().insert(session_scope.clone());
 
     let mut event = AuditEvent::new("http.request");
     event.request_id = Some(request_id.clone());
@@ -1574,6 +1724,9 @@ async fn request_id_middleware_inner(
     event
         .extra
         .insert("path".into(), req.uri().path().to_string());
+    if let Some(scope) = &session_scope {
+        event.extra.insert("session_id".into(), scope.id.clone());
+    }
     if let Some((addr, _, _)) = peer {
         event.extra.insert("remote".into(), addr.to_string());
     }
@@ -3138,6 +3291,7 @@ services:
                     MAX_CONCURRENT_APPROVAL_WAITS,
                 )),
                 mcp: mcp_gateway::McpRuntimeState::new(),
+                sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
                 metrics: Metrics::default(),
             });
 
@@ -3322,6 +3476,399 @@ services:
             .unwrap();
         assert_eq!(svc_list["data"].as_array().unwrap().len(), 2);
         assert!(!svc_list.to_string().contains("sk_live_secret_999"));
+    }
+
+    #[tokio::test]
+    async fn session_token_calls_p_but_cannot_inject_or_escape_scope() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+
+        let created = h
+            .client
+            .post(format!("{}/v1/sessions", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "sess-1")
+            .json(&serde_json::json!({
+                "services": ["stripe"],
+                "ttl": "1h",
+                "label": "test-run"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let body: serde_json::Value = created.json().await.unwrap();
+        let session_tok = body["token"].as_str().unwrap().to_string();
+        let session_id = body["id"].as_str().unwrap().to_string();
+        assert!(session_tok.starts_with("kd_sess_"));
+        assert_eq!(body["run_plan"][0]["name"], "stripe");
+        assert_eq!(
+            body["run_plan"][0]["placeholders"]["STRIPE_API_KEY"],
+            "keyden-managed"
+        );
+
+        let listed: serde_json::Value = h
+            .client
+            .get(format!("{}/v1/sessions?status=live", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == session_id));
+
+        let admin_list: serde_json::Value = h
+            .client
+            .get(format!("{}/admin/v1/sessions?status=live", h.base_url))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(admin_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == session_id && row.get("token").is_none()));
+
+        let check: serde_json::Value = h
+            .client
+            .post(format!("{}/v1/check", h.base_url))
+            .bearer_auth(&session_tok)
+            .json(&serde_json::json!({
+                "service": "stripe",
+                "method": "GET",
+                "path": "/v1/customers/cus_123"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(check["object"], "check");
+        assert!(check["decision"].as_str().is_some());
+
+        let address = h
+            .client
+            .get(format!("{}/r/127.0.0.1/v1/customers/cus_123", h.base_url))
+            .header("X-Keyden-Token", &session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(address.status(), 409);
+
+        let replay = h
+            .client
+            .post(format!("{}/v1/sessions", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "sess-1")
+            .json(&serde_json::json!({
+                "services": ["stripe"],
+                "ttl": "1h",
+                "label": "test-run"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 409);
+        let replay_body: serde_json::Value = replay.json().await.unwrap();
+        assert!(replay_body.get("token").is_none());
+
+        let me: serde_json::Value = h
+            .client
+            .get(format!("{}/v1/sessions/me", h.base_url))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me["id"], session_id);
+        assert!(me.get("token").is_none());
+
+        let me_services: serde_json::Value = h
+            .client
+            .get(format!("{}/v1/sessions/me/services", h.base_url))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_services["data"][0]["name"], "stripe");
+
+        let ok = h
+            .client
+            .get(format!(
+                "{}/p/stripe/v1/customers/cus_123?limit=5",
+                h.base_url
+            ))
+            .header("X-Keyden-Token", &session_tok)
+            .header("Authorization", "Bearer keyden-managed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        let inject = h
+            .client
+            .post(format!("{}/v1/inject", h.base_url))
+            .bearer_auth(&session_tok)
+            .header("Idempotency-Key", "inj-sess")
+            .json(&serde_json::json!({"secret_ref": "static/prod/stripe", "format": "raw"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inject.status(), 403);
+
+        let scoped = h
+            .client
+            .get(format!("{}/p/custom/v1/x", h.base_url))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(scoped.status(), 403);
+
+        let ended = h
+            .client
+            .delete(format!("{}/v1/sessions/{session_id}", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ended.status(), 200);
+
+        let after = h
+            .client
+            .get(format!(
+                "{}/p/stripe/v1/customers/cus_123?limit=5",
+                h.base_url
+            ))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_pause_rename_narrow_and_self_end() {
+        let h = TestHarness::start().await;
+        let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
+
+        let created = h
+            .client
+            .post(format!("{}/v1/sessions", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "sess-life-1")
+            .json(&serde_json::json!({
+                "services": ["stripe", "custom"],
+                "ttl": "1h",
+                "label": "life-run"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let body: serde_json::Value = created.json().await.unwrap();
+        let session_tok = body["token"].as_str().unwrap().to_string();
+        let session_id = body["id"].as_str().unwrap().to_string();
+
+        let bad_label = h
+            .client
+            .post(format!("{}/v1/sessions", h.base_url))
+            .bearer_auth(&agent_tok)
+            .header("Idempotency-Key", "sess-life-bad")
+            .json(&serde_json::json!({
+                "services": ["stripe"],
+                "ttl": "1h",
+                "label": "bad\u{200b}name"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_label.status(), 400);
+
+        let renamed: serde_json::Value = h
+            .client
+            .patch(format!("{}/admin/v1/sessions/{session_id}", h.base_url))
+            .header("X-Admin-Token", &h.admin_token)
+            .json(&serde_json::json!({ "label": "payments", "ttl": "30m" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(renamed["label"], "payments");
+        assert_eq!(renamed["status"], "active");
+
+        let paused = h
+            .client
+            .post(format!(
+                "{}/admin/v1/sessions/{session_id}/pause",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), 200);
+        let paused_body: serde_json::Value = paused.json().await.unwrap();
+        assert_eq!(paused_body["status"], "paused");
+
+        let blocked = h
+            .client
+            .get(format!(
+                "{}/p/stripe/v1/customers/cus_123?limit=5",
+                h.base_url
+            ))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 401);
+        let blocked_body: serde_json::Value = blocked.json().await.unwrap();
+        assert_eq!(blocked_body["error"]["code"], "SESSION_PAUSED");
+
+        let live: serde_json::Value = h
+            .client
+            .get(format!("{}/admin/v1/sessions?status=live", h.base_url))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(live["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == session_id && row["status"] == "paused"));
+
+        let resumed = h
+            .client
+            .post(format!(
+                "{}/admin/v1/sessions/{session_id}/resume",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resumed.status(), 200);
+
+        let narrowed: serde_json::Value = h
+            .client
+            .delete(format!(
+                "{}/admin/v1/sessions/{session_id}/services/custom",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(narrowed["services"], serde_json::json!(["stripe"]));
+
+        let escaped = h
+            .client
+            .get(format!("{}/p/custom/v1/customers/cus_1", h.base_url))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(escaped.status(), 403);
+
+        let last = h
+            .client
+            .delete(format!(
+                "{}/admin/v1/sessions/{session_id}/services/stripe",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(last.status(), 400);
+
+        let session_patch = h
+            .client
+            .patch(format!("{}/v1/sessions/{session_id}", h.base_url))
+            .bearer_auth(&session_tok)
+            .json(&serde_json::json!({ "label": "stolen" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(session_patch.status(), 403);
+
+        let used: serde_json::Value = h
+            .client
+            .get(format!("{}/v1/sessions/{session_id}", h.base_url))
+            .bearer_auth(&agent_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(used["request_count"].as_u64().unwrap_or(0) >= 1);
+
+        let audit: serde_json::Value = h
+            .client
+            .get(format!(
+                "{}/admin/v1/audit?session_id={session_id}&limit=20",
+                h.base_url
+            ))
+            .header("X-Admin-Token", &h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(audit["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|ev| { ev["extra"]["session_id"] == session_id }));
+        assert!(!audit["data"].as_array().unwrap().is_empty());
+
+        let self_end = h
+            .client
+            .delete(format!("{}/v1/sessions/me", h.base_url))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_end.status(), 200);
+
+        let after = h
+            .client
+            .get(format!(
+                "{}/p/stripe/v1/customers/cus_123?limit=5",
+                h.base_url
+            ))
+            .bearer_auth(&session_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after.status(), 401);
     }
 
     #[tokio::test]
@@ -3846,6 +4393,7 @@ bindings:
             approval_notify: tokio::sync::Notify::new(),
             approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
             mcp: mcp_gateway::McpRuntimeState::new(),
+            sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
             metrics: Metrics::default(),
         });
 
@@ -4411,6 +4959,7 @@ services:
             approval_notify: tokio::sync::Notify::new(),
             approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
             mcp: mcp_gateway::McpRuntimeState::new(),
+            sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
             metrics: Metrics::default(),
         });
 
@@ -4811,6 +5360,7 @@ services:
             approval_notify: tokio::sync::Notify::new(),
             approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
             mcp: mcp_gateway::McpRuntimeState::new(),
+            sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
             metrics: Metrics::default(),
         });
 

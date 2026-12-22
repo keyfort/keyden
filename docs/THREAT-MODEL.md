@@ -33,6 +33,7 @@ icon: "shield-ban"
 | Credential echo / exfiltration via upstream response | Streaming byte-level credential scrubber across bodies & headers (`proxy.rs`), `Accept-Encoding: identity` forced upstream | Implemented |
 | Policy bypass / path smuggling | Fail-closed eval; deny-first; lint at load; default-deny; `canonicalize_action_path` rejects `..`, `%2e`, `%2f`, `%5c`, `\`, NULs | Implemented |
 | Token theft / replay | ≤15min TTL, `jti` revocation denylist, RFC 8705 sender-constrained `cnf.x5t#S256` mTLS cert binding | Implemented |
+| Session token theft | Opaque `kd_sess_` tokens, HMAC-SHA256 stored under a process pepper, `/p`-only scope, pause/end fail closed, no mid-session service add, 8h cap, end-on-exit, starter principal kill switch | Implemented |
 | Approval TOCTOU / spam / abuse | `approval_binding: exact_request` (`sha256(method+host+path+query+body)` single-use burn), 20/day limit, M-of-N quorum, self-approval denied, bounded wait pool (64) | Implemented |
 | Quota / rate-limit evasion | Per-principal request/inject/approval limits + rule-scoped `access.action_quotas` enforced across `/p` and `/v1/proxy` with bounded non-destructive eviction | Implemented |
 | Audit tampering | SHA-256 hash chain; persisted JSONL + `keyden audit verify` + `/admin/v1/audit/verify` + Ed25519 signed `X-Keyden-Receipt` linked to audit hash | Implemented |

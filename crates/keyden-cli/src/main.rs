@@ -6,6 +6,8 @@
 //! Without a URL, `get` falls back to the local `static/` connector
 //! for offline dev; everything else requires the broker.
 
+mod run;
+
 use clap::{Parser, Subcommand};
 use keyden_connectors::Connector;
 use keyden_core::policy;
@@ -87,13 +89,25 @@ enum Command {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Run a command with secrets injected as environment variables.
-    /// Secrets are fetched broker-side and never printed.
+    /// Run a command. Default is secretless: start a session, point the
+    /// child at `/p/{service}`, end the session on exit. `--secret`
+    /// keeps the legacy inject-into-env path.
     Run {
         /// Secret mapping: <secret_ref>=<ENV_VAR> or
-        /// <secret_ref>=<ENV_VAR>:<json.path> (repeatable)
+        /// <secret_ref>=<ENV_VAR>:<json.path> (repeatable). When set,
+        /// `run` uses the legacy inject path.
         #[arg(long = "secret", value_name = "REF=ENV[:FIELD]")]
         secrets: Vec<String>,
+        /// Service alias to include in a secretless session (repeatable).
+        /// Default: every service registered on the broker.
+        #[arg(long = "service", value_name = "NAME")]
+        services: Vec<String>,
+        /// Secretless session lifetime, e.g. 30m, 1h, 2h (default 1h).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Optional session label recorded by the broker.
+        #[arg(long)]
+        label: Option<String>,
         /// Working directory for the command
         #[arg(long)]
         workdir: Option<PathBuf>,
@@ -116,6 +130,21 @@ enum Command {
     /// Policy tooling
     #[command(subcommand)]
     Policy(PolicyCmd),
+    /// List, inspect, pause, or end agent sessions
+    #[command(subcommand)]
+    Sessions(SessionsCmd),
+    /// Dry-run one `/p/{service}` call without sending it upstream
+    Check {
+        /// Service alias, e.g. stripe
+        service: String,
+        /// HTTP method
+        method: String,
+        /// Upstream path, e.g. /v1/refunds
+        path: String,
+        /// Optional JSON body for `when.body` and GraphQL classification
+        #[arg(long)]
+        body: Option<String>,
+    },
     /// Dry-run policy evaluation against the broker — "would
     /// principal X be allowed secret Y?" with a per-rule trace
     /// (admin token required)
@@ -182,6 +211,60 @@ enum Command {
     /// Signed action receipt verification (`X-Keyden-Receipt`)
     #[command(subcommand)]
     Receipt(ReceiptCmd),
+}
+
+#[derive(Subcommand)]
+enum SessionsCmd {
+    /// List sessions started by the current principal
+    List {
+        /// Filter: live|active|paused|ended|expired|all (default live)
+        #[arg(long, default_value = "live")]
+        status: String,
+        /// Page size (default 50, max 100)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Cursor from a previous page
+        #[arg(long)]
+        starting_after: Option<String>,
+    },
+    /// Show one session
+    Get {
+        /// Session id
+        id: String,
+    },
+    /// Rename a session or change its remaining lifetime
+    Update {
+        /// Session id
+        id: String,
+        /// New label
+        #[arg(long)]
+        label: Option<String>,
+        /// Remaining lifetime such as 15m or 1h
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    /// Pause a session. The token fails closed until resume.
+    Pause {
+        /// Session id
+        id: String,
+    },
+    /// Resume a paused session
+    Resume {
+        /// Session id
+        id: String,
+    },
+    /// Remove one service from a session. The last service stays.
+    RemoveService {
+        /// Session id
+        id: String,
+        /// Service alias to drop
+        service: String,
+    },
+    /// End a session
+    End {
+        /// Session id
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -396,14 +479,45 @@ async fn main() -> anyhow::Result<()> {
         Command::Deny { id, note } => cmd_decision(cli.url.as_deref(), &id, "denied", note).await,
         Command::Run {
             secrets,
+            services,
+            ttl,
+            label,
             workdir,
             command,
-        } => cmd_run(cli.url.as_deref(), secrets, workdir, command).await,
+        } => {
+            if secrets.is_empty() {
+                run::cmd_run_secretless(cli.url.as_deref(), services, ttl, label, workdir, command)
+                    .await
+            } else {
+                if !services.is_empty() || ttl.is_some() || label.is_some() {
+                    anyhow::bail!(
+                        "--service, --ttl, and --label apply to secretless run; omit --secret"
+                    );
+                }
+                cmd_run(cli.url.as_deref(), secrets, workdir, command).await
+            }
+        }
         Command::Auth(a) => cmd_auth(cli.url.as_deref(), a).await,
         Command::Webhook(w) => cmd_webhook(cli.url.as_deref(), w).await,
         Command::Audit(a) => cmd_audit(cli.url.as_deref(), a).await,
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
+        Command::Sessions(s) => cmd_sessions(cli.url.as_deref(), s).await,
+        Command::Check {
+            service,
+            method,
+            path,
+            body,
+        } => {
+            cmd_check(
+                cli.url.as_deref(),
+                &service,
+                &method,
+                &path,
+                body.as_deref(),
+            )
+            .await
+        }
         Command::Explain {
             principal_id,
             secret_ref,
@@ -524,7 +638,7 @@ async fn cmd_whoami(url: Option<&str>) -> anyhow::Result<()> {
 /// Thin client over the broker REST API. Auth: `KEYDEN_TOKEN` bearer
 /// (human/CLI flow, ADR-0008) and/or mTLS client certs
 /// (`KEYDEN_TLS_CERT` + `KEYDEN_TLS_KEY`, CA via `KEYDEN_TLS_CA`).
-struct BrokerClient {
+pub(crate) struct BrokerClient {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
@@ -533,7 +647,7 @@ struct BrokerClient {
 }
 
 impl BrokerClient {
-    fn new(base: &str) -> anyhow::Result<Self> {
+    pub(crate) fn new(base: &str) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
 
         // Optional mTLS client identity for the data & admin planes.
@@ -595,7 +709,7 @@ impl BrokerClient {
 
     /// GET a JSON endpoint (admin endpoints included — attaches Bearer
     /// token, mTLS identity, and/or X-Admin-Token as configured).
-    async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let resp = self
             .authed(self.http.get(format!("{}{path}", self.base)))
             .send()
@@ -617,7 +731,7 @@ impl BrokerClient {
     }
 
     /// DELETE a JSON endpoint with full auth headers (Bearer / mTLS / X-Admin-Token).
-    async fn delete(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn delete(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let resp = self
             .authed(self.http.delete(format!("{}{path}", self.base)))
             .send()
@@ -638,8 +752,39 @@ impl BrokerClient {
         Ok(json)
     }
 
+    /// PATCH a JSON body, unwrap the Stripe-style error envelope.
+    pub(crate) async fn patch(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .authed(self.http.patch(format!("{}{path}", self.base)))
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        if !status.is_success() {
+            let msg = json
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("broker request failed");
+            let code = json
+                .pointer("/error/code")
+                .and_then(|c| c.as_str())
+                .unwrap_or("ERROR");
+            anyhow::bail!("{code}: {msg}");
+        }
+        Ok(json)
+    }
+
     /// POST a JSON body, unwrap the Stripe-style error envelope.
-    async fn post(&self, path: &str, body: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
         let resp = self
             .authed(self.http.post(format!("{}{path}", self.base)))
             .json(&body)
@@ -762,7 +907,7 @@ async fn cmd_list(url: Option<&str>, prefix: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn require_url(url: Option<&str>) -> anyhow::Result<&str> {
+pub(crate) fn require_url(url: Option<&str>) -> anyhow::Result<&str> {
     url.ok_or_else(|| {
         anyhow::anyhow!("this command requires the broker — pass --url or set KEYDEN_URL")
     })
@@ -1784,4 +1929,160 @@ async fn cmd_receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+async fn cmd_sessions(url: Option<&str>, cmd: SessionsCmd) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    match cmd {
+        SessionsCmd::List {
+            status,
+            limit,
+            starting_after,
+        } => {
+            let mut params = Vec::new();
+            if status != "all" {
+                params.push(format!("status={}", urlencoding_lite(&status)));
+            }
+            if let Some(limit) = limit {
+                params.push(format!("limit={limit}"));
+            }
+            if let Some(cursor) = starting_after {
+                params.push(format!("starting_after={}", urlencoding_lite(&cursor)));
+            }
+            let q = if params.is_empty() {
+                "/v1/sessions".to_string()
+            } else {
+                format!("/v1/sessions?{}", params.join("&"))
+            };
+            let body = client.get(&q).await?;
+            let rows = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if rows.is_empty() {
+                println!("no sessions");
+                return Ok(());
+            }
+            for row in rows {
+                println!(
+                    "{}  {}  {}  {}  {}",
+                    row.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                    row.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                    row.get("label").and_then(|v| v.as_str()).unwrap_or("-"),
+                    row.get("request_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    row.get("services")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|s| s.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default()
+                );
+            }
+            if body.get("has_more").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(cursor) = body.get("next_cursor").and_then(|v| v.as_str()) {
+                    println!("more sessions: --starting-after {cursor}");
+                }
+            }
+            Ok(())
+        }
+        SessionsCmd::Get { id } => {
+            let body = client.get(&format!("/v1/sessions/{id}")).await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
+        SessionsCmd::Update { id, label, ttl } => {
+            if label.is_none() && ttl.is_none() {
+                anyhow::bail!("update requires --label or --ttl");
+            }
+            let mut body = serde_json::Map::new();
+            if let Some(label) = label {
+                body.insert("label".into(), serde_json::json!(label));
+            }
+            if let Some(ttl) = ttl {
+                body.insert("ttl".into(), serde_json::json!(ttl));
+            }
+            let out = client
+                .patch(
+                    &format!("/v1/sessions/{id}"),
+                    serde_json::Value::Object(body),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        SessionsCmd::Pause { id } => {
+            let body = client
+                .post(&format!("/v1/sessions/{id}/pause"), serde_json::json!({}))
+                .await?;
+            println!(
+                "paused {}",
+                body.get("id").and_then(|v| v.as_str()).unwrap_or(&id)
+            );
+            Ok(())
+        }
+        SessionsCmd::Resume { id } => {
+            let body = client
+                .post(&format!("/v1/sessions/{id}/resume"), serde_json::json!({}))
+                .await?;
+            println!(
+                "resumed {}",
+                body.get("id").and_then(|v| v.as_str()).unwrap_or(&id)
+            );
+            Ok(())
+        }
+        SessionsCmd::RemoveService { id, service } => {
+            let body = client
+                .delete(&format!("/v1/sessions/{id}/services/{service}"))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            Ok(())
+        }
+        SessionsCmd::End { id } => {
+            let body = client.delete(&format!("/v1/sessions/{id}")).await?;
+            println!(
+                "ended {}",
+                body.get("id").and_then(|v| v.as_str()).unwrap_or(&id)
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_check(
+    url: Option<&str>,
+    service: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    let mut req = serde_json::json!({
+        "service": service,
+        "method": method,
+        "path": path,
+    });
+    if let Some(raw) = body {
+        req["body"] = serde_json::from_str(raw)?;
+    }
+    let out = client.post("/v1/check", req).await?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn urlencoding_lite(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+            _ => format!("%{:02X}", c as u8),
+        })
+        .collect()
 }

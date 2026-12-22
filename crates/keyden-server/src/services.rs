@@ -132,6 +132,20 @@ pub struct ServiceConfig {
     /// Optional MCP-specific guardrails (`pin_schemas`, `pinned_tools`).
     #[serde(default)]
     pub mcp: crate::mcp_gateway::McpServiceConfig,
+    /// Child-process env wiring for secretless `keyden run` (RFC-0003).
+    #[serde(default)]
+    pub env: ServiceEnvConfig,
+}
+
+/// How `keyden run` should point a child at this service.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ServiceEnvConfig {
+    /// Env vars set to `{run_proxy}/r/{nonce}/p/{service}`.
+    #[serde(default)]
+    pub base_url: Vec<String>,
+    /// Env vars set to the `keyden-managed` placeholder.
+    #[serde(default)]
+    pub placeholders: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -151,12 +165,58 @@ struct Service {
     allow_private_ip: bool,
     has_mtls: bool,
     mcp: crate::mcp_gateway::McpServiceConfig,
+    base_url_env: Vec<String>,
+    placeholders: BTreeMap<String, String>,
     /// Dedicated HTTP client when this service configures upstream mTLS
     /// or overrides the global egress policy (`allow_private_ip: true`).
     /// `None` reuses the shared `state.proxy_client` connection pool.
     /// Always built via `egress::build_upstream_client` (redirects
     /// disabled, DNS-pinning SSRF resolver, streaming-safe read timeout).
     custom_client: Option<reqwest::Client>,
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn resolve_run_env(
+    service: &str,
+    env: &ServiceEnvConfig,
+) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+    let (default_base, default_placeholders) = keyden_core::session::default_run_env(service);
+    let base_url = if env.base_url.is_empty() {
+        default_base
+    } else {
+        env.base_url.clone()
+    };
+    for name in &base_url {
+        if !valid_env_name(name) {
+            return Err(format!(
+                "service '{service}': env.base_url '{name}' must match [A-Z_][A-Z0-9_]*"
+            ));
+        }
+    }
+    let placeholders = if env.placeholders.is_empty() {
+        default_placeholders.into_iter().collect()
+    } else {
+        env.placeholders.clone()
+    };
+    for (name, value) in &placeholders {
+        if !valid_env_name(name) {
+            return Err(format!(
+                "service '{service}': placeholder env '{name}' must match [A-Z_][A-Z0-9_]*"
+            ));
+        }
+        if value != keyden_core::session::PLACEHOLDER {
+            return Err(format!(
+                "service '{service}': placeholder '{name}' must be '{}'",
+                keyden_core::session::PLACEHOLDER
+            ));
+        }
+    }
+    Ok((base_url, placeholders))
 }
 
 /// Loaded service aliases. Empty registry = `/p/*` answers 404.
@@ -297,6 +357,7 @@ impl ServiceRegistry {
             };
 
             cfg.mcp.validate(&name)?;
+            let (base_url_env, placeholders) = resolve_run_env(&name, &cfg.env)?;
 
             services.insert(
                 name,
@@ -313,6 +374,8 @@ impl ServiceRegistry {
                     allow_private_ip: cfg.allow_private_ip,
                     has_mtls,
                     mcp: cfg.mcp,
+                    base_url_env,
+                    placeholders,
                     custom_client,
                 }),
             );
@@ -331,6 +394,41 @@ impl ServiceRegistry {
     /// Service names — for readiness/logging.
     pub fn names(&self) -> Vec<&str> {
         self.services.keys().map(String::as_str).collect()
+    }
+
+    /// Service aliases whose upstream host matches `host`.
+    /// A trailing `:port` is ignored so `/r/api.stripe.com:443/...` maps
+    /// the same way as the bare host.
+    pub fn names_for_host(&self, host: &str) -> Vec<String> {
+        let want = host_without_port(host);
+        self.services
+            .iter()
+            .filter(|(_, s)| s.host.eq_ignore_ascii_case(&want))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Run-plan entries for secretless `keyden run` (RFC-0003).
+    pub fn run_plan(&self, names: &[String]) -> Vec<serde_json::Value> {
+        names
+            .iter()
+            .filter_map(|name| {
+                let s = self.services.get(name)?;
+                let base_path = if name == "openai" {
+                    format!("/p/{name}/v1")
+                } else {
+                    format!("/p/{name}")
+                };
+                Some(json!({
+                    "name": name,
+                    "mount": format!("/p/{name}"),
+                    "base_path": base_path,
+                    "protocol": s.protocol.as_str(),
+                    "base_url_env": s.base_url_env,
+                    "placeholders": s.placeholders,
+                }))
+            })
+            .collect()
     }
 
     /// Count of configured MCP services — for `/admin/v1/stats`.
@@ -527,12 +625,199 @@ struct UpstreamExchange {
     elapsed_ms: u64,
 }
 
+/// `ANY /r/{host}/{*path}` — address form onto the same `/p` firewall.
+/// Callers keep the vendor host in the URL; Keyden still reverse-proxies.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_address(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Extension(grant): Extension<Option<GrantScope>>,
+    Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let rest = uri
+        .path()
+        .strip_prefix("/r/")
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let (host, remain) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest, ""),
+    };
+    if host.is_empty() {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "address form requires /r/{host}/…",
+        ));
+    }
+    let names = state.services.read().unwrap().names_for_host(host);
+    let name = match names.as_slice() {
+        [one] => one.clone(),
+        [] => {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("no registered service for host '{host}'"),
+            ));
+        }
+        _ => {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::CONFLICT,
+                "CONFLICT",
+                format!("host '{host}' maps to more than one service; call /p/{{service}}"),
+            ));
+        }
+    };
+    let new_path = if remain.is_empty() {
+        format!("/p/{name}")
+    } else {
+        format!("/p/{name}/{remain}")
+    };
+    let rewritten = match uri.query() {
+        Some(q) => format!("{new_path}?{q}"),
+        None => new_path,
+    };
+    let new_uri: Uri = rewritten.parse().map_err(|_| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "invalid address-form path",
+        )
+    })?;
+    handle(
+        State(state),
+        Extension(ctx),
+        Extension(grant),
+        Extension(session),
+        method,
+        new_uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckRequest {
+    pub service: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+}
+
+/// `POST /v1/check` — dry-run policy for one `/p` call. Does not fetch
+/// or inject a secret.
+pub async fn check(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
+    Json(body): Json<CheckRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(scope) = session.as_ref() {
+        if !scope.allows(&body.service) {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::FORBIDDEN,
+                "PERMISSION_DENIED",
+                format!("session is not allowed to call service '{}'", body.service),
+            ));
+        }
+    }
+    let service = state
+        .services
+        .read()
+        .unwrap()
+        .get(&body.service)
+        .ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("unknown service '{}'", body.service),
+            )
+        })?;
+    let method = body.method.trim().to_ascii_uppercase();
+    if !crate::proxy::ALLOWED_METHODS.contains(&method.as_str()) {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            format!("unsupported method '{method}'"),
+        ));
+    }
+    let raw_path = if body.path.starts_with('/') {
+        body.path.clone()
+    } else {
+        format!("/{}", body.path)
+    };
+    let clean = policy::canonicalize_action_path(&raw_path)
+        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+    let full_path = if service.path_prefix.is_empty() {
+        clean
+    } else if clean == "/" {
+        service.path_prefix.clone()
+    } else {
+        format!("{}{}", service.path_prefix, clean)
+    };
+    let body_bytes = body
+        .body
+        .as_ref()
+        .map(|v| Bytes::from(v.to_string()))
+        .unwrap_or_default();
+    let action = Action {
+        method: method.clone(),
+        host: service.host.clone(),
+        path: graphql_policy_path(&full_path, &body_bytes),
+    };
+    let mut eval = EvalContext::at(ctx.timestamp, ctx.source_ip).with_action(action.clone());
+    eval.body = body.body.clone();
+    let decision = {
+        let policies = state.policies.read().unwrap();
+        policy::evaluate(
+            &policies,
+            &ctx.principal,
+            &service.secret_ref,
+            Operation::Read,
+            Some(Delivery::Proxy),
+            &eval,
+        )
+    };
+    let decision_str = match decision.kind {
+        policy::DecisionKind::Allow => "allow",
+        policy::DecisionKind::Deny => "deny",
+        policy::DecisionKind::RequireApproval => "require_approval",
+    };
+    Ok(Json(json!({
+        "object": "check",
+        "decision": decision_str,
+        "reason": decision.reason,
+        "matched_rule": decision.matched_rule,
+        "service": body.service,
+        "action": {
+            "method": action.method,
+            "host": action.host,
+            "path": action.path,
+        },
+    })))
+}
+
 /// `ANY /p/{*rest}` — resolve service alias and dispatch to the HTTP or MCP
 /// firewall through the shared `ExecutionPermit` kernel.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
     Extension(grant): Extension<Option<GrantScope>>,
+    Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -574,6 +859,16 @@ pub async fn handle(
             "NOT_FOUND",
             "unknown service",
         ));
+    }
+    if let Some(scope) = session.as_ref() {
+        if !scope.allows(service_name) {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::FORBIDDEN,
+                "PERMISSION_DENIED",
+                format!("session is not allowed to call service '{service_name}'"),
+            ));
+        }
     }
     let service = state
         .services
@@ -1145,6 +1440,34 @@ fn parse_optional_json_body(headers: &HeaderMap, body: &Bytes) -> Option<serde_j
     }
 }
 
+/// Strip a trailing `:port` from a host. IPv6 literals are left intact.
+fn host_without_port(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((name, port)) = host.rsplit_once(':') {
+        if !name.is_empty()
+            && !name.contains(':')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+        {
+            return name.to_string();
+        }
+    }
+    host
+}
+
+fn is_graphql_path(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment.eq_ignore_ascii_case("graphql"))
+}
+
+fn graphql_policy_path(full_path: &str, body: &[u8]) -> String {
+    if !is_graphql_path(full_path) {
+        return full_path.to_string();
+    }
+    keyden_core::graphql::policy_path(full_path, body)
+        .unwrap_or_else(|| format!("{}/mutation", full_path.trim_end_matches('/')))
+}
+
 /// HTTP/REST `/p/{service}/*` data-plane handler (`protocol: http`).
 #[allow(clippy::too_many_arguments)]
 async fn handle_http(
@@ -1165,7 +1488,7 @@ async fn handle_http(
         action: Action {
             method: method_str.to_string(),
             host: service.host.clone(),
-            path: full_path.to_string(),
+            path: graphql_policy_path(full_path, body),
         },
         http_method: method_str,
         http_path: full_path,
@@ -2601,5 +2924,12 @@ services:
     allow_private_ip: true
 "#;
         assert!(ServiceRegistry::from_yaml(loopback_opt_in).is_ok());
+    }
+
+    #[test]
+    fn address_form_host_strips_port() {
+        assert_eq!(host_without_port("API.stripe.com:443"), "api.stripe.com");
+        assert_eq!(host_without_port("api.stripe.com."), "api.stripe.com");
+        assert_eq!(host_without_port("::1"), "::1");
     }
 }

@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ShieldCheck, ShieldAlert, Search, FileCheck2, AlertCircle, X, Download } from "lucide-react";
+import { ShieldCheck, ShieldAlert, Search, FileCheck2, X, Download } from "lucide-react";
 import type { AuditEvent, AuditVerifyResponse, KeydenClient } from "../api/client";
 import { verifyKeydenReceipt, type ReceiptVerifyResult } from "../lib/receipt";
 import { AuditEventSheet } from "../components/AuditEventSheet";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
+import { EmptyState } from "../components/ui/empty-state";
+import { ErrorState, TableSkeleton } from "../components/ui/list-state";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Tooltip } from "../components/ui/tooltip";
 
@@ -16,6 +18,7 @@ interface AuditPageProps {
 interface ParsedDsl {
   event?: string;
   principal_id?: string;
+  session_id?: string;
   decision?: string;
   since?: string;
 }
@@ -33,6 +36,7 @@ function parseSearchDsl(raw: string): ParsedDsl {
     if (!val) continue;
     if (key === "event" || key === "e") out.event = val;
     else if (key === "principal" || key === "principal_id" || key === "p") out.principal_id = val;
+    else if (key === "session" || key === "session_id") out.session_id = val;
     else if (key === "decision" || key === "d") out.decision = val;
     else if (key === "since" || key === "s") out.since = val;
   }
@@ -179,7 +183,7 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
         <div>
           <h1 className="page-title">Audit &amp; Receipts</h1>
           <p className="page-subtitle">
-            Query the SHA-256 hash-chained event log or verify offline Ed25519 action receipts.
+            Search the hash-chained event log, or verify a receipt offline.
           </p>
         </div>
         {activeTab === "log" && (
@@ -290,19 +294,31 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
               </div>
             </div>
 
-            {error && (
-              <div className="card-body">
-                <div className="banner banner-deny">
-                  <AlertCircle size={15} />
-                  <span>{error}</span>
-                </div>
-              </div>
-            )}
-
-            {loading && events.length === 0 ? (
-              <div className="empty-state">Loading audit events…</div>
+            {error ? (
+              <ErrorState
+                title="Could not load the audit log"
+                message={error}
+                onRetry={() => void load(false)}
+                retrying={loading}
+              />
+            ) : loading && events.length === 0 ? (
+              <TableSkeleton columns={6} label="Loading audit events" />
             ) : events.length === 0 ? (
-              <div className="empty-state">No audit events matched your query.</div>
+              <EmptyState
+                title={dsl.trim() ? "No events match." : "No audit events yet."}
+                description={
+                  dsl.trim()
+                    ? "Clear the query or try a broader filter."
+                    : "Events appear here after the broker evaluates a request."
+                }
+                action={
+                  dsl.trim() ? (
+                    <button type="button" className="btn btn-sm" onClick={() => applyPreset("")}>
+                      Clear query
+                    </button>
+                  ) : undefined
+                }
+              />
             ) : (
               <>
                 <div className="table-wrap">
@@ -328,10 +344,19 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
                               ? `${ev.extra.method} ${ev.extra.path}`
                               : ev.extra?.service ?? "—");
                         return (
-                          <tr
+                            <tr
                             key={ev.hash ?? `${ev.ts}-${idx}`}
                             className="clickable"
+                            tabIndex={0}
+                            role="button"
+                            aria-label={`Open audit event ${ev.event}`}
                             onClick={() => setSelected(ev)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelected(ev);
+                              }
+                            }}
                           >
                             <td className="mono tabular" style={{ whiteSpace: "nowrap" }}>
                               {formatShortTime(ev.ts)}

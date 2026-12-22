@@ -23,6 +23,7 @@ import {
 import { AuditEventSheet } from "../components/AuditEventSheet";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
+import { EmptyState } from "../components/ui/empty-state";
 import { Sheet } from "../components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Tooltip } from "../components/ui/tooltip";
@@ -37,6 +38,7 @@ interface OverviewPageProps {
   recentEvents: AuditEvent[];
   onRefresh: () => Promise<void>;
   onNavigateApprovals: () => void;
+  onNavigateSessions: () => void;
   onNavigateAudit: (initialDsl?: string) => void;
   onNavigatePolicies: () => void;
   onNavigateAgents: () => void;
@@ -61,6 +63,7 @@ export function OverviewPage({
   recentEvents,
   onRefresh,
   onNavigateApprovals,
+  onNavigateSessions,
   onNavigateAudit,
   onNavigatePolicies,
   onNavigateAgents,
@@ -138,7 +141,7 @@ export function OverviewPage({
         <div>
           <h1 className="page-title">Overview</h1>
           <p className="page-subtitle">
-            Policy enforcement, gateway mounts, and recent broker activity.
+            What the broker is enforcing, and what needs a person right now.
           </p>
         </div>
         <div className="page-actions">
@@ -260,6 +263,12 @@ export function OverviewPage({
           <span className="stat-sub">
             {stats?.mcp.tools_filtered_total ?? 0} tools hidden · {stats?.mcp.tofu_pinned_tools ?? 0} TOFU pins
           </span>
+        </button>
+
+        <button type="button" className="stat-cell" onClick={onNavigateSessions}>
+          <span className="stat-label">Live sessions</span>
+          <span className="stat-value">{stats?.inventory.live_sessions ?? "—"}</span>
+          <span className="stat-sub">Secretless agent runs</span>
         </button>
 
         <button type="button" className="stat-cell" onClick={onNavigatePolicies}>
@@ -502,12 +511,15 @@ export function OverviewPage({
         </div>
 
         {services.length === 0 ? (
-          <div className="empty-state">
-            No services configured. Set <span className="mono-pill">KEYDEN_SERVICES_FILE</span> to mount HTTP or MCP services under{" "}
-            <span className="mono-pill">/p/{"{service}"}</span>.
-          </div>
+          <EmptyState
+            title="No services mounted."
+            description="Add a services file so agents can call HTTP or MCP through /p."
+          />
         ) : visibleServices.length === 0 ? (
-          <div className="empty-state">No {protocolFilter.toUpperCase()} services mounted.</div>
+          <EmptyState
+            title={`No ${protocolFilter.toUpperCase()} services.`}
+            description="Switch the protocol filter to see the other mounts."
+          />
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -526,7 +538,16 @@ export function OverviewPage({
                   <tr
                     key={svc.name}
                     className="clickable"
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Open service ${svc.name}`}
                     onClick={() => setSelectedService(svc)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedService(svc);
+                      }
+                    }}
                   >
                     <td>
                       <div className="cell-primary">{svc.name}</div>
@@ -571,7 +592,10 @@ export function OverviewPage({
         </div>
 
         {recentEvents.length === 0 ? (
-          <div className="empty-state">No operational events recorded yet.</div>
+          <EmptyState
+            title="No activity yet."
+            description="Decisions appear here after the first proxied request."
+          />
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -598,7 +622,16 @@ export function OverviewPage({
                     <tr
                       key={ev.hash ?? `${ev.ts}-${i}`}
                       className="clickable"
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Open event ${ev.event}`}
                       onClick={() => setSelectedEvent(ev)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedEvent(ev);
+                        }
+                      }}
                     >
                       <td className="mono tabular" style={{ whiteSpace: "nowrap" }}>
                         {formatShortTime(ev.ts)}

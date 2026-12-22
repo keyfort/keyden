@@ -15,6 +15,11 @@ services:
       name: Authorization
       template: "Bearer {secret}"
     approval_wait_secs: 30
+    env:
+      base_url: ["STRIPE_API_BASE"]
+      placeholders:
+        STRIPE_API_KEY: keyden-managed
+        STRIPE_SECRET_KEY: keyden-managed
 
   - name: github
     upstream: https://api.github.com
@@ -24,6 +29,11 @@ services:
       name: Authorization
       template: "Bearer {secret}"
     approval_wait_secs: 30
+    env:
+      base_url: ["GITHUB_API_URL"]
+      placeholders:
+        GITHUB_TOKEN: keyden-managed
+        GH_TOKEN: keyden-managed
 
   - name: openai
     upstream: https://api.openai.com
@@ -33,6 +43,10 @@ services:
       name: Authorization
       template: "Bearer {secret}"
     approval_wait_secs: 30
+    env:
+      base_url: ["OPENAI_BASE_URL"]
+      placeholders:
+        OPENAI_API_KEY: keyden-managed
 
   # Upstream mTLS: vendors that require mutual TLS get a dedicated
   # client certificate (PEM file paths, loaded at startup / reload).

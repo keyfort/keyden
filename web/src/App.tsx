@@ -5,6 +5,7 @@ import {
   ScrollText,
   FileCode2,
   ShieldAlert,
+  Radio,
   Webhook,
   Sun,
   Moon,
@@ -26,18 +27,19 @@ import {
   type ServiceItem,
   type StatsResponse,
 } from "./api/client";
-import { KeydenMark } from "./components/KeydenMark";
+import { BrandLockup } from "./components/BrandLockup";
 import { CommandPalette, type CommandItem } from "./components/ui/command-palette";
 import { Tooltip, TooltipProvider } from "./components/ui/tooltip";
 import { SignInScreen } from "./components/SignInScreen";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { SessionsPage } from "./pages/SessionsPage";
 import { AuditPage } from "./pages/AuditPage";
 import { PoliciesPage } from "./pages/PoliciesPage";
 import { AgentsRbacPage, type AccessTab } from "./pages/AgentsRbacPage";
 import { IntegrationsPage, type IntegrationsTab } from "./pages/IntegrationsPage";
 
-type RouteId = "overview" | "approvals" | "audit" | "policies" | "agents" | "integrations";
+type RouteId = "overview" | "approvals" | "sessions" | "audit" | "policies" | "agents" | "integrations";
 
 const THEME_KEY = "keyden-theme";
 
@@ -60,6 +62,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: "overview", label: "Overview", icon: LayoutDashboard },
       { id: "approvals", label: "Approvals", icon: Inbox },
+      { id: "sessions", label: "Sessions", icon: Radio },
     ],
   },
   {
@@ -200,6 +203,7 @@ export function App() {
     const items: CommandItem[] = [
       { id: "go-overview", group: "View", label: "Overview", shortcut: "1", run: () => setRoute("overview") },
       { id: "go-approvals", group: "View", label: "Approvals", shortcut: "2", run: () => setRoute("approvals") },
+      { id: "go-sessions", group: "View", label: "Agent sessions", run: () => setRoute("sessions") },
       { id: "go-policies", group: "View", label: "Policies & Explain Simulator", shortcut: "3", run: () => setRoute("policies") },
       { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", shortcut: "4", run: () => navigateAudit("") },
       { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => navigateAgents("agents") },
@@ -271,13 +275,14 @@ export function App() {
     <TooltipProvider>
       <div className="shell">
         <aside className="sidebar">
-          <div className="sidebar-brand">
-            <span className="brand-mark">
-              <KeydenMark width={14} height={14} />
-            </span>
-            <span className="brand-title">Keyden</span>
-            <span className="brand-env">Broker</span>
-          </div>
+          <button
+            type="button"
+            className="sidebar-brand"
+            onClick={() => setRoute("overview")}
+            aria-label="Keyden overview"
+          >
+            <BrandLockup subtitle="Console" />
+          </button>
 
           <nav className="sidebar-nav" aria-label="Primary navigation">
             {NAV_GROUPS.map((group) => (
@@ -305,6 +310,9 @@ export function App() {
                     {id === "approvals" && (stats?.approvals.pending ?? 0) > 0 && (
                       <span className="nav-badge">{stats?.approvals.pending}</span>
                     )}
+                    {id === "sessions" && (stats?.inventory.live_sessions ?? 0) > 0 && (
+                      <span className="nav-badge">{stats?.inventory.live_sessions}</span>
+                    )}
                     {id === "agents" && (stats?.inventory.disabled_principals ?? 0) > 0 && (
                       <span className="nav-badge nav-badge-alert">{stats?.inventory.disabled_principals}</span>
                     )}
@@ -322,8 +330,22 @@ export function App() {
           <div className="sidebar-footer">
             <div className="status-row">
               <span className="row-gap">
-                <span className="status-dot" />
-                <span>Broker healthy</span>
+                <span
+                  className={`status-dot ${
+                    readyz?.status === "ready" || readyz?.status === "ok"
+                      ? ""
+                      : readyz
+                        ? "status-dot-deny"
+                        : "status-dot-warn"
+                  }`}
+                />
+                <span>
+                  {readyz?.status === "ready" || readyz?.status === "ok"
+                    ? "Broker ready"
+                    : readyz
+                      ? "Broker not ready"
+                      : "Checking broker"}
+                </span>
               </span>
               <span className="mono text-muted" style={{ fontSize: 11 }}>
                 {stats?.inventory.services ?? services.length} mounts
@@ -400,6 +422,7 @@ export function App() {
                 recentEvents={recentEvents}
                 onRefresh={refreshGlobal}
                 onNavigateApprovals={() => setRoute("approvals")}
+                onNavigateSessions={() => setRoute("sessions")}
                 onNavigateAudit={navigateAudit}
                 onNavigatePolicies={() => setRoute("policies")}
                 onNavigateAgents={() => navigateAgents("agents")}
@@ -408,6 +431,9 @@ export function App() {
             )}
             {route === "approvals" && (
               <ApprovalsPage client={client} rbac={rbac} onStatsChanged={refreshGlobal} />
+            )}
+            {route === "sessions" && (
+              <SessionsPage client={client} rbac={rbac} onStatsChanged={refreshGlobal} />
             )}
             {route === "audit" && <AuditPage client={client} initialDsl={auditDsl} />}
             {route === "policies" && (

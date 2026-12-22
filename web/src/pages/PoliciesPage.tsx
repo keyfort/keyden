@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { RefreshCw, Play, CheckCircle2, XCircle, AlertCircle, FileCode2 } from "lucide-react";
 import { hasPermission, type ExplainResponse, type KeydenClient, type PolicyListResponse, type RbacResponse } from "../api/client";
 import { Badge, decisionTone } from "../components/Badge";
+import { EmptyState } from "../components/ui/empty-state";
 import { SelectField } from "../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Tooltip } from "../components/ui/tooltip";
@@ -208,7 +209,7 @@ export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps
         <div>
           <h1 className="page-title">Policies</h1>
           <p className="page-subtitle">
-            Manage declarative YAML rules, dry-run actions with payload predicates, and lint drafts.
+            See which YAML rules are loaded, dry-run a request, or lint a draft.
           </p>
         </div>
         <div className="page-actions">
@@ -264,7 +265,10 @@ export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps
             </div>
 
             {!policies || policies.data.length === 0 ? (
-              <div className="empty-state">No YAML policy files loaded (fail-closed default-deny active).</div>
+              <EmptyState
+                title="No policy files loaded."
+                description="Default deny stays on until a YAML policy is loaded."
+              />
             ) : (
               <div className="table-wrap">
                 <table className="data-table">
@@ -411,10 +415,10 @@ export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps
                 )}
 
                 {!explainRes ? (
-                  <div className="empty-state">
-                    Select a preset or run <strong>Explain</strong> to trace each rule and{" "}
-                    <span className="mono">when.body</span> predicate.
-                  </div>
+                  <EmptyState
+                    title="No decision yet."
+                    description="Pick a preset or run Explain to see which rule matched."
+                  />
                 ) : (
                   <>
                     <div

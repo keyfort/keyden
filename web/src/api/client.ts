@@ -81,7 +81,24 @@ export interface StatsResponse {
     policy_files: number;
     connectors: string[];
     disabled_principals: number;
+    live_sessions?: number;
   };
+}
+
+export interface AgentSessionItem {
+  object: "session";
+  id: string;
+  principal: string;
+  principal_type?: string;
+  services: string[];
+  label: string | null;
+  created_at: number;
+  expires_at: number;
+  ended_at: number | null;
+  last_used_at: number | null;
+  paused_at: number | null;
+  request_count: number;
+  status: "active" | "paused" | "ended" | "expired";
 }
 
 export interface ServiceItem {
@@ -389,6 +406,57 @@ export class KeydenClient {
     return this.request("/admin/v1/services");
   }
 
+  listSessions(params: {
+    status?: string;
+    q?: string;
+    limit?: number;
+    starting_after?: string;
+  } = {}): Promise<{ data: AgentSessionItem[]; has_more: boolean; next_cursor?: string | null }> {
+    const sp = new URLSearchParams();
+    if (params.status) sp.set("status", params.status);
+    if (params.q) sp.set("q", params.q);
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.starting_after) sp.set("starting_after", params.starting_after);
+    const qs = sp.toString();
+    return this.request(`/admin/v1/sessions${qs ? `?${qs}` : ""}`);
+  }
+
+  getSession(id: string): Promise<AgentSessionItem> {
+    return this.request(`/admin/v1/sessions/${encodeURIComponent(id)}`);
+  }
+
+  patchSession(id: string, body: { label?: string; ttl?: string }): Promise<AgentSessionItem> {
+    return this.request(`/admin/v1/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  }
+
+  pauseSession(id: string): Promise<AgentSessionItem> {
+    return this.request(`/admin/v1/sessions/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+    });
+  }
+
+  resumeSession(id: string): Promise<AgentSessionItem> {
+    return this.request(`/admin/v1/sessions/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    });
+  }
+
+  removeSessionService(id: string, service: string): Promise<AgentSessionItem> {
+    return this.request(
+      `/admin/v1/sessions/${encodeURIComponent(id)}/services/${encodeURIComponent(service)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  endSession(id: string): Promise<AgentSessionItem> {
+    return this.request(`/admin/v1/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
   reloadServices(): Promise<{ services: string[] }> {
     return this.request("/admin/v1/services/reload", { method: "POST" });
   }
@@ -408,6 +476,7 @@ export class KeydenClient {
   listAudit(params: {
     event?: string;
     principal_id?: string;
+    session_id?: string;
     decision?: string;
     since?: string;
     limit?: number;
@@ -416,6 +485,7 @@ export class KeydenClient {
     const sp = new URLSearchParams();
     if (params.event) sp.set("event", params.event);
     if (params.principal_id) sp.set("principal_id", params.principal_id);
+    if (params.session_id) sp.set("session_id", params.session_id);
     if (params.decision) sp.set("decision", params.decision);
     if (params.since) sp.set("since", params.since);
     if (params.limit) sp.set("limit", String(params.limit));

@@ -22,6 +22,8 @@ import {
 import { Badge, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
 import { ConfirmDialog } from "../components/ui/alert-dialog";
+import { EmptyState } from "../components/ui/empty-state";
+import { TableSkeleton } from "../components/ui/list-state";
 import { ModalDialog } from "../components/ui/dialog";
 import { SelectField } from "../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
@@ -271,7 +273,7 @@ export function AgentsRbacPage({
         <div>
           <h1 className="page-title">Agents &amp; RBAC</h1>
           <p className="page-subtitle">
-            Enforce workload kill-switches, quarantine secrets, issue dual-approved break-glass grants, and inspect operator RBAC.
+            Disable a principal, quarantine a secret, or inspect operator access.
           </p>
         </div>
         <div className="page-actions">
@@ -434,9 +436,16 @@ export function AgentsRbacPage({
             </div>
 
             {loading ? (
-              <div className="empty-state">Loading principals…</div>
+              <TableSkeleton columns={6} label="Loading principals" />
             ) : visibleAgents.length === 0 ? (
-              <div className="empty-state">No matching principals found.</div>
+              <EmptyState
+                title={stateFilter === "all" ? "No principals observed yet." : `No ${stateFilter} principals.`}
+                description={
+                  stateFilter === "all"
+                    ? "A principal appears here after it sends its first request."
+                    : "Switch the filter to see the other principals."
+                }
+              />
             ) : (
               <div className="table-wrap">
                 <table className="data-table">
@@ -539,11 +548,12 @@ export function AgentsRbacPage({
                   </div>
                 </div>
               ) : !revocations ? (
-                <div className="empty-state">Loading active revocations…</div>
+                <TableSkeleton columns={3} rows={3} label="Loading active revocations" />
               ) : revocationCount === 0 ? (
-                <div className="empty-state">
-                  No quarantined secrets or denylisted grant JTIs. Use <span className="mono-pill">Revoke / Quarantine</span> during an incident to immediately halt credential use.
-                </div>
+                <EmptyState
+                  title="No active revocations."
+                  description="Quarantine a secret or denylist a grant when you need to stop use immediately."
+                />
               ) : (
                 <div className="table-wrap">
                   <table className="data-table">
@@ -628,9 +638,10 @@ export function AgentsRbacPage({
             </div>
 
             {!rbac ? (
-              <div className="empty-state">
-                Your current session lacks <span className="mono-pill">rbac:read</span> permission.
-              </div>
+              <EmptyState
+                title="RBAC is hidden."
+                description="This session does not have permission to read operator roles."
+              />
             ) : (
               <>
                 <div className="card-body" style={{ borderBottom: "1px solid var(--border-hairline)" }}>
@@ -655,9 +666,10 @@ export function AgentsRbacPage({
                 </div>
 
                 {rbac.bindings.length === 0 ? (
-                  <div className="empty-state">
-                    No RBAC bindings configured — using static <span className="mono-pill">X-Admin-Token</span>.
-                  </div>
+                <EmptyState
+                  title="No RBAC bindings."
+                  description="This broker is using the static admin token."
+                />
                 ) : (
                   <div className="table-wrap">
                     <table className="data-table">

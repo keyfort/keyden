@@ -46,6 +46,7 @@ pub async fn admin_stats(
     };
 
     let disabled_principals = state.disabled.lock().await.list().len();
+    let live_sessions = state.sessions.lock().unwrap().live_count();
     let services_count = state.services.read().unwrap().names().len();
     let mcp_services_count = state.services.read().unwrap().mcp_count();
     let policy_files_count = state.policies.read().unwrap().len();
@@ -102,6 +103,7 @@ pub async fn admin_stats(
             "policy_files": policy_files_count,
             "connectors": connectors,
             "disabled_principals": disabled_principals,
+            "live_sessions": live_sessions,
         },
     })))
 }

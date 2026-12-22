@@ -54,9 +54,11 @@ may read a secret.
   export to stdout, rotating files, or HMAC-signed webhooks.
 - **Console.** The broker embeds the admin UI at `/ui/`.
 
-`POST /v1/inject` and `keyden run` still deliver secrets into a process
-environment for legacy jobs. The secretless path is the proxy and
-`/p/{service}` gateway.
+`keyden run -- cmd` starts a short-lived session and points the child at
+`/p/{service}` through a localhost proxy. The child gets `keyden-managed`
+placeholders, never the vendor key. `POST /v1/inject` and
+`keyden run --secret REF=ENV` still deliver secrets into a process
+environment for legacy jobs.
 
 ## Quick start
 
@@ -89,6 +91,10 @@ Against a running broker:
 ```bash
 KEYDEN_URL=http://127.0.0.1:8400 KEYDEN_TOKEN=brk_at_... \
   ./target/release/keyden get aws-sm/prod/api-key
+
+# Secretless agent run: session ends when the command exits
+KEYDEN_URL=http://127.0.0.1:8400 KEYDEN_TOKEN=brk_at_... \
+  ./target/release/keyden run -- claude
 ```
 
 Build the container image with:

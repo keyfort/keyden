@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
-import { Check, X, ShieldCheck, AlertCircle, Lock, Ban } from "lucide-react";
+import { Check, X, ShieldCheck, Lock, Ban } from "lucide-react";
 import { hasPermission, type ApprovalItem, type KeydenClient, type RbacResponse } from "../api/client";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
 import { ConfirmDialog } from "../components/ui/alert-dialog";
+import { EmptyState } from "../components/ui/empty-state";
+import { ErrorState, TableSkeleton } from "../components/ui/list-state";
 import { Sheet } from "../components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Tooltip } from "../components/ui/tooltip";
@@ -108,7 +110,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         <div>
           <h1 className="page-title">Approvals</h1>
           <p className="page-subtitle">
-            Exact-request M-of-N quorum approvals bound to canonical HTTP and MCP request hashes.
+            Review requests that policy paused. Each grant is bound to one exact call.
           </p>
         </div>
       </div>
@@ -131,19 +133,24 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
       )}
 
       <section className="card">
-        {error && (
-          <div className="card-body">
-            <div className="banner banner-deny">
-              <AlertCircle size={15} />
-              <span>{error}</span>
-            </div>
-          </div>
-        )}
-
-        {loading ? (
-          <div className="empty-state">Loading approval queue…</div>
+        {error ? (
+          <ErrorState
+            title="Could not load approvals"
+            message={error}
+            onRetry={() => void load(filter)}
+            retrying={loading}
+          />
+        ) : loading ? (
+          <TableSkeleton columns={6} label="Loading approval queue" />
         ) : items.length === 0 ? (
-          <div className="empty-state">No {filter === "all" ? "" : filter} approval requests.</div>
+          <EmptyState
+            title={filter === "pending" ? "No approvals waiting." : `No ${filter === "all" ? "" : `${filter} `}approvals.`}
+            description={
+              filter === "pending"
+                ? "Paused requests appear here until someone approves or denies them."
+                : "Try another status tab to see the rest of the queue."
+            }
+          />
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -166,9 +173,19 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                     <tr
                       key={item.id}
                       className="clickable"
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Open approval ${item.id}`}
                       onClick={() => {
                         setSelected(item);
                         setNote("");
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelected(item);
+                          setNote("");
+                        }
                       }}
                     >
                       <td>
@@ -330,7 +347,17 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
               {selected.decisions.length === 0 ? (
                 <p className="card-desc">No votes recorded yet.</p>
               ) : (
-                <pre className="code-block">{JSON.stringify(selected.decisions, null, 2)}</pre>
+                <div className="activity-list">
+                  {selected.decisions.map((vote, i) => (
+                    <div key={`${vote.approver_id}-${i}`} className="activity-row" style={{ cursor: "default" }}>
+                      <Badge tone={decisionTone(vote.decision)}>{vote.decision}</Badge>
+                      <span className="mono truncate" title={vote.approver_id}>
+                        {vote.approver_id}
+                      </span>
+                      <span className="text-muted truncate">{vote.note || "—"}</span>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 

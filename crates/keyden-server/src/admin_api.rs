@@ -188,6 +188,8 @@ pub struct AuditQuery {
     /// Exact event name, e.g. `access.deny`.
     event: Option<String>,
     principal_id: Option<String>,
+    /// Exact `extra.session_id` match.
+    session_id: Option<String>,
     decision: Option<String>,
     /// Substring match against the event's secret_ref path.
     secret_ref: Option<String>,
@@ -241,6 +243,9 @@ pub async fn list_audit(
                 && q.principal_id
                     .as_deref()
                     .is_none_or(|p| ev.principal_id.as_deref() == Some(p))
+                && q.session_id
+                    .as_deref()
+                    .is_none_or(|sid| ev.extra.get("session_id").map(String::as_str) == Some(sid))
                 && q.decision
                     .as_deref()
                     .is_none_or(|d| ev.decision.as_deref() == Some(d))

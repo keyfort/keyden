@@ -7,10 +7,12 @@ import type { SVGProps } from "react";
 export function KeydenMark(props: SVGProps<SVGSVGElement>) {
   return (
     <svg
-      viewBox="0 0 62.5882 62.5882"
+      viewBox="6 8 52 52"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden="true"
+      width="20"
+      height="20"
       {...props}
     >
       <path

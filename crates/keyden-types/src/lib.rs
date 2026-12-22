@@ -21,6 +21,18 @@ pub enum PrincipalType {
     Agent,
 }
 
+impl PrincipalType {
+    /// Lowercase API name: `workload`, `human`, or `agent`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workload => "workload",
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
 /// An authenticated identity resolved by the Identity Plane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Principal {
