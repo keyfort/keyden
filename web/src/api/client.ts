@@ -109,10 +109,43 @@ export interface ServiceItem {
   upstream: string;
   secret_ref: string;
   credential_type: string;
+  oauth_provider?: string | null;
+  extra_headers?: string[];
   approval_wait_secs: number;
   allow_private_ip: boolean;
   mtls_upstream: boolean;
   mcp_pin_schemas: "off" | "tofu" | "strict" | null;
+}
+
+export interface OAuthConnectionItem {
+  object: "oauth_connection";
+  service: string;
+  provider: string;
+  status: "connected" | "needs_reconnect" | "needs_setup" | "not_connected" | "error" | string;
+  expires_at?: number | null;
+  scope?: string | null;
+  account?: string | null;
+  redirect_uri?: string | null;
+  client_configured?: boolean;
+  last_error?: string | null;
+}
+
+export interface OAuthProviderItem {
+  object: "oauth_provider";
+  name: string;
+  scopes: string[];
+  pkce: boolean;
+  redirect_uri?: string | null;
+  client_configured: boolean;
+}
+
+export interface OAuthAuthorizeResponse {
+  object: "oauth_authorize";
+  service: string;
+  provider: string;
+  authorize_url: string;
+  start_url?: string;
+  expires_in_secs: number;
 }
 
 export interface ApprovalDecision {
@@ -460,6 +493,47 @@ export class KeydenClient {
   reloadServices(): Promise<{ services: string[] }> {
     return this.request("/admin/v1/services/reload", { method: "POST" });
   }
+
+  createService(body: {
+    catalog_id?: string;
+    name?: string;
+    secret_ref: string;
+    upstream?: string;
+    header_name?: string;
+  }): Promise<{ service: ServiceItem | null; services: string[] }> {
+    return this.request("/admin/v1/services", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  listOAuthConnections(): Promise<{ data: OAuthConnectionItem[] }> {
+    return this.request("/admin/v1/oauth");
+  }
+
+  listOAuthProviders(): Promise<{ data: OAuthProviderItem[] }> {
+    return this.request("/admin/v1/oauth/providers");
+  }
+
+  oauthAuthorize(service: string): Promise<OAuthAuthorizeResponse> {
+    return this.request(
+      `/admin/v1/oauth/${encodeURIComponent(service)}/authorize`,
+    );
+  }
+
+  oauthDisconnect(service: string): Promise<{ disconnected: boolean }> {
+    return this.request(`/admin/v1/oauth/${encodeURIComponent(service)}`, {
+      method: "DELETE",
+    });
+  }
+
+  oauthRefresh(service: string): Promise<{ refreshed: boolean; expires_at?: number | null }> {
+    return this.request(`/admin/v1/oauth/${encodeURIComponent(service)}/refresh`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
 
   listApprovals(status?: string): Promise<{ data: ApprovalItem[] }> {
     const q = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";

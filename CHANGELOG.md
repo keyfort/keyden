@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Credential injection types (RFC-0004): services can attach secrets as
+  `cookie`, multi-header `headers`, and per-service `extra_headers`
+  static headers alongside the credential; hop-by-hop and
+  credential-colliding header names are rejected; cookie secrets accept
+  paste-all strings and documented JSON pair shapes; injected header
+  values with CR/LF/NUL fail closed
+- Generic OAuth credential broker (RFC-0005): `oauth_providers` in
+  services.yaml plus `credential: {type: oauth, provider}` run the
+  authorization-code + PKCE flow in the customer connector, refresh
+  expiring tokens on the proxy path, and fail closed on
+  revocation/rotation. GitHub JSON accept, form-urlencoded token
+  bodies, Slack/Notion account labels, and persisted
+  `needs_reconnect` are handled. Console Integrations → Apps is an
+  icon grid, Add service catalog, and a service pane with Connect
+  (provider popup); `keyden oauth` covers
+  status, connect, refresh, and disconnect. Connect opens
+  `/oauth/start`, which binds an HttpOnly state cookie before the
+  provider redirect. PKCE verifiers stay server-side. Refresh flags
+  reconnect only on a dead grant, retries once after an upstream 401,
+  and Vault disconnect deletes KV v2 metadata. Fixtures for GitHub,
+  Google, Slack, Notion, and Linear live in
+  `examples/oauth-providers.yaml`
+- `Connector` trait gains `store`/`delete` so the broker can persist
+  OAuth token sets in the customer's backend (posture change: the
+  broker now has a write path for OAuth tokens only)
 - Secretless agent sessions (RFC-0003): `POST /v1/sessions` mints a
   `kd_sess_` token that can call `/p/{service}`, `/r/{host}`,
   `GET /v1/sessions/me`, `GET /v1/sessions/me/services`,

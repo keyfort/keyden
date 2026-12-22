@@ -137,6 +137,7 @@ the secret in memory for the duration of the proxied call.
 | --- | --- |
 | [docs.keyden.io](https://docs.keyden.io) | Guides, API, CLI, SDKs, policy language |
 | [`DESIGN.md`](DESIGN.md) | Product spec |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Core-first product sequence |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | System architecture |
 | [`API.md`](API.md) | HTTP API |
 | [`POLICY.md`](POLICY.md) | Policy language |

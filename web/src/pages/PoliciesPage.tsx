@@ -1,16 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { RefreshCw, Play, CheckCircle2, XCircle, AlertCircle, FileCode2 } from "lucide-react";
-import { hasPermission, type ExplainResponse, type KeydenClient, type PolicyListResponse, type RbacResponse } from "../api/client";
+import { Play, CheckCircle2, XCircle, AlertCircle, FileCode2 } from "lucide-react";
+import { type ExplainResponse, type KeydenClient, type PolicyListResponse } from "../api/client";
 import { Badge, decisionTone } from "../components/Badge";
 import { EmptyState } from "../components/ui/empty-state";
 import { SelectField } from "../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
-import { Tooltip } from "../components/ui/tooltip";
-
 interface PoliciesPageProps {
   client: KeydenClient;
-  rbac: RbacResponse | null;
-  onStatsChanged: () => Promise<void>;
 }
 
 type PolicyTab = "files" | "explain" | "lint";
@@ -68,12 +64,9 @@ const OPERATION_OPTIONS = [
   { value: "list", label: "list" },
 ];
 
-export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps) {
-  const canWritePolicies = hasPermission(rbac, "policies:write");
+export function PoliciesPage({ client }: PoliciesPageProps) {
   const [tab, setTab] = useState<PolicyTab>("files");
   const [policies, setPolicies] = useState<PolicyListResponse | null>(null);
-  const [reloading, setReloading] = useState(false);
-  const [reloadBanner, setReloadBanner] = useState<{ tone: "allow" | "warn" | "deny"; text: string } | null>(null);
 
   const [principalId, setPrincipalId] = useState(PRESETS[1].principalId);
   const [principalType, setPrincipalType] = useState<"agent" | "workload" | "human">(PRESETS[1].principalType);
@@ -103,28 +96,6 @@ export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps
     void loadPolicies();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  async function handleReload() {
-    setReloading(true);
-    setReloadBanner(null);
-    try {
-      const res = await client.reloadPolicies();
-      setReloadBanner({
-        tone: res.warnings.length > 0 ? "warn" : "allow",
-        text: `Loaded ${res.files_loaded} policy file${res.files_loaded === 1 ? "" : "s"}${
-          res.warnings.length > 0 ? ` (${res.warnings.length} lint warning(s))` : " — zero lint issues"
-        }.`,
-      });
-      await Promise.all([loadPolicies(), onStatsChanged()]);
-    } catch (err) {
-      setReloadBanner({
-        tone: "deny",
-        text: err instanceof Error ? err.message : "Policy reload failed",
-      });
-    } finally {
-      setReloading(false);
-    }
-  }
 
   async function runExplain(overrides?: Partial<ExplainPreset>) {
     setExplaining(true);
@@ -212,35 +183,7 @@ export function PoliciesPage({ client, rbac, onStatsChanged }: PoliciesPageProps
             See which YAML rules are loaded, dry-run a request, or lint a draft.
           </p>
         </div>
-        <div className="page-actions">
-          <Tooltip
-            label={
-              canWritePolicies
-                ? "Atomically reload YAML policies from KEYDEN_POLICY_DIR"
-                : "Requires policies:write permission"
-            }
-          >
-            <span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleReload()}
-                disabled={reloading || !canWritePolicies}
-              >
-                <RefreshCw size={13} className={reloading ? "spin" : undefined} />
-                {reloading ? "Reloading…" : "Hot-Reload Policies"}
-              </button>
-            </span>
-          </Tooltip>
-        </div>
       </div>
-
-      {reloadBanner && (
-        <div className={`banner banner-${reloadBanner.tone}`}>
-          <CheckCircle2 size={15} />
-          <span>{reloadBanner.text}</span>
-        </div>
-      )}
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as PolicyTab)} className="stack-md" style={{ gap: 20 }}>
         <TabsList aria-label="Policy views">

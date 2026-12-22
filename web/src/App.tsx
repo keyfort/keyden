@@ -6,16 +6,14 @@ import {
   FileCode2,
   ShieldAlert,
   Radio,
-  Webhook,
+  Blocks,
   Sun,
   Moon,
   LogOut,
-  RefreshCw,
   Search,
 } from "lucide-react";
 import {
   clearSession,
-  hasPermission,
   KeydenClient,
   loadSession,
   saveSession,
@@ -76,7 +74,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "Access",
     items: [
       { id: "agents", label: "Agents & RBAC", icon: ShieldAlert },
-      { id: "integrations", label: "Integrations", icon: Webhook },
+      { id: "integrations", label: "Integrations", icon: Blocks },
     ],
   },
 ];
@@ -87,14 +85,13 @@ export function App() {
   const [route, setRoute] = useState<RouteId>("overview");
   const [auditDsl, setAuditDsl] = useState("");
   const [accessTab, setAccessTab] = useState<AccessTab>("agents");
-  const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>("webhooks");
+  const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>("apps");
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [readyz, setReadyz] = useState<ReadyzResponse | null>(null);
   const [services, setServices] = useState<ServiceItem[]>([]);
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [recentEvents, setRecentEvents] = useState<AuditEvent[]>([]);
   const [rbac, setRbac] = useState<RbacResponse | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [lastSynced, setLastSynced] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
 
@@ -134,61 +131,41 @@ export function App() {
     setRoute("agents");
   }, []);
 
-  const navigateIntegrations = useCallback((tab: IntegrationsTab = "webhooks") => {
+  const navigateIntegrations = useCallback((tab: IntegrationsTab = "apps") => {
     setIntegrationsTab(tab);
     setRoute("integrations");
   }, []);
 
   const refreshGlobal = useCallback(async () => {
     if (!client) return;
-    setRefreshing(true);
-    try {
-      const [s, rz, svc, conn, rb, aud] = await Promise.all([
-        client.getStats(),
-        client.getReadyz().catch(() => null),
-        client.listServices().catch(() => ({ data: [] })),
-        client.listConnectors().catch(() => ({ data: [] })),
-        client.getRbac().catch(() => null),
-        client.listAudit({ limit: 6 }).catch(() => ({ data: [] })),
-      ]);
-      setStats(s);
-      setReadyz(rz);
-      setServices(svc.data);
-      setConnectors(conn.data);
-      setRbac(rb);
-      setRecentEvents([...aud.data].reverse().slice(0, 6));
-      setLastSynced(
-        new Date().toLocaleTimeString(undefined, {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        }),
-      );
-    } finally {
-      setRefreshing(false);
-    }
+    const [s, rz, svc, conn, rb, aud] = await Promise.all([
+      client.getStats(),
+      client.getReadyz().catch(() => null),
+      client.listServices().catch(() => ({ data: [] })),
+      client.listConnectors().catch(() => ({ data: [] })),
+      client.getRbac().catch(() => null),
+      client.listAudit({ limit: 6 }).catch(() => ({ data: [] })),
+    ]);
+    setStats(s);
+    setReadyz(rz);
+    setServices(svc.data);
+    setConnectors(conn.data);
+    setRbac(rb);
+    setRecentEvents([...aud.data].reverse().slice(0, 6));
+    setLastSynced(
+      new Date().toLocaleTimeString(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }),
+    );
   }, [client]);
 
   useEffect(() => {
     void refreshGlobal();
     if (!client) return;
     const timer = window.setInterval(() => {
-      void Promise.all([
-        client.getStats().then(setStats),
-        client
-          .listAudit({ limit: 6 })
-          .then((aud) => setRecentEvents([...aud.data].reverse().slice(0, 6))),
-      ])
-        .then(() => {
-          setLastSynced(
-            new Date().toLocaleTimeString(undefined, {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
-          );
-        })
-        .catch(() => {});
+      void refreshGlobal().catch(() => {});
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [client, refreshGlobal]);
@@ -208,35 +185,10 @@ export function App() {
       { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", shortcut: "4", run: () => navigateAudit("") },
       { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => navigateAgents("agents") },
       { id: "go-response", group: "View", label: "Revocations & Break-Glass", run: () => navigateAgents("response") },
-      { id: "go-webhooks", group: "View", label: "Integrations: Signed Webhooks", shortcut: "6", run: () => navigateIntegrations("webhooks") },
+      { id: "go-apps", group: "View", label: "Integrations: Apps", shortcut: "6", run: () => navigateIntegrations("apps") },
+      { id: "go-webhooks", group: "View", label: "Integrations: Signed Webhooks", run: () => navigateIntegrations("webhooks") },
       { id: "go-connectors", group: "View", label: "Integrations: Secret Connector Health", run: () => navigateIntegrations("connectors") },
-      {
-        id: "act-refresh",
-        group: "Action",
-        label: "Refresh Broker Telemetry",
-        run: () => void refreshGlobal(),
-      },
     ];
-    if (hasPermission(rbac, "policies:write")) {
-      items.push({
-        id: "act-reload-policies",
-        group: "Action",
-        label: "Hot-Reload Policies",
-        run: () => {
-          if (client) void client.reloadPolicies().then(() => refreshGlobal());
-        },
-      });
-    }
-    if (hasPermission(rbac, "services:write")) {
-      items.push({
-        id: "act-reload-services",
-        group: "Action",
-        label: "Hot-Reload Services",
-        run: () => {
-          if (client) void client.reloadServices().then(() => refreshGlobal());
-        },
-      });
-    }
     items.push(
       {
         id: "act-theme",
@@ -252,7 +204,7 @@ export function App() {
       },
     );
     return items;
-  }, [client, handleSignOut, navigateAgents, navigateAudit, navigateIntegrations, rbac, refreshGlobal, theme]);
+  }, [handleSignOut, navigateAgents, navigateAudit, navigateIntegrations, refreshGlobal, theme]);
 
   if (!session || !client) {
     return (
@@ -299,7 +251,7 @@ export function App() {
                       } else if (id === "agents") {
                         navigateAgents("agents");
                       } else if (id === "integrations") {
-                        navigateIntegrations("webhooks");
+                        navigateIntegrations("apps");
                       } else {
                         setRoute(id);
                       }
@@ -376,17 +328,6 @@ export function App() {
                 <span>Jump to…</span>
                 <span className="kbd">⌘K</span>
               </button>
-              <Tooltip label="Refresh telemetry">
-                <button
-                  type="button"
-                  className="btn-icon"
-                  onClick={() => void refreshGlobal()}
-                  disabled={refreshing}
-                  aria-label="Refresh telemetry"
-                >
-                  <RefreshCw size={14} className={refreshing ? "spin" : undefined} />
-                </button>
-              </Tooltip>
               <Tooltip label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}>
                 <button
                   type="button"
@@ -414,13 +355,11 @@ export function App() {
             {route === "overview" && (
               <OverviewPage
                 client={client}
-                rbac={rbac}
                 stats={stats}
                 readyz={readyz}
                 services={services}
                 connectors={connectors}
                 recentEvents={recentEvents}
-                onRefresh={refreshGlobal}
                 onNavigateApprovals={() => setRoute("approvals")}
                 onNavigateSessions={() => setRoute("sessions")}
                 onNavigateAudit={navigateAudit}
@@ -437,7 +376,7 @@ export function App() {
             )}
             {route === "audit" && <AuditPage client={client} initialDsl={auditDsl} />}
             {route === "policies" && (
-              <PoliciesPage client={client} rbac={rbac} onStatsChanged={refreshGlobal} />
+              <PoliciesPage client={client} />
             )}
             {route === "agents" && (
               <AgentsRbacPage

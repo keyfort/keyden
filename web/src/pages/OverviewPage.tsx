@@ -1,48 +1,43 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
-  CheckCircle2,
   ChevronRight,
   Clock,
-  RefreshCw,
-  ShieldAlert,
   ShieldOff,
   Terminal,
 } from "lucide-react";
 import {
-  hasPermission,
   type AuditEvent,
   type ConnectorItem,
   type KeydenClient,
-  type RbacResponse,
+  type OAuthConnectionItem,
   type ReadyzResponse,
   type ServiceItem,
   type StatsResponse,
 } from "../api/client";
 import { AuditEventSheet } from "../components/AuditEventSheet";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
+import { formatUnix } from "../lib/time";
 import { CopyButton } from "../components/CopyButton";
 import { EmptyState } from "../components/ui/empty-state";
 import { Sheet } from "../components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
-import { Tooltip } from "../components/ui/tooltip";
+import { oauthStatusLabel, oauthStatusTone } from "../lib/oauthConnect";
 
 interface OverviewPageProps {
   client: KeydenClient;
-  rbac: RbacResponse | null;
   stats: StatsResponse | null;
   readyz: ReadyzResponse | null;
   services: ServiceItem[];
   connectors: ConnectorItem[];
   recentEvents: AuditEvent[];
-  onRefresh: () => Promise<void>;
   onNavigateApprovals: () => void;
   onNavigateSessions: () => void;
   onNavigateAudit: (initialDsl?: string) => void;
   onNavigatePolicies: () => void;
   onNavigateAgents: () => void;
-  onNavigateIntegrations: (tab?: "webhooks" | "connectors") => void;
+  onNavigateIntegrations: (tab?: "apps" | "webhooks" | "connectors") => void;
 }
 
 type ProtocolFilter = "all" | "http" | "mcp";
@@ -55,13 +50,11 @@ function formatPct(part: number, total: number): string {
 
 export function OverviewPage({
   client,
-  rbac,
   stats,
   readyz,
   services,
   connectors,
   recentEvents,
-  onRefresh,
   onNavigateApprovals,
   onNavigateSessions,
   onNavigateAudit,
@@ -69,31 +62,37 @@ export function OverviewPage({
   onNavigateAgents,
   onNavigateIntegrations,
 }: OverviewPageProps) {
-  const [reloading, setReloading] = useState(false);
   const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>("all");
   const [selectedService, setSelectedService] = useState<ServiceItem | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<AuditEvent | null>(null);
-  const [notice, setNotice] = useState<{ tone: "allow" | "deny"; text: string } | null>(null);
+  const [oauthConn, setOauthConn] = useState<OAuthConnectionItem | null>(null);
 
-  async function handleReloadServices() {
-    setReloading(true);
-    setNotice(null);
-    try {
-      const res = await client.reloadServices();
-      setNotice({
-        tone: "allow",
-        text: `Reloaded ${res.services.length} service mount${res.services.length === 1 ? "" : "s"} with zero downtime.`,
-      });
-      await onRefresh();
-    } catch (err) {
-      setNotice({
-        tone: "deny",
-        text: err instanceof Error ? err.message : "Service reload failed",
-      });
-    } finally {
-      setReloading(false);
-    }
+  function oauthSelectedKey(svc: ServiceItem | null): string | null {
+    return svc?.credential_type === "oauth" ? `${svc.name}:${svc.oauth_provider ?? ""}` : null;
   }
+
+  useEffect(() => {
+    const key = oauthSelectedKey(selectedService);
+    if (!key || !client) {
+      setOauthConn(null);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .listOAuthConnections()
+      .then((res) => {
+        if (cancelled) return;
+        const found = res.data.find((c) => `${c.service}:${c.provider}` === key);
+        setOauthConn(found ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setOauthConn(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oauthSelectedKey(selectedService)]);
 
   const allowTotal = stats?.requests.allow_total ?? 0;
   const approvalTotal = stats?.requests.require_approval_total ?? 0;
@@ -107,8 +106,6 @@ export function OverviewPage({
   const hasAttention =
     pendingApprovals > 0 || schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
   const hasSevereAlert = schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
-  const canReloadServices = hasPermission(rbac, "services:write");
-
   const mcpServiceCount = services.filter((s) => s.protocol === "mcp").length;
   const httpServiceCount = services.length - mcpServiceCount;
   const pinnedMcpCount = services.filter(
@@ -144,35 +141,7 @@ export function OverviewPage({
             What the broker is enforcing, and what needs a person right now.
           </p>
         </div>
-        <div className="page-actions">
-          <Tooltip
-            label={
-              canReloadServices
-                ? "Hot-reload KEYDEN_SERVICES_FILE with zero downtime"
-                : "Requires services:write permission"
-            }
-          >
-            <span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleReloadServices()}
-                disabled={reloading || !canReloadServices}
-              >
-                <RefreshCw size={13} className={reloading ? "spin" : undefined} />
-                {reloading ? "Reloading…" : "Hot-Reload Services"}
-              </button>
-            </span>
-          </Tooltip>
-        </div>
       </div>
-
-      {notice && (
-        <div className={`banner banner-${notice.tone}`}>
-          {notice.tone === "allow" ? <CheckCircle2 size={15} /> : <ShieldAlert size={15} />}
-          <span>{notice.text}</span>
-        </div>
-      )}
 
       {hasAttention && (
         <div
@@ -686,6 +655,42 @@ export function OverviewPage({
               </div>
               <div className="kv-key">Injection</div>
               <div className="kv-val mono">{selectedService.credential_type}</div>
+              {selectedService.credential_type === "oauth" && selectedService.oauth_provider && (
+                <>
+                  <div className="kv-key">OAuth provider</div>
+                  <div className="kv-val mono">{selectedService.oauth_provider}</div>
+                </>
+              )}
+              {selectedService.extra_headers && selectedService.extra_headers.length > 0 && (
+                <>
+                  <div className="kv-key">Extra headers</div>
+                  <div className="kv-val mono">
+                    {selectedService.extra_headers.join(", ")}
+                  </div>
+                </>
+              )}
+              {selectedService.credential_type === "oauth" && (
+                <>
+                  <div className="kv-key">OAuth status</div>
+                  <div className="kv-val">
+                    {oauthConn ? (
+                      <span className="row-gap">
+                        <Badge tone={oauthStatusTone(oauthConn.status)}>
+                          {oauthStatusLabel(oauthConn.status)}
+                        </Badge>
+                        {oauthConn.scope ? (
+                          <span className="mono">{oauthConn.scope}</span>
+                        ) : null}
+                        {oauthConn.expires_at ? (
+                          <span className="mono">{formatUnix(oauthConn.expires_at)}</span>
+                        ) : null}
+                      </span>
+                    ) : (
+                      <span className="mono">not connected</span>
+                    )}
+                  </div>
+                </>
+              )}
               <div className="kv-key">Upstream mTLS</div>
               <div className="kv-val">{selectedService.mtls_upstream ? "Enabled" : "Standard TLS"}</div>
               <div className="kv-key">Private IP egress</div>
@@ -709,6 +714,18 @@ export function OverviewPage({
                 </>
               )}
             </div>
+
+            {selectedService.credential_type === "oauth" && (
+              <div className="row-gap">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => onNavigateIntegrations("apps")}
+                >
+                  Manage in Integrations
+                </button>
+              </div>
+            )}
 
             <div>
               <div className="row-between" style={{ marginBottom: 8 }}>

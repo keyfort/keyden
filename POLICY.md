@@ -171,6 +171,7 @@ egress:
 
 - Patterns: `host`, `host:port`, or `*.domain` wildcard. All policy files' `egress.allow` lists are unioned at load time.
 - Enforced on both `/p/{service}/*` and `/v1/proxy` before any credential injection; violations are audited and (on `/p`) return a signed `deny_egress` receipt.
+- Secret connectors stay read-only for agent traffic; the broker's only write path is OAuth token persistence (`store`/`delete` on the `Connector` trait) under `oauth_providers` config, scoped to token-set paths only.
 - Absent `egress` = unrestricted (backward compatible).
 
 ### 5a. Break-glass & escalation

@@ -1,0 +1,71 @@
+# Provider fixtures for RFC-0005. Copy the rows you need into
+# services.yaml `oauth_providers`, set client_id / client_secret /
+# redirect_uri, then add a service with `credential: {type: oauth, provider}`.
+# Operators bring their own OAuth app. Keyden never hosts vendor clients.
+
+oauth_providers:
+  - name: github
+    authorize_url: https://github.com/login/oauth/authorize
+    token_url: https://github.com/login/oauth/access_token
+    client_id: env:GITHUB_OAUTH_CLIENT_ID
+    client_secret: env:GITHUB_OAUTH_CLIENT_SECRET
+    redirect_uri: env:KEYDEN_OAUTH_REDIRECT_URI
+    scopes: ["repo", "read:user"]
+    account_url: https://api.github.com/user
+    token_format: json
+    pkce: true
+
+  - name: google
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    client_id: env:GOOGLE_OAUTH_CLIENT_ID
+    client_secret: env:GOOGLE_OAUTH_CLIENT_SECRET
+    redirect_uri: env:KEYDEN_OAUTH_REDIRECT_URI
+    scopes: ["openid", "email", "https://www.googleapis.com/auth/drive.readonly"]
+    extra_auth_params:
+      access_type: offline
+      prompt: consent
+    pkce: true
+
+  - name: slack
+    authorize_url: https://slack.com/oauth/v2/authorize
+    token_url: https://slack.com/api/oauth.v2.access
+    client_id: env:SLACK_OAUTH_CLIENT_ID
+    client_secret: env:SLACK_OAUTH_CLIENT_SECRET
+    redirect_uri: env:KEYDEN_OAUTH_REDIRECT_URI
+    scopes: ["channels:read", "chat:write"]
+    scope_separator: ","
+
+  - name: notion
+    authorize_url: https://api.notion.com/v1/oauth/authorize
+    token_url: https://api.notion.com/v1/oauth/token
+    client_id: env:NOTION_OAUTH_CLIENT_ID
+    client_secret: env:NOTION_OAUTH_CLIENT_SECRET
+    redirect_uri: env:KEYDEN_OAUTH_REDIRECT_URI
+    token_auth: basic
+    token_format: json
+    pkce: false
+
+  - name: linear
+    authorize_url: https://linear.app/oauth/authorize
+    token_url: https://api.linear.app/oauth/token
+    client_id: env:LINEAR_OAUTH_CLIENT_ID
+    client_secret: env:LINEAR_OAUTH_CLIENT_SECRET
+    redirect_uri: env:KEYDEN_OAUTH_REDIRECT_URI
+    scopes: ["read", "write"]
+    scope_separator: ","
+    pkce: true
+
+# Example services that consume those providers:
+#
+# services:
+#   - name: github-oauth
+#     upstream: https://api.github.com
+#     secret_ref: vault/secret/data/oauth/github
+#     credential: { type: oauth, provider: github }
+#   - name: notion
+#     upstream: https://api.notion.com
+#     secret_ref: vault/secret/data/oauth/notion
+#     credential: { type: oauth, provider: notion }
+#     extra_headers:
+#       Notion-Version: "2022-06-28"

@@ -52,6 +52,26 @@ pub trait Connector: Send + Sync {
         let _ = (ctx, r);
         Err(ConnectorError::Unimplemented("rotate"))
     }
+
+    /// Write a secret value, creating it when absent. Used by the
+    /// OAuth broker to persist token sets (RFC-0005) — the only
+    /// write path in the system. Connectors that cannot write return
+    /// `Unimplemented` and OAuth connect fails closed.
+    async fn store(
+        &self,
+        ctx: &RequestContext,
+        r: &SecretRef,
+        value: &SecretValue,
+    ) -> Result<(), ConnectorError> {
+        let _ = (ctx, r, value);
+        Err(ConnectorError::Unimplemented("store"))
+    }
+
+    /// Delete a secret permanently. Used by OAuth disconnect.
+    async fn delete(&self, ctx: &RequestContext, r: &SecretRef) -> Result<(), ConnectorError> {
+        let _ = (ctx, r);
+        Err(ConnectorError::Unimplemented("delete"))
+    }
 }
 
 #[cfg(feature = "aws-sm")]
@@ -92,11 +112,14 @@ impl ConnectorRegistry {
 
 // ---------- Static connector (dev/test/bootstrap) ----------
 
-/// `static/` backend: reads `KEYDEN_STATIC_<SANITIZED_PATH>` env vars.
-/// Exists so the CLI and tests work before real backends land.
-/// NEVER for production secrets.
-#[derive(Debug)]
-pub struct StaticConnector;
+/// `static/` backend: reads `KEYDEN_STATIC_<SANITIZED_PATH>` env vars,
+/// plus an in-process overlay so local OAuth connect can persist token
+/// sets for the life of the broker. Exists so the CLI and tests work
+/// before real backends land. NEVER for production secrets.
+#[derive(Debug, Default)]
+pub struct StaticConnector {
+    overlay: std::sync::Mutex<BTreeMap<String, String>>,
+}
 
 impl StaticConnector {
     fn env_key(r: &SecretRef) -> String {
@@ -126,6 +149,11 @@ impl Connector for StaticConnector {
         _ctx: &RequestContext,
         r: &SecretRef,
     ) -> Result<SecretValue, ConnectorError> {
+        if let Ok(map) = self.overlay.lock() {
+            if let Some(v) = map.get(&r.path) {
+                return Ok(SecretValue::new_str(v.clone()));
+            }
+        }
         let key = Self::env_key(r);
         match std::env::var(&key) {
             Ok(v) if !v.is_empty() => Ok(SecretValue::new_str(v)),
@@ -143,5 +171,40 @@ impl Connector for StaticConnector {
     ) -> Result<Vec<SecretMeta>, ConnectorError> {
         // Static connector can't enumerate env vars meaningfully.
         Ok(vec![])
+    }
+
+    async fn store(
+        &self,
+        _ctx: &RequestContext,
+        r: &SecretRef,
+        value: &SecretValue,
+    ) -> Result<(), ConnectorError> {
+        let s = value.expose_str().ok_or_else(|| {
+            ConnectorError::Backend("static store: binary secret unsupported".into())
+        })?;
+        let mut map = self
+            .overlay
+            .lock()
+            .map_err(|_| ConnectorError::Backend("static store lock poisoned".into()))?;
+        map.insert(r.path.clone(), s.to_string());
+        Ok(())
+    }
+
+    async fn delete(&self, _ctx: &RequestContext, r: &SecretRef) -> Result<(), ConnectorError> {
+        let mut map = self
+            .overlay
+            .lock()
+            .map_err(|_| ConnectorError::Backend("static delete lock poisoned".into()))?;
+        if map.remove(&r.path).is_some() {
+            return Ok(());
+        }
+        let key = Self::env_key(r);
+        if std::env::var(&key).ok().filter(|v| !v.is_empty()).is_some() {
+            return Err(ConnectorError::Backend(format!(
+                "static/{} is provided by {key}; unset the env var to disconnect",
+                r.path
+            )));
+        }
+        Err(ConnectorError::NotFound(r.path.clone()))
     }
 }

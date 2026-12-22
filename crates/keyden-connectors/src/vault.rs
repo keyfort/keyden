@@ -59,6 +59,21 @@ struct TokenState {
     expires_at: Instant,
 }
 
+/// KV v2 write paths carry a `/data/` segment (same convention as
+/// reads, where the ref is the Vault API path verbatim).
+fn is_kv_v2_path(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "data")
+}
+
+/// KV v2 permanent delete is `DELETE /v1/{mount}/metadata/{path}`.
+/// The data path (`…/data/…`) only soft-deletes the latest version.
+fn kv_v2_metadata_path(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let idx = parts.iter().position(|seg| *seg == "data")?;
+    parts[idx] = "metadata";
+    Some(parts.join("/"))
+}
+
 /// HashiCorp Vault backend (KV v1/v2 read + list).
 pub struct VaultConnector {
     http: reqwest::Client,
@@ -144,6 +159,17 @@ impl VaultConnector {
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::Response, ConnectorError> {
+        self.vault_request_body(ctx, method, path, None).await
+    }
+
+    /// `vault_request` with an optional raw body (writes).
+    async fn vault_request_body(
+        &self,
+        ctx: &RequestContext,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response, ConnectorError> {
         let send = |token: &str| {
             let mut req = self
                 .http
@@ -151,6 +177,9 @@ impl VaultConnector {
                 .header("X-Vault-Token", token);
             if let Some(ns) = &self.namespace {
                 req = req.header("X-Vault-Namespace", ns);
+            }
+            if let Some(b) = &body {
+                req = req.body(b.clone());
             }
             req
         };
@@ -374,6 +403,64 @@ impl Connector for VaultConnector {
         }
         Ok(metas)
     }
+
+    async fn store(
+        &self,
+        ctx: &RequestContext,
+        r: &SecretRef,
+        value: &SecretValue,
+    ) -> Result<(), ConnectorError> {
+        let s = value.expose_str().ok_or_else(|| {
+            ConnectorError::Backend("vault store: binary secret unsupported".into())
+        })?;
+        tracing::info!(
+            request_id = %ctx.request_id,
+            secret = %r.as_full(),
+            "vault store"
+        );
+        let path = format!("/v1/{}", r.path);
+        // KV v2 wraps values in {"data": {...}}; a single "value"
+        // key round-trips through `fetch` as the raw string. KV v1
+        // stores the raw body verbatim.
+        let body = if is_kv_v2_path(&r.path) {
+            serde_json::to_vec(&serde_json::json!({"data": {"value": s}}))
+                .map_err(|e| ConnectorError::Backend(format!("vault store encode: {e}")))?
+        } else {
+            s.as_bytes().to_vec()
+        };
+        let resp = self
+            .vault_request_body(ctx, reqwest::Method::POST, &path, Some(body))
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(Self::status_err(status, &format!("write {}", r.path)));
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, ctx: &RequestContext, r: &SecretRef) -> Result<(), ConnectorError> {
+        tracing::info!(
+            request_id = %ctx.request_id,
+            secret = %r.as_full(),
+            "vault delete"
+        );
+        let path = if let Some(metadata) = kv_v2_metadata_path(&r.path) {
+            format!("/v1/{metadata}")
+        } else {
+            format!("/v1/{}", r.path)
+        };
+        let resp = self
+            .vault_request(ctx, reqwest::Method::DELETE, &path)
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(ConnectorError::NotFound(format!("vault/{}", r.path)));
+        }
+        if !status.is_success() {
+            return Err(Self::status_err(status, &format!("delete {}", r.path)));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +471,15 @@ mod tests {
     fn api_path_passes_through() {
         let r = SecretRef::parse("vault/secret/data/app/api-key").unwrap();
         assert_eq!(VaultConnector::api_path(&r), "/v1/secret/data/app/api-key");
+    }
+
+    #[test]
+    fn kv_v2_delete_uses_metadata_path() {
+        assert_eq!(
+            kv_v2_metadata_path("secret/data/oauth/github").as_deref(),
+            Some("secret/metadata/oauth/github")
+        );
+        assert_eq!(kv_v2_metadata_path("kv-v1/app/key"), None);
     }
 
     #[test]

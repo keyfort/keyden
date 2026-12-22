@@ -59,3 +59,40 @@ services:
   #     type: header
   #     name: X-Api-Key
   #     template: "{secret}"
+
+  # Cookie injection. Secret is a raw "sid=abc; theme=dark" string,
+  # {"name":"sid","value":"..."}, {"pairs":[{"name","value"}, ...]},
+  # or [{"name":"sid","value":"..."}]. Do not store a cookie-name map.
+  # - name: webapp
+  #   upstream: https://app.example.com
+  #   secret_ref: aws-sm/prod/webapp-session
+  #   credential:
+  #     type: cookie
+  #   extra_headers:
+  #     X-Org-Id: "acme"     # static headers beside the credential
+  #   approval_wait_secs: 30
+
+  # Multi-header injection: one stored secret (JSON object
+  # {"Authorization":"Bearer x","X-Tenant":"acme"}) supplies every header.
+  # - name: multi
+  #   upstream: https://api.example.com
+  #   secret_ref: aws-sm/prod/multi-headers
+  #   credential:
+  #     type: headers
+  #   approval_wait_secs: 30
+
+# OAuth providers for `credential: {type: oauth, provider: <name>}`.
+# Full GitHub / Google / Slack / Notion / Linear fixtures:
+# examples/oauth-providers.yaml
+# Connect from the console Integrations → Apps page, or
+# `keyden oauth connect <service>`. Tokens stay in the connector.
+oauth_providers:
+  # - name: notion
+  #   authorize_url: https://api.notion.com/v1/oauth/authorize
+  #   token_url: https://api.notion.com/v1/oauth/token
+  #   client_id: "secret:aws-sm/prod/notion-oauth-client-id"
+  #   client_secret: "secret:aws-sm/prod/notion-oauth-client-secret"
+  #   redirect_uri: https://keyden.example.com/oauth/callback
+  #   token_auth: basic
+  #   token_format: json
+

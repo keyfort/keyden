@@ -31,6 +31,8 @@ icon: "shield-ban"
 |---|---|---|
 | Secret in logs/errors | `SecretValue`/`SecretString` type; never `String`; never serialized/logged | Implemented |
 | Credential echo / exfiltration via upstream response | Streaming byte-level credential scrubber across bodies & headers (`proxy.rs`), `Accept-Encoding: identity` forced upstream | Implemented |
+| Header / cookie injection smuggling | Injected credential and `extra_headers` names/values validated per RFC 9110; CR/LF/NUL fail closed at load or render; caller values colliding with injected names are stripped | Implemented |
+| OAuth token theft / stale inject | Tokens stored in the customer backend; callback authenticated by HMAC `state`; refresh fail-closed; `needs_reconnect` persisted; admin APIs never return token material | Implemented |
 | Policy bypass / path smuggling | Fail-closed eval; deny-first; lint at load; default-deny; `canonicalize_action_path` rejects `..`, `%2e`, `%2f`, `%5c`, `\`, NULs | Implemented |
 | Token theft / replay | ≤15min TTL, `jti` revocation denylist, RFC 8705 sender-constrained `cnf.x5t#S256` mTLS cert binding | Implemented |
 | Session token theft | Opaque `kd_sess_` tokens, HMAC-SHA256 stored under a process pepper, `/p`-only scope, pause/end fail closed, no mid-session service add, 8h cap, end-on-exit, starter principal kill switch | Implemented |

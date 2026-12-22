@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   Flame,
   KeyRound,
-  RefreshCw,
   ShieldCheck,
   ShieldOff,
   X,
@@ -107,8 +106,6 @@ export function AgentsRbacPage({
   const canWritePrincipals = hasPermission(rbac, "principals:write");
   const canWriteRevocations = hasPermission(rbac, "revocations:write");
   const canIssueBreakglass = hasPermission(rbac, "breakglass:issue");
-  const canWriteRbac = hasPermission(rbac, "rbac:write");
-
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
@@ -157,6 +154,13 @@ export function AgentsRbacPage({
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (tab === "response" || tab === "rbac") {
+      void load();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   async function executeKillSwitch() {
     if (!confirmTarget) return;
@@ -244,20 +248,6 @@ export function AgentsRbacPage({
     }
   }
 
-  async function handleReloadRbac() {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await client.reloadRbac();
-      setBanner({ tone: "allow", text: `Reloaded Admin RBAC (${res.bindings} bindings).` });
-      await load();
-    } catch (err) {
-      setBanner({ tone: "deny", text: err instanceof Error ? err.message : "RBAC reload failed" });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const visibleAgents = agents.filter((a) => {
     if (stateFilter === "active") return !a.disabled;
     if (stateFilter === "disabled") return a.disabled;
@@ -336,26 +326,6 @@ export function AgentsRbacPage({
                 </span>
               </Tooltip>
             </>
-          )}
-          {tab === "rbac" && rbac?.rbac_file && (
-            <Tooltip
-              label={
-                canWriteRbac
-                  ? "Atomically reload KEYDEN_ADMIN_RBAC_FILE"
-                  : "Requires rbac:write permission"
-              }
-            >
-              <span>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleReloadRbac()}
-                  disabled={busy || !canWriteRbac}
-                >
-                  <RefreshCw size={13} className={busy ? "spin" : undefined} /> Reload RBAC
-                </button>
-              </span>
-            </Tooltip>
           )}
         </div>
       </div>
@@ -530,14 +500,6 @@ export function AgentsRbacPage({
                     Quarantined <span className="mono">secret_ref</span>s and denylisted grant JTIs are rejected pre-policy for every caller, including active grant holders.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={loading}
-                  onClick={() => void load()}
-                >
-                  <RefreshCw size={12} className={loading ? "spin" : undefined} /> Refresh
-                </button>
               </div>
 
               {revocationsErr ? (

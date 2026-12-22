@@ -14,7 +14,10 @@
 
 use crate::{Connector, ConnectorError, SecretMeta};
 use async_trait::async_trait;
+use aws_sdk_secretsmanager::operation::create_secret::CreateSecretError;
+use aws_sdk_secretsmanager::operation::delete_secret::DeleteSecretError;
 use aws_sdk_secretsmanager::operation::list_secrets::ListSecretsError;
+use aws_sdk_secretsmanager::operation::put_secret_value::PutSecretValueError;
 use aws_sdk_secretsmanager::operation::rotate_secret::RotateSecretError;
 use aws_sdk_secretsmanager::types::SecretListEntry;
 use aws_sdk_secretsmanager::Client;
@@ -190,6 +193,100 @@ impl Connector for AwsSmConnector {
                     _ => ConnectorError::Backend(format!("aws-sm rotate: {}", se.err())),
                 },
                 other => ConnectorError::Backend(format!("aws-sm rotate: {other}")),
+            })?;
+        Ok(())
+    }
+
+    async fn store(
+        &self,
+        ctx: &RequestContext,
+        r: &SecretRef,
+        value: &SecretValue,
+    ) -> Result<(), ConnectorError> {
+        let s = value.expose_str().ok_or_else(|| {
+            ConnectorError::Backend("aws-sm store: binary secret unsupported".into())
+        })?;
+        tracing::info!(
+            request_id = %ctx.request_id,
+            secret = %r.as_full(),
+            "aws-sm store"
+        );
+        let put = || {
+            self.client
+                .put_secret_value()
+                .secret_id(Self::secret_id(r))
+                .secret_string(s.to_string())
+                .send()
+        };
+        match tokio::time::timeout(CALL_TIMEOUT, put()).await {
+            Err(_) => return Err(ConnectorError::Backend("aws-sm store timed out".into())),
+            Ok(Err(e)) => {
+                // Secret may not exist yet — create then put once.
+                let missing = match &e {
+                    SdkError::ServiceError(se) => {
+                        matches!(se.err(), PutSecretValueError::ResourceNotFoundException(_))
+                    }
+                    _ => false,
+                };
+                if !missing {
+                    return Err(ConnectorError::Backend(format!("aws-sm store: {e}")));
+                }
+            }
+            Ok(Ok(_)) => return Ok(()),
+        }
+        match tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.client
+                .create_secret()
+                .name(Self::secret_id(r))
+                .secret_string(s.to_string())
+                .send(),
+        )
+        .await
+        .map_err(|_| ConnectorError::Backend("aws-sm store timed out".into()))?
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let raced = match &e {
+                    SdkError::ServiceError(se) => {
+                        matches!(se.err(), CreateSecretError::ResourceExistsException(_))
+                    }
+                    _ => false,
+                };
+                if !raced {
+                    return Err(ConnectorError::Backend(format!("aws-sm store: {e}")));
+                }
+                // Another writer created the secret between our failed
+                // put and this create. Put again so the latest value wins.
+                tokio::time::timeout(CALL_TIMEOUT, put())
+                    .await
+                    .map_err(|_| ConnectorError::Backend("aws-sm store timed out".into()))?
+                    .map_err(|e| ConnectorError::Backend(format!("aws-sm store: {e}")))?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn delete(&self, ctx: &RequestContext, r: &SecretRef) -> Result<(), ConnectorError> {
+        tracing::info!(
+            request_id = %ctx.request_id,
+            secret = %r.as_full(),
+            "aws-sm delete"
+        );
+        self.client
+            .delete_secret()
+            .secret_id(Self::secret_id(r))
+            .force_delete_without_recovery(true)
+            .send()
+            .await
+            .map_err(|e| match e {
+                SdkError::ServiceError(se) => match se.err() {
+                    DeleteSecretError::ResourceNotFoundException(_) => {
+                        ConnectorError::NotFound(format!("aws-sm/{}", r.path))
+                    }
+                    _ => ConnectorError::Backend(format!("aws-sm delete: {}", se.err())),
+                },
+                other => ConnectorError::Backend(format!("aws-sm delete: {other}")),
             })?;
         Ok(())
     }

@@ -9,6 +9,7 @@ interface ModalDialogProps {
   description?: string;
   icon?: ReactNode;
   footer?: ReactNode;
+  wide?: boolean;
   children: ReactNode;
 }
 
@@ -19,13 +20,14 @@ export function ModalDialog({
   description,
   icon,
   footer,
+  wide = false,
   children,
 }: ModalDialogProps) {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="modal-backdrop" />
-        <DialogPrimitive.Content className="modal-card">
+        <DialogPrimitive.Content className={wide ? "modal-card modal-card-wide" : "modal-card"}>
           <div className="row-between">
             <div className="row-gap" style={{ gap: 10 }}>
               {icon}

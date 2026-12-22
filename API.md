@@ -229,7 +229,7 @@ Request:
 }
 ```
 
-`credential.type` variants: `header` (template with `{secret}` placeholder), `query` (`?api_key={secret}`), `basic` (`{username}:{password}` split — for JSON secrets with both fields).
+`credential.type` variants: `header` (template with `{secret}` placeholder), `query` (`?api_key={secret}`), `basic` (`{username}:{password}` split — for JSON secrets with both fields), `cookie` (raw `name=value; …` string, `{"name","value"}`, `{"pairs":[…]}`, or `[{name,value}]`), `headers` (JSON object or `[{name,value}]` array mapping every header from one secret), and `oauth` (`{type: oauth, provider: <name>}` resolved against `oauth_providers` in services.yaml — see below). Cookie JSON objects are never read as cookie-name maps. Services may also set `extra_headers: {Name: value}` for static headers sent beside the credential; names colliding with credential or hop-by-hop headers, and values containing CR/LF/NUL, are rejected at load.
 
 Response `200`:
 
@@ -255,6 +255,7 @@ X-Keyden-Token: <jwt|kd_sess_...>    # preferred when the SDK owns Authorization
 
 - `{service}` resolves via `KEYDEN_SERVICES_FILE` (see `examples/services.yaml`) to `{upstream_base, credential_template, actions_enabled}`.
 - The request path + query is forwarded verbatim to `upstream_base`; caller-supplied headers/params colliding with the credential name are stripped.
+- OAuth-backed services (`credential.type: oauth`) resolve the token set from the named provider in `services.yaml` (`oauth_providers`: `authorize_url`, `token_url`, `client_id`, `client_secret`, `redirect_uri`, `scopes`, `token_auth`, `token_format`, `pkce`, `account_url`), refresh when expired, and fail closed when the stored token is rejected. Connect with `GET /admin/v1/oauth/{service}/authorize` or the console Integrations → Apps page.
 - Injected credentials + rendered values are scrubbed from upstream **response** bodies/headers before reaching the caller.
 - Upstream host must satisfy global `egress.allow` (POLICY.md §4) — violations return `403` + signed `deny_egress` receipt.
 
@@ -301,7 +302,15 @@ ANY    /r/{host}/{path...}
 ### 2.3b Admin: services & Slack
 
 ```
+POST /admin/v1/services             # add a catalog app or custom API-key service
 POST /admin/v1/services/reload      # atomic services.yaml reload (X-Admin-Token)
+GET  /admin/v1/oauth                # OAuth connection status; never returns tokens
+GET  /admin/v1/oauth/providers      # configured providers and callback URLs
+GET  /admin/v1/oauth/{service}/authorize
+POST /admin/v1/oauth/{service}/refresh
+DELETE /admin/v1/oauth/{service}
+GET  /oauth/start                   # public; sets state cookie, redirects to provider
+GET  /oauth/callback                # public provider redirect; HMAC state + cookie
 POST /slack/interactions            # Slack v0-signed approval callbacks (public)
 ```
 

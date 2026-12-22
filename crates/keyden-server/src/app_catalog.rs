@@ -1,0 +1,153 @@
+//! Built-in app templates for console Add service (RFC-0005).
+//! Adding a later app is one catalog row; the console icon lives in
+//! `web/src/lib/integrationCatalog.ts`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogAuth {
+    Oauth,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogOauth {
+    pub authorize_url: &'static str,
+    pub token_url: &'static str,
+    pub scopes: &'static [&'static str],
+    pub scope_separator: &'static str,
+    pub token_auth: &'static str,
+    pub token_format: &'static str,
+    pub pkce: bool,
+    pub account_url: Option<&'static str>,
+    pub extra_auth_params: &'static [(&'static str, &'static str)],
+    pub client_id_env: &'static str,
+    pub client_secret_env: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogApp {
+    pub id: &'static str,
+    pub auth: CatalogAuth,
+    pub upstream: &'static str,
+    pub extra_headers: &'static [(&'static str, &'static str)],
+    pub oauth: Option<CatalogOauth>,
+}
+
+pub const APPS: &[CatalogApp] = &[
+    CatalogApp {
+        id: "github",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://api.github.com",
+        extra_headers: &[],
+        oauth: Some(CatalogOauth {
+            authorize_url: "https://github.com/login/oauth/authorize",
+            token_url: "https://github.com/login/oauth/access_token",
+            scopes: &["repo", "read:user"],
+            scope_separator: " ",
+            token_auth: "post",
+            token_format: "json",
+            pkce: true,
+            account_url: Some("https://api.github.com/user"),
+            extra_auth_params: &[("prompt", "select_account")],
+            client_id_env: "GITHUB_OAUTH_CLIENT_ID",
+            client_secret_env: "GITHUB_OAUTH_CLIENT_SECRET",
+        }),
+    },
+    CatalogApp {
+        id: "google",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://www.googleapis.com",
+        extra_headers: &[],
+        oauth: Some(CatalogOauth {
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+            token_url: "https://oauth2.googleapis.com/token",
+            scopes: &[
+                "openid",
+                "email",
+                "https://www.googleapis.com/auth/drive.readonly",
+            ],
+            scope_separator: " ",
+            token_auth: "post",
+            token_format: "form",
+            pkce: true,
+            account_url: None,
+            extra_auth_params: &[("access_type", "offline"), ("prompt", "consent")],
+            client_id_env: "GOOGLE_OAUTH_CLIENT_ID",
+            client_secret_env: "GOOGLE_OAUTH_CLIENT_SECRET",
+        }),
+    },
+    CatalogApp {
+        id: "slack",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://slack.com/api",
+        extra_headers: &[],
+        oauth: Some(CatalogOauth {
+            authorize_url: "https://slack.com/oauth/v2/authorize",
+            token_url: "https://slack.com/api/oauth.v2.access",
+            scopes: &["channels:read", "chat:write"],
+            scope_separator: ",",
+            token_auth: "post",
+            token_format: "form",
+            pkce: false,
+            account_url: None,
+            extra_auth_params: &[],
+            client_id_env: "SLACK_OAUTH_CLIENT_ID",
+            client_secret_env: "SLACK_OAUTH_CLIENT_SECRET",
+        }),
+    },
+    CatalogApp {
+        id: "notion",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://api.notion.com",
+        extra_headers: &[("Notion-Version", "2022-06-28")],
+        oauth: Some(CatalogOauth {
+            authorize_url: "https://api.notion.com/v1/oauth/authorize",
+            token_url: "https://api.notion.com/v1/oauth/token",
+            scopes: &[],
+            scope_separator: " ",
+            token_auth: "basic",
+            token_format: "json",
+            pkce: false,
+            account_url: None,
+            extra_auth_params: &[],
+            client_id_env: "NOTION_OAUTH_CLIENT_ID",
+            client_secret_env: "NOTION_OAUTH_CLIENT_SECRET",
+        }),
+    },
+    CatalogApp {
+        id: "linear",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://api.linear.app",
+        extra_headers: &[],
+        oauth: Some(CatalogOauth {
+            authorize_url: "https://linear.app/oauth/authorize",
+            token_url: "https://api.linear.app/oauth/token",
+            scopes: &["read", "write"],
+            scope_separator: ",",
+            token_auth: "post",
+            token_format: "form",
+            pkce: true,
+            account_url: None,
+            extra_auth_params: &[],
+            client_id_env: "LINEAR_OAUTH_CLIENT_ID",
+            client_secret_env: "LINEAR_OAUTH_CLIENT_SECRET",
+        }),
+    },
+    CatalogApp {
+        id: "stripe",
+        auth: CatalogAuth::ApiKey,
+        upstream: "https://api.stripe.com",
+        extra_headers: &[],
+        oauth: None,
+    },
+    CatalogApp {
+        id: "openai",
+        auth: CatalogAuth::ApiKey,
+        upstream: "https://api.openai.com",
+        extra_headers: &[],
+        oauth: None,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static CatalogApp> {
+    APPS.iter().find(|app| app.id.eq_ignore_ascii_case(id))
+}

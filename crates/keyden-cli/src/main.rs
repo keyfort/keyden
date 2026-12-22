@@ -133,6 +133,9 @@ enum Command {
     /// List, inspect, pause, or end agent sessions
     #[command(subcommand)]
     Sessions(SessionsCmd),
+    /// OAuth connect, status, refresh, and disconnect (admin token required)
+    #[command(subcommand)]
+    Oauth(OauthCmd),
     /// Dry-run one `/p/{service}` call without sending it upstream
     Check {
         /// Service alias, e.g. stripe
@@ -264,6 +267,30 @@ enum SessionsCmd {
     End {
         /// Session id
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum OauthCmd {
+    /// Show connection status for every OAuth service
+    Status,
+    /// Print the provider consent URL for a service
+    Connect {
+        /// Service alias, e.g. github-oauth
+        service: String,
+        /// Open the consent URL in the default browser
+        #[arg(long)]
+        open: bool,
+    },
+    /// Force a token refresh
+    Refresh {
+        /// Service alias
+        service: String,
+    },
+    /// Delete the stored token set
+    Disconnect {
+        /// Service alias
+        service: String,
     },
 }
 
@@ -503,6 +530,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Ca(c) => cmd_ca(c),
         Command::Policy(p) => cmd_policy(cli.policy_dir, p),
         Command::Sessions(s) => cmd_sessions(cli.url.as_deref(), s).await,
+        Command::Oauth(o) => cmd_oauth(cli.url.as_deref(), o).await,
         Command::Check {
             service,
             method,
@@ -852,7 +880,7 @@ async fn cmd_get(url: Option<&str>, secret_ref: &str) -> anyhow::Result<()> {
         );
     }
     let ctx = keyden_types::RequestContext::for_test(dev_principal());
-    let conn = keyden_connectors::StaticConnector;
+    let conn = keyden_connectors::StaticConnector::default();
     let value = conn.fetch(&ctx, &r).await?;
     // Print value to stdout — this is the explicit human/CI path.
     match value.expose_str() {
@@ -1425,6 +1453,101 @@ async fn cmd_audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> {
             }
         }
     }
+}
+
+async fn cmd_oauth(url: Option<&str>, cmd: OauthCmd) -> anyhow::Result<()> {
+    let base = require_url(url)?;
+    let client = BrokerClient::new(base)?;
+    require_admin(&client, "manage OAuth connections")?;
+    match cmd {
+        OauthCmd::Status => {
+            let resp = client.get("/admin/v1/oauth").await?;
+            let data = resp
+                .get("data")
+                .and_then(|d| d.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if data.is_empty() {
+                println!("no oauth services");
+                return Ok(());
+            }
+            for row in data {
+                println!(
+                    "{:<24} {:<16} {:<16} account={} expires={}",
+                    row["service"].as_str().unwrap_or("?"),
+                    row["provider"].as_str().unwrap_or("?"),
+                    row["status"].as_str().unwrap_or("?"),
+                    row["account"].as_str().unwrap_or("-"),
+                    row["expires_at"]
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+            Ok(())
+        }
+        OauthCmd::Connect { service, open } => {
+            let resp = client
+                .get(&format!(
+                    "/admin/v1/oauth/{}/authorize",
+                    urlencode(&service)
+                ))
+                .await?;
+            let authorize_url = resp["start_url"]
+                .as_str()
+                .or_else(|| resp["authorize_url"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("broker response missing start_url"))?;
+            println!("{authorize_url}");
+            if open {
+                open_browser(authorize_url)?;
+            } else {
+                eprintln!("open this URL, approve access, then run: keyden oauth status");
+            }
+            Ok(())
+        }
+        OauthCmd::Refresh { service } => {
+            let resp = client
+                .post(
+                    &format!("/admin/v1/oauth/{}/refresh", urlencode(&service)),
+                    serde_json::json!({}),
+                )
+                .await?;
+            println!(
+                "refreshed {} expires={}",
+                service,
+                resp["expires_at"]
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".into())
+            );
+            Ok(())
+        }
+        OauthCmd::Disconnect { service } => {
+            client
+                .delete(&format!("/admin/v1/oauth/{}", urlencode(&service)))
+                .await?;
+            println!("disconnected {service}");
+            Ok(())
+        }
+    }
+}
+
+fn open_browser(url: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    cmd.arg(url);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("open browser: {e}"))
 }
 
 fn require_admin(client: &BrokerClient, what: &str) -> anyhow::Result<()> {

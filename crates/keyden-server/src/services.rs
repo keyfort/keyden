@@ -75,6 +75,85 @@ const MAX_BOUND_TTL_SECS: u64 = 3600;
 pub struct ServicesFile {
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
+    /// OAuth provider definitions referenced by
+    /// `credential: {type: oauth, provider: <name>}` (RFC-0005).
+    #[serde(default)]
+    pub oauth_providers: Vec<crate::oauth::OAuthProviderConfig>,
+}
+
+/// Credential attached to upstream calls for a `/p/{service}` alias.
+/// Superset of `/v1/proxy`'s `Credential`: adds `cookie`, `headers`
+/// (RFC-0004), and `oauth` (RFC-0005), which only resolves inside the
+/// service registry — the JSON proxy envelope rejects it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServiceCredential {
+    /// `{ "type": "header", "name": "Authorization", "template": "Bearer {secret}" }`
+    Header {
+        name: String,
+        template: Option<String>,
+    },
+    /// `{ "type": "query", "name": "api_key", "template": "{secret}" }`
+    Query {
+        name: String,
+        template: Option<String>,
+    },
+    /// HTTP Basic from a JSON secret `{"username","password"}`.
+    Basic,
+    /// `{ "type": "cookie" }` — structured pairs or raw cookie string.
+    Cookie,
+    /// `{ "type": "headers" }` — structured secret → many headers.
+    Headers,
+    /// `{ "type": "oauth", "provider": "github" }` — token set stored
+    /// at `secret_ref`, refreshed by the OAuth broker (RFC-0005).
+    #[serde(rename = "oauth")]
+    OAuth { provider: String },
+}
+
+impl ServiceCredential {
+    /// Static (non-OAuth) view for `proxy::render_credential`.
+    /// `None` for `oauth`, which resolves through the OAuth broker.
+    fn as_proxy(&self) -> Option<crate::proxy::Credential> {
+        match self {
+            Self::Header { name, template } => Some(crate::proxy::Credential::Header {
+                name: name.clone(),
+                template: template.clone(),
+            }),
+            Self::Query { name, template } => Some(crate::proxy::Credential::Query {
+                name: name.clone(),
+                template: template.clone(),
+            }),
+            Self::Basic => Some(crate::proxy::Credential::Basic),
+            Self::Cookie => Some(crate::proxy::Credential::Cookie),
+            Self::Headers => Some(crate::proxy::Credential::Headers),
+            Self::OAuth { .. } => None,
+        }
+    }
+
+    /// Stable type label for admin metadata.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Header { .. } => "header",
+            Self::Query { .. } => "query",
+            Self::Basic => "basic",
+            Self::Cookie => "cookie",
+            Self::Headers => "headers",
+            Self::OAuth { .. } => "oauth",
+        }
+    }
+
+    /// Header names this credential is statically known to inject —
+    /// used to reject `extra_headers` collisions at load time. `query`
+    /// and `headers` inject no fixed header name (the latter's names
+    /// come from the stored secret and are checked at request time).
+    fn known_header_names(&self) -> Vec<String> {
+        match self {
+            Self::Header { name, .. } => vec![name.to_ascii_lowercase()],
+            Self::Basic | Self::OAuth { .. } => vec!["authorization".to_string()],
+            Self::Cookie => vec!["cookie".to_string()],
+            Self::Query { .. } | Self::Headers => Vec::new(),
+        }
+    }
 }
 
 /// Transport protocol spoken by a `/p/{service}` alias.
@@ -110,8 +189,9 @@ pub struct ServiceConfig {
     pub upstream: String,
     /// Backend secret ref injected into upstream calls.
     pub secret_ref: String,
-    /// Credential template — same shape as `/v1/proxy` `upstream.credential`.
-    pub credential: crate::proxy::Credential,
+    /// Credential template — same shape as `/v1/proxy` `upstream.credential`,
+    /// plus `cookie`, `headers`, and `oauth` (RFC-0004/0005).
+    pub credential: ServiceCredential,
     /// Default live-approval hold in seconds (overridable per request
     /// via `Prefer: wait=N`). Defaults to 30, capped at 120.
     #[serde(default)]
@@ -135,6 +215,11 @@ pub struct ServiceConfig {
     /// Child-process env wiring for secretless `keyden run` (RFC-0003).
     #[serde(default)]
     pub env: ServiceEnvConfig,
+    /// Static non-secret headers sent on every upstream call (RFC-0004).
+    /// Rejected at load when a name is invalid, hop-by-hop, a broker
+    /// control header, or collides with the credential's known header.
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
 }
 
 /// How `keyden run` should point a child at this service.
@@ -149,7 +234,7 @@ pub struct ServiceEnvConfig {
 }
 
 #[derive(Debug)]
-struct Service {
+pub(crate) struct Service {
     protocol: ServiceProtocol,
     scheme: String,
     /// `scheme://host:port` + optional path prefix — for receipts and
@@ -160,7 +245,11 @@ struct Service {
     /// Path prefix from the upstream URL ("" or "/api"), no trailing `/`.
     path_prefix: String,
     secret_ref: SecretRef,
-    credential: crate::proxy::Credential,
+    credential: ServiceCredential,
+    /// Resolved OAuth provider config when `credential.type == oauth`.
+    oauth_provider: Option<Arc<crate::oauth::OAuthProviderConfig>>,
+    /// Validated static extra headers (RFC-0004), lowercase names.
+    extra_headers: Vec<(String, String)>,
     approval_wait_secs: Option<u64>,
     allow_private_ip: bool,
     has_mtls: bool,
@@ -173,6 +262,23 @@ struct Service {
     /// Always built via `egress::build_upstream_client` (redirects
     /// disabled, DNS-pinning SSRF resolver, streaming-safe read timeout).
     custom_client: Option<reqwest::Client>,
+}
+
+impl Service {
+    /// Backend secret ref holding this service's credential material.
+    pub(crate) fn secret_ref(&self) -> &SecretRef {
+        &self.secret_ref
+    }
+
+    /// Resolved OAuth provider config (`credential.type == oauth`).
+    pub(crate) fn oauth_provider(&self) -> Option<&Arc<crate::oauth::OAuthProviderConfig>> {
+        self.oauth_provider.as_ref()
+    }
+
+    /// The configured credential spec (static or oauth).
+    pub(crate) fn credential(&self) -> &ServiceCredential {
+        &self.credential
+    }
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -223,6 +329,7 @@ fn resolve_run_env(
 #[derive(Debug, Default)]
 pub struct ServiceRegistry {
     services: BTreeMap<String, Arc<Service>>,
+    oauth_providers: BTreeMap<String, Arc<crate::oauth::OAuthProviderConfig>>,
 }
 
 impl ServiceRegistry {
@@ -258,6 +365,28 @@ impl ServiceRegistry {
     ) -> Result<Self, String> {
         let file: ServicesFile =
             serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
+        let mut providers: BTreeMap<String, Arc<crate::oauth::OAuthProviderConfig>> =
+            BTreeMap::new();
+        for p in &file.oauth_providers {
+            let pname = p.name.trim();
+            if pname.is_empty()
+                || !pname
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(format!(
+                    "oauth provider name '{pname}' must match [a-zA-Z0-9._-]"
+                ));
+            }
+            p.validate()
+                .map_err(|e| format!("oauth provider '{}': {e}", p.name))?;
+            if providers
+                .insert(pname.to_string(), Arc::new(p.clone()))
+                .is_some()
+            {
+                return Err(format!("duplicate oauth provider '{pname}'"));
+            }
+        }
         let mut services = BTreeMap::new();
         for cfg in file.services {
             let name = cfg.name.trim().to_string();
@@ -359,6 +488,50 @@ impl ServiceRegistry {
             cfg.mcp.validate(&name)?;
             let (base_url_env, placeholders) = resolve_run_env(&name, &cfg.env)?;
 
+            // OAuth provider resolution (RFC-0005): `type: oauth`
+            // requires a matching `oauth_providers` entry.
+            let oauth_provider = match &cfg.credential {
+                ServiceCredential::OAuth { provider } => Some(
+                    providers.get(provider).cloned().ok_or_else(|| {
+                        format!(
+                            "service '{name}': oauth provider '{provider}' is not defined in oauth_providers"
+                        )
+                    })?,
+                ),
+                _ => None,
+            };
+
+            // Static extra headers (RFC-0004): valid names, no
+            // hop-by-hop/control headers, no collision with the
+            // credential's statically known header name.
+            let mut extra_headers: Vec<(String, String)> = Vec::new();
+            for (hname, hval) in &cfg.extra_headers {
+                if !crate::proxy::valid_inject_header_name(hname) {
+                    return Err(format!(
+                        "service '{name}': invalid extra_headers name '{hname}'"
+                    ));
+                }
+                if !crate::proxy::valid_inject_header_value(hval) {
+                    return Err(format!(
+                        "service '{name}': invalid extra_headers value for '{hname}'"
+                    ));
+                }
+                let lower = hname.to_ascii_lowercase();
+                if cfg
+                    .credential
+                    .known_header_names()
+                    .iter()
+                    .any(|c| c == &lower)
+                {
+                    return Err(format!(
+                        "service '{name}': extra_headers '{hname}' collides with the credential header"
+                    ));
+                }
+                extra_headers.push((lower, hval.clone()));
+            }
+            extra_headers.sort();
+            extra_headers.dedup_by(|a, b| a.0 == b.0);
+
             services.insert(
                 name,
                 Arc::new(Service {
@@ -370,6 +543,8 @@ impl ServiceRegistry {
                     path_prefix,
                     secret_ref,
                     credential: cfg.credential,
+                    oauth_provider,
+                    extra_headers,
                     approval_wait_secs: cfg.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
                     allow_private_ip: cfg.allow_private_ip,
                     has_mtls,
@@ -380,11 +555,32 @@ impl ServiceRegistry {
                 }),
             );
         }
-        Ok(Self { services })
+        Ok(Self {
+            services,
+            oauth_providers: providers,
+        })
     }
 
     fn get(&self, name: &str) -> Option<Arc<Service>> {
         self.services.get(name).cloned()
+    }
+
+    /// Service lookup for the OAuth broker's admin/callback paths.
+    pub(crate) fn service(&self, name: &str) -> Option<Arc<Service>> {
+        self.get(name)
+    }
+
+    /// All registered services — for OAuth connection listing.
+    pub(crate) fn all(&self) -> Vec<(String, Arc<Service>)> {
+        self.services
+            .iter()
+            .map(|(n, s)| (n.clone(), Arc::clone(s)))
+            .collect()
+    }
+
+    /// Configured OAuth providers, including those not yet bound to a service.
+    pub(crate) fn oauth_providers(&self) -> Vec<Arc<crate::oauth::OAuthProviderConfig>> {
+        self.oauth_providers.values().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -444,11 +640,7 @@ impl ServiceRegistry {
         self.services
             .iter()
             .map(|(name, s)| {
-                let cred_type = match &s.credential {
-                    crate::proxy::Credential::Header { .. } => "header",
-                    crate::proxy::Credential::Query { .. } => "query",
-                    crate::proxy::Credential::Basic => "basic",
-                };
+                let cred_type = s.credential.type_name();
                 json!({
                     "object": "service",
                     "name": name,
@@ -457,6 +649,8 @@ impl ServiceRegistry {
                     "upstream": s.upstream_base,
                     "secret_ref": s.secret_ref.as_full(),
                     "credential_type": cred_type,
+                    "oauth_provider": s.oauth_provider.as_ref().map(|p| p.name.as_str()),
+                    "extra_headers": s.extra_headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
                     "approval_wait_secs": s.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS),
                     "allow_private_ip": s.allow_private_ip,
                     "mtls_upstream": s.has_mtls,
@@ -554,6 +748,398 @@ pub async fn admin_reload_services(
     crate::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_reload",
+        "services": names,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateServiceRequest {
+    /// Built-in catalog id (`github`, `notion`, `stripe`, …).
+    #[serde(default)]
+    pub catalog_id: Option<String>,
+    /// Service alias. Defaults to the catalog id, or `{id}-oauth` when
+    /// that alias is already used by a different credential type.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Backend path that will hold the API key or OAuth token set.
+    pub secret_ref: String,
+    /// Required for a custom API-key service.
+    #[serde(default)]
+    pub upstream: Option<String>,
+    /// Header name for a custom API-key service. Default `Authorization`.
+    #[serde(default)]
+    pub header_name: Option<String>,
+}
+
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn yaml_mapping_mut(doc: &mut serde_yaml::Value) -> Result<&mut serde_yaml::Mapping, String> {
+    if doc.is_null() {
+        *doc = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    doc.as_mapping_mut()
+        .ok_or_else(|| "services file must be a YAML mapping".to_string())
+}
+
+fn yaml_seq_mut<'a>(
+    map: &'a mut serde_yaml::Mapping,
+    key: &str,
+) -> Result<&'a mut Vec<serde_yaml::Value>, String> {
+    let key = serde_yaml::Value::String(key.to_string());
+    if !map.contains_key(&key) {
+        map.insert(key.clone(), serde_yaml::Value::Sequence(Vec::new()));
+    }
+    map.get_mut(&key)
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .ok_or_else(|| format!("services file '{key:?}' must be a list"))
+}
+
+fn yaml_has_named(seq: &[serde_yaml::Value], name: &str) -> bool {
+    seq.iter().any(|item| {
+        item.get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|n| n == name)
+    })
+}
+
+fn catalog_provider_value(
+    app: &crate::app_catalog::CatalogApp,
+    redirect_uri: &str,
+) -> Result<serde_yaml::Value, String> {
+    let oauth = app
+        .oauth
+        .ok_or_else(|| format!("catalog app '{}' is not OAuth", app.id))?;
+    let mut extra = serde_yaml::Mapping::new();
+    for (k, v) in oauth.extra_auth_params {
+        extra.insert(
+            serde_yaml::Value::String((*k).to_string()),
+            serde_yaml::Value::String((*v).to_string()),
+        );
+    }
+    let mut map = serde_yaml::Mapping::new();
+    map.insert("name".into(), app.id.into());
+    map.insert("authorize_url".into(), oauth.authorize_url.into());
+    map.insert("token_url".into(), oauth.token_url.into());
+    map.insert(
+        "client_id".into(),
+        format!("env:{}", oauth.client_id_env).into(),
+    );
+    map.insert(
+        "client_secret".into(),
+        format!("env:{}", oauth.client_secret_env).into(),
+    );
+    map.insert("redirect_uri".into(), redirect_uri.into());
+    map.insert(
+        "scopes".into(),
+        serde_yaml::Value::Sequence(
+            oauth
+                .scopes
+                .iter()
+                .map(|s| serde_yaml::Value::String((*s).to_string()))
+                .collect(),
+        ),
+    );
+    map.insert("scope_separator".into(), oauth.scope_separator.into());
+    map.insert("token_auth".into(), oauth.token_auth.into());
+    map.insert("token_format".into(), oauth.token_format.into());
+    map.insert("pkce".into(), oauth.pkce.into());
+    if let Some(url) = oauth.account_url {
+        map.insert("account_url".into(), url.into());
+    }
+    if !extra.is_empty() {
+        map.insert(
+            "extra_auth_params".into(),
+            serde_yaml::Value::Mapping(extra),
+        );
+    }
+    Ok(serde_yaml::Value::Mapping(map))
+}
+
+fn catalog_service_value(
+    app: &crate::app_catalog::CatalogApp,
+    name: &str,
+    secret_ref: &str,
+) -> serde_yaml::Value {
+    let mut cred = serde_yaml::Mapping::new();
+    match app.auth {
+        crate::app_catalog::CatalogAuth::Oauth => {
+            cred.insert("type".into(), "oauth".into());
+            cred.insert("provider".into(), app.id.into());
+        }
+        crate::app_catalog::CatalogAuth::ApiKey => {
+            cred.insert("type".into(), "header".into());
+            cred.insert("name".into(), "Authorization".into());
+            cred.insert("template".into(), "Bearer {secret}".into());
+        }
+    }
+    let mut map = serde_yaml::Mapping::new();
+    map.insert("name".into(), name.into());
+    map.insert("upstream".into(), app.upstream.into());
+    map.insert("secret_ref".into(), secret_ref.into());
+    map.insert("credential".into(), serde_yaml::Value::Mapping(cred));
+    if !app.extra_headers.is_empty() {
+        let mut headers = serde_yaml::Mapping::new();
+        for (k, v) in app.extra_headers {
+            headers.insert((*k).into(), (*v).into());
+        }
+        map.insert("extra_headers".into(), serde_yaml::Value::Mapping(headers));
+    }
+    serde_yaml::Value::Mapping(map)
+}
+
+fn custom_api_key_service_value(
+    name: &str,
+    upstream: &str,
+    secret_ref: &str,
+    header_name: &str,
+) -> serde_yaml::Value {
+    let mut cred = serde_yaml::Mapping::new();
+    cred.insert("type".into(), "header".into());
+    cred.insert("name".into(), header_name.into());
+    cred.insert("template".into(), "Bearer {secret}".into());
+    let mut map = serde_yaml::Mapping::new();
+    map.insert("name".into(), name.into());
+    map.insert("upstream".into(), upstream.into());
+    map.insert("secret_ref".into(), secret_ref.into());
+    map.insert("credential".into(), serde_yaml::Value::Mapping(cred));
+    serde_yaml::Value::Mapping(map)
+}
+
+fn default_oauth_redirect(bind: std::net::SocketAddr) -> String {
+    std::env::var("KEYDEN_OAUTH_REDIRECT_URI")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://{bind}/oauth/callback"))
+}
+
+fn apply_create_to_yaml(
+    text: &str,
+    req: &CreateServiceRequest,
+    redirect_uri: &str,
+    existing_names: &[String],
+) -> Result<(String, String), String> {
+    let mut doc: serde_yaml::Value = if text.trim().is_empty() {
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+    } else {
+        serde_yaml::from_str(text).map_err(|e| format!("invalid YAML: {e}"))?
+    };
+    let map = yaml_mapping_mut(&mut doc)?;
+
+    let catalog = req
+        .catalog_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| crate::app_catalog::find(id).ok_or_else(|| format!("unknown catalog app '{id}'")))
+        .transpose()?;
+
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let Some(app) = catalog else {
+                return String::new();
+            };
+            if existing_names.iter().any(|n| n == app.id) {
+                format!("{}-oauth", app.id)
+            } else {
+                app.id.to_string()
+            }
+        });
+    if !valid_service_name(&name) {
+        return Err("service name must match [a-zA-Z0-9._-]".into());
+    }
+    if existing_names.iter().any(|n| n == &name) {
+        return Err(format!("service '{name}' already exists"));
+    }
+    let secret_ref = req.secret_ref.trim();
+    if secret_ref.is_empty() {
+        return Err("secret_ref is required".into());
+    }
+    SecretRef::parse(secret_ref).map_err(|e| format!("invalid secret_ref: {e}"))?;
+
+    if let Some(app) = catalog {
+        if app.auth == crate::app_catalog::CatalogAuth::Oauth {
+            let providers = yaml_seq_mut(map, "oauth_providers")?;
+            if !yaml_has_named(providers, app.id) {
+                providers.push(catalog_provider_value(app, redirect_uri)?);
+            }
+        }
+        yaml_seq_mut(map, "services")?.push(catalog_service_value(app, &name, secret_ref));
+    } else {
+        let upstream = req
+            .upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "upstream is required for a custom API key service".to_string())?;
+        let header_name = req
+            .header_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Authorization");
+        yaml_seq_mut(map, "services")?.push(custom_api_key_service_value(
+            &name,
+            upstream,
+            secret_ref,
+            header_name,
+        ));
+    }
+
+    let rendered = serde_yaml::to_string(&doc).map_err(|e| format!("cannot write YAML: {e}"))?;
+    Ok((name, rendered))
+}
+
+/// Serializes `admin_create_service` read-modify-write cycles.
+/// tokio Mutex so the guard is Send across the handler's awaits.
+static SERVICES_FILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `POST /admin/v1/services` — add a catalog app or custom API-key
+/// service to `KEYDEN_SERVICES_FILE` and hot-reload the registry.
+pub async fn admin_create_service(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<RequestContext>,
+    Extension(caller_auth): Extension<crate::CallerAuth>,
+    headers: HeaderMap,
+    Json(req): Json<CreateServiceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let admin_grant = crate::approvals_api::require_admin(
+        &state,
+        &ctx,
+        caller_auth,
+        &headers,
+        keyden_core::rbac::AdminPermission::ServicesWrite,
+    )
+    .await?;
+    let path = state.config.services_file.clone().ok_or_else(|| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            "KEYDEN_SERVICES_FILE is not configured",
+        )
+    })?;
+    // Serialize read-modify-write across concurrent creates, then
+    // write atomically (temp + rename) so a crash cannot truncate the
+    // operator's services file.
+    let _write_guard = SERVICES_FILE_WRITE_LOCK.lock().await;
+    let original = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(api_error(
+                &ctx.request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                format!("cannot read {}: {e}", path.display()),
+            ))
+        }
+    };
+    let existing = state
+        .services
+        .read()
+        .unwrap()
+        .names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let redirect = default_oauth_redirect(state.config.bind);
+    let (name, rendered) = apply_create_to_yaml(&original, &req, &redirect, &existing)
+        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+    ServiceRegistry::from_yaml_with(
+        &rendered,
+        state.config.egress_policy(),
+        state.config.proxy_timeout,
+    )
+    .map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            format!("services update failed: {e}"),
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                api_error(
+                    &ctx.request_id,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    format!("cannot create {}: {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    let tmp_path = path.with_extension("yaml.tmp");
+    std::fs::write(&tmp_path, &rendered).map_err(|e| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("cannot write {}: {e}", tmp_path.display()),
+        )
+    })?;
+    std::fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        api_error(
+            &ctx.request_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL",
+            format!("cannot replace {}: {e}", path.display()),
+        )
+    })?;
+    let registry = ServiceRegistry::load(
+        Some(&path),
+        state.config.egress_policy(),
+        state.config.proxy_timeout,
+    )
+    .map_err(|e| {
+        let _ = std::fs::write(&path, &original);
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            format!("services reload failed: {e}"),
+        )
+    })?;
+    let names = registry
+        .names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    *state.services.write().unwrap() = registry;
+    {
+        let mut pins = state.mcp.pins.lock().unwrap();
+        for n in &names {
+            pins.clear_service(n);
+        }
+    }
+    let mut ev = AuditEvent::new("services.create");
+    ev.request_id = Some(ctx.request_id.clone());
+    ev.principal_id = Some(ctx.principal.id.clone());
+    ev.extra.insert("service".into(), name.clone());
+    admin_grant.annotate_audit(&mut ev);
+    crate::record_audit(&state, ev).await;
+    let created = state
+        .services
+        .read()
+        .unwrap()
+        .describe()
+        .into_iter()
+        .find(|row| row.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+    Ok(Json(json!({
+        "object": "service_create",
+        "service": created,
         "services": names,
     })))
 }
@@ -1252,7 +1838,7 @@ async fn authorize_action(
 /// Only callable with a valid permit (`ExecutionPermit` or `McpLifecyclePermit`)
 /// so no unapproved request can ever fetch secrets or reach the upstream pool.
 #[allow(clippy::too_many_arguments)]
-async fn send_upstream_permitted(
+async fn dispatch_service_upstream(
     state: &Arc<AppState>,
     ctx: &RequestContext,
     service: &Service,
@@ -1261,43 +1847,8 @@ async fn send_upstream_permitted(
     raw_query: Option<&str>,
     headers: &HeaderMap,
     body: &Bytes,
-) -> Result<UpstreamExchange, ApiError> {
-    // ---- Fetch secret + render credential (never logged) ----
-    let connector = state
-        .connectors
-        .get(&service.secret_ref.backend)
-        .ok_or_else(|| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                format!("backend '{}' not configured", service.secret_ref.backend),
-            )
-        })?;
-    let value = connector
-        .fetch(ctx, &service.secret_ref)
-        .await
-        .map_err(|e| match e {
-            ConnectorError::NotFound(m) => {
-                api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
-            }
-            ConnectorError::UnknownBackend(b) => api_error(
-                &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                format!("backend '{b}' not configured"),
-            ),
-            other => api_error(
-                &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
-                other.to_string(),
-            ),
-        })?;
-    let credential_headers = crate::proxy::render_credential(&service.credential, &value)
-        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
-
-    // ---- Build + send upstream request ----
+    credential_headers: &crate::proxy::RenderedCredential,
+) -> Result<reqwest::Response, ApiError> {
     let url = build_service_url(
         service,
         http_path,
@@ -1322,16 +1873,16 @@ async fn send_upstream_permitted(
         url,
     );
 
-    let injected_headers: Vec<String> = credential_headers
-        .headers
-        .iter()
-        .map(|(k, _)| k.to_ascii_lowercase())
-        .collect();
+    let mut injected: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (name, value) in &service.extra_headers {
+        injected.insert(name.clone(), (name.clone(), value.clone()));
+    }
+    for (k, v) in &credential_headers.headers {
+        injected.insert(k.to_ascii_lowercase(), (k.clone(), v.clone()));
+    }
+    let injected_headers: Vec<String> = injected.keys().cloned().collect();
     for (k, v) in headers {
         let name = k.as_str().to_ascii_lowercase();
-        // Strip hop-by-hop framing, caller's Keyden auth token (MCP 2026-07-28
-        // AuthZ rule #1: never pass client tokens upstream!), broker control
-        // headers, compression negotiation, and colliding credential headers.
         if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
             || matches!(
                 name.as_str(),
@@ -1355,18 +1906,16 @@ async fn send_upstream_permitted(
             req = req.header(n, val);
         }
     }
-    // Force identity encoding so upstream responses are never compressed
-    // past the literal credential scrubber.
     req = req.header("accept-encoding", "identity");
-    for (k, v) in &credential_headers.headers {
-        req = req.header(k.as_str(), v.as_str());
+    for (name, value) in injected.values() {
+        req = crate::proxy::try_inject_header(req, name, value)
+            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
     }
     if !body.is_empty() {
         req = req.body(body.clone());
     }
 
-    let started = Instant::now();
-    let upstream_resp = req.send().await.map_err(|e| {
+    req.send().await.map_err(|e| {
         let is_timeout = e.is_timeout();
         api_error(
             &ctx.request_id,
@@ -1382,7 +1931,121 @@ async fn send_upstream_permitted(
             },
             format!("upstream request failed: {e}"),
         )
-    })?;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_permitted(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    service: &Service,
+    http_method: &str,
+    http_path: &str,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<UpstreamExchange, ApiError> {
+    // ---- Fetch secret + render credential (never logged) ----
+    let connector = state
+        .connectors
+        .get(&service.secret_ref.backend)
+        .ok_or_else(|| {
+            api_error(
+                &ctx.request_id,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("backend '{}' not configured", service.secret_ref.backend),
+            )
+        })?;
+    // OAuth resolves and refreshes the token set itself. A missing
+    // token set is "not connected", not a missing static secret.
+    let (value, mut credential_headers) = match &service.credential {
+        ServiceCredential::OAuth { .. } => {
+            let rendered =
+                crate::oauth::OAuthBroker::render_credential(&state.oauth, state, ctx, service)
+                    .await?;
+            (keyden_types::SecretValue::new_str(""), rendered)
+        }
+        other => {
+            let value = connector
+                .fetch(ctx, &service.secret_ref)
+                .await
+                .map_err(|e| match e {
+                    ConnectorError::NotFound(m) => {
+                        api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
+                    }
+                    ConnectorError::UnknownBackend(b) => api_error(
+                        &ctx.request_id,
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        format!("backend '{b}' not configured"),
+                    ),
+                    other => api_error(
+                        &ctx.request_id,
+                        StatusCode::BAD_GATEWAY,
+                        "BACKEND_ERROR",
+                        other.to_string(),
+                    ),
+                })?;
+            let static_cred = other.as_proxy().expect("non-oauth credential");
+            let rendered = crate::proxy::render_credential(&static_cred, &value).map_err(|e| {
+                api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e)
+            })?;
+            (value, rendered)
+        }
+    };
+
+    // ---- Build + send upstream request ----
+    let started = Instant::now();
+    let mut upstream_resp = dispatch_service_upstream(
+        state,
+        ctx,
+        service,
+        http_method,
+        http_path,
+        raw_query,
+        headers,
+        body,
+        &credential_headers,
+    )
+    .await?;
+
+    // Provider refused the access token before local expiry (revocation,
+    // Salesforce-style session timeout). Refresh once and retry, matching
+    // OneCLI `refresh.rs` `rejected` handling.
+    if matches!(&service.credential, ServiceCredential::OAuth { .. })
+        && upstream_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+    {
+        if let Some(rejected) = credential_headers.oauth_access_token.clone() {
+            match crate::oauth::OAuthBroker::refresh_rejected_and_render(
+                &state.oauth,
+                state,
+                ctx,
+                service,
+                &rejected,
+            )
+            .await
+            {
+                Ok(rendered) => {
+                    credential_headers = rendered;
+                    upstream_resp = dispatch_service_upstream(
+                        state,
+                        ctx,
+                        service,
+                        http_method,
+                        http_path,
+                        raw_query,
+                        headers,
+                        body,
+                        &credential_headers,
+                    )
+                    .await?;
+                }
+                Err(e) if e.code == "OAUTH_RECONNECT" => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
 
     // ---- Scrub response headers (zero-copy Arc<NeedleSet>) ----
     let needle_set = Arc::new(crate::proxy::NeedleSet::from_strings(
@@ -2927,9 +3590,151 @@ services:
     }
 
     #[test]
+    fn registry_parses_oauth_and_extra_headers() {
+        let yaml = r#"
+oauth_providers:
+  - name: notion
+    authorize_url: https://api.notion.com/v1/oauth/authorize
+    token_url: https://api.notion.com/v1/oauth/token
+    client_id: "secret:static/prod/notion-id"
+    client_secret: "secret:static/prod/notion-secret"
+    redirect_uri: https://keyden.example.com/oauth/callback
+    scopes: ["read_content"]
+    token_auth: basic
+services:
+  - name: notion
+    upstream: https://api.notion.com
+    secret_ref: static/prod/notion-token
+    credential: { type: oauth, provider: notion }
+    extra_headers:
+      Notion-Version: "2022-06-28"
+  - name: webapp
+    upstream: https://app.example.com
+    secret_ref: static/prod/session
+    credential: { type: cookie }
+    extra_headers:
+      X-Org-Id: "acme"
+"#;
+        let reg = ServiceRegistry::from_yaml(yaml).unwrap();
+        assert_eq!(reg.names(), vec!["notion", "webapp"]);
+        let notion = reg.service("notion").unwrap();
+        assert!(matches!(
+            notion.credential(),
+            ServiceCredential::OAuth { .. }
+        ));
+        assert!(notion.oauth_provider.is_some());
+        assert_eq!(
+            notion.extra_headers,
+            vec![("notion-version".to_string(), "2022-06-28".to_string())]
+        );
+        let providers = reg.oauth_providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name, "notion");
+    }
+
+    #[test]
+    fn registry_keeps_oauth_providers_without_a_service() {
+        let yaml = r#"
+oauth_providers:
+  - name: linear
+    authorize_url: https://linear.app/oauth/authorize
+    token_url: https://api.linear.app/oauth/token
+    client_id: "secret:static/prod/linear-id"
+    client_secret: "secret:static/prod/linear-secret"
+    redirect_uri: https://keyden.example.com/oauth/callback
+services: []
+"#;
+        let reg = ServiceRegistry::from_yaml(yaml).unwrap();
+        assert!(reg.is_empty());
+        let providers = reg.oauth_providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].name, "linear");
+    }
+
+    #[test]
+    fn registry_rejects_oauth_without_provider_and_bad_extra_headers() {
+        // oauth credential with no matching provider → load error.
+        let missing = r#"
+services:
+  - name: x
+    upstream: https://api.example.com
+    secret_ref: static/prod/x
+    credential: { type: oauth, provider: ghost }
+"#;
+        assert!(ServiceRegistry::from_yaml(missing).is_err());
+
+        // extra_headers colliding with credential/hop-by-hop names → error.
+        let collide = r#"
+services:
+  - name: x
+    upstream: https://api.example.com
+    secret_ref: static/prod/x
+    credential:
+      type: header
+      name: Authorization
+      template: "Bearer {secret}"
+    extra_headers:
+      Authorization: "Bearer other"
+"#;
+        assert!(ServiceRegistry::from_yaml(collide).is_err());
+
+        let hop = r#"
+services:
+  - name: x
+    upstream: https://api.example.com
+    secret_ref: static/prod/x
+    credential: { type: basic }
+    extra_headers:
+      Content-Length: "10"
+"#;
+        assert!(ServiceRegistry::from_yaml(hop).is_err());
+
+        let crlf = r#"
+services:
+  - name: x
+    upstream: https://api.example.com
+    secret_ref: static/prod/x
+    credential: { type: basic }
+    extra_headers:
+      X-Org-Id: "acme\r\nX-Injected: 1"
+"#;
+        assert!(ServiceRegistry::from_yaml(crlf).is_err());
+    }
+
+    #[test]
     fn address_form_host_strips_port() {
         assert_eq!(host_without_port("API.stripe.com:443"), "api.stripe.com");
         assert_eq!(host_without_port("api.stripe.com."), "api.stripe.com");
         assert_eq!(host_without_port("::1"), "::1");
+    }
+
+    #[test]
+    fn create_service_appends_catalog_oauth_and_provider() {
+        let req = CreateServiceRequest {
+            catalog_id: Some("notion".into()),
+            name: None,
+            secret_ref: "static/oauth/notion".into(),
+            upstream: None,
+            header_name: None,
+        };
+        let (name, yaml) = apply_create_to_yaml(
+            "services: []\n",
+            &req,
+            "http://127.0.0.1:8400/oauth/callback",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(name, "notion");
+        let reg = ServiceRegistry::from_yaml(&yaml).unwrap();
+        let notion = reg.service("notion").unwrap();
+        assert!(matches!(
+            notion.credential(),
+            ServiceCredential::OAuth { .. }
+        ));
+        assert_eq!(reg.oauth_providers()[0].name, "notion");
+        assert_eq!(
+            notion.extra_headers,
+            vec![("notion-version".to_string(), "2022-06-28".to_string())]
+        );
     }
 }
