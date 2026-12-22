@@ -7,7 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Docker image builds the web console before `cargo build` so the
+  embedded `/ui/` bundle is present in the container
+- Release and Docker builds enable the `aws-sm` and `hashicorp-vault`
+  connector features
+- `install.sh` downloads `keyden-<version>-<os>-<arch>.tar.gz` from
+  the `v<version>` GitHub release and installs binaries from the
+  extracted package directory
+- Release workflow builds macOS binaries on `macos-15` and
+  `macos-15-intel` after the `macos-13` and `macos-14` runners retired
+- Vault connector health probe lists `secret/metadata` when asked
+  for an empty prefix, matching the default KV v2 mount
+- Integration compose stack: Vault health check uses HTTP, AppRole
+  login uses the issued role_id plus a read policy, secret-id
+  generation uses `-force`, the fake upstream starts with `python3`,
+  and the broker writes audit state to the image workdir owned by
+  the non-root user
+
 ### Added
+- CI builds the web console and TypeScript SDK, and runs the
+  integration suite against the compose stack
+- Release builds rebuild the web console before compiling binaries
+- MCP credential firewall and typed JSON payload predicates
+  (RFC-0002): Streamable HTTP MCP gateway, `when.body` checks,
+  anti-smuggling, schema-drift detection, `GET /admin/v1/stats`
+- Admin RBAC and DNS-pinned SSRF guards
+- Embedded web console at `/ui/`
 - Action-Bound Credential Firewall (RFC-0001, issues #23–#27):
   - `/p/{service}/{*path}` zero-rewrite service aliases
     (`KEYDEN_SERVICES_FILE`): unmodified SDKs route through Keyden

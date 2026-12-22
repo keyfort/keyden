@@ -4,12 +4,22 @@
 # Run (prod):  mount policies/, set KEYDEN_TLS_* + KEYDEN_SIGNING_KEY
 #              (see README "Production checklist").
 
+FROM node:22-bookworm-slim AS web
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM rust:1-bookworm AS build
 WORKDIR /src
 # Dependency layer cache: manifests first, sources second.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
-RUN cargo build --release --locked -p keyden-server -p keyden-cli
+# rust-embed reads web/dist at compile time.
+COPY --from=web /web/dist ./web/dist
+RUN cargo build --release --locked -p keyden-cli \
+    && cargo build --release --locked -p keyden-server --features aws-sm,hashicorp-vault
 
 FROM debian:bookworm-slim
 RUN apt-get update \

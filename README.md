@@ -37,15 +37,18 @@ Pre-alpha, v0.1.0-rc. Currently implemented:
   `k8s:<ns>/<sa>` principals), `/v1/inject`, `/v1/list`, `/v1/proxy`,
   `/p/{service}/*` service gateway (zero-rewrite aliases, credential
   injection, live approvals, `X-Keyden-Receipt` signed receipts,
-  response scrubbing, upstream mTLS), `/slack/interactions`,
-  `/v1/approvals` (+`/use`), `/admin/v1/approvals`, `/v1/policy/status`
+  response scrubbing, upstream mTLS), MCP Streamable HTTP gateway
+  with `when.body` payload predicates, `/ui/` embedded web console,
+  `/slack/interactions`, `/v1/approvals` (+`/use`),
+  `/admin/v1/approvals`, `/admin/v1/stats`, `/v1/policy/status`
 - Admin plane (API.md §3): `/admin/v1/explain` (per-rule decision
   trace), `/admin/v1/audit` + `/audit/verify`, `/admin/v1/policies`
   (+`/reload`, `/lint`), `/admin/v1/connectors` (health probes),
   `/admin/v1/principals` kill-switch, `/admin/v1/breakglass`,
   `/admin/v1/revoke` (+`/revocations`), `/admin/v1/agents`
   (audit-observed principals), `/admin/v1/webhooks`,
-  `/metrics` (Prometheus) — all admin routes `X-Admin-Token` gated
+  `/metrics` (Prometheus) — admin routes accept `X-Admin-Token` or
+  per-operator Admin RBAC (`KEYDEN_ADMIN_RBAC_FILE`)
 - Auth: mTLS workload identity (primary) + bearer JWT fallback;
   per-principal rate limits; idempotency keys; Stripe-style errors
 - Policy engine: YAML load, lint, fail-closed evaluation (deny → approval →
@@ -76,9 +79,9 @@ Pre-alpha, v0.1.0-rc. Currently implemented:
   integration stack (`deploy/docker-compose.test.yml` + `scripts/itest.sh`)
 
 Coming next: GCP SM connector, principal enrollment registry (v1
-agents list is audit-derived), docs site polish. The Dockerfile and
-Helm chart are unverified locally (no docker/helm on this machine);
-the release build itself passes.
+agents list is audit-derived), docs site polish. The Dockerfile
+builds the embedded console and broker image; the Helm chart is
+still unverified locally.
 
 ## GitHub Actions
 

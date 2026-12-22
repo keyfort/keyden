@@ -70,3 +70,60 @@ jobs:
             --attr env=dev \
             --secret static/dev/x --op read \
             --policy-dir policies | grep -qE "decision:\s+Allow$"
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build console
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+
+      - name: Committed console bundle matches source
+        run: git diff --exit-code -- web/dist
+
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+
+      - name: Build TypeScript SDK
+        run: |
+          npm ci --prefix sdks/typescript
+          npm run build --prefix sdks/typescript
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start Vault, broker, and echo upstream
+        run: docker compose -f deploy/docker-compose.test.yml up -d --build
+
+      - name: Integration suite
+        run: ./scripts/itest.sh
+
+      - name: Embedded console is served
+        run: curl -fsS http://127.0.0.1:18400/ui/ | grep -q 'id="root"'
+
+      - name: Broker logs
+        if: failure()
+        run: docker compose -f deploy/docker-compose.test.yml logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f deploy/docker-compose.test.yml down -v

@@ -5,3 +5,5 @@
 policies
 examples
 .github
+web/node_modules
+web/dist

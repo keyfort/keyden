@@ -10,3 +10,4 @@ node_modules/
 dist/
 !web/dist/
 !web/dist/**
+deploy/.test-state/

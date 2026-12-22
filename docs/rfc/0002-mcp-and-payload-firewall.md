@@ -1,6 +1,6 @@
 # RFC-0002: MCP Credential Firewall & Typed JSON Payload Predicates
 
-- **Status**: Proposed
+- **Status**: Implemented
 - **Author**: Keyden Engineering
 - **Date**: 2026-12-21
 

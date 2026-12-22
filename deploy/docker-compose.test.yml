@@ -20,7 +20,7 @@ services:
       VAULT_DEV_ROOT_TOKEN_ID: dev-root
       VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
     healthcheck:
-      test: ["CMD", "vault", "status"]
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
       interval: 2s
       timeout: 2s
       retries: 30
@@ -38,12 +38,19 @@ services:
         set -e
         vault secrets enable -path=secret kv-v2 || true
         vault auth enable approle || true
+        printf '%s\n' 'path "secret/data/app/*" { capabilities = ["read"] }' \
+          'path "secret/metadata" { capabilities = ["list"] }' \
+          'path "secret/metadata/" { capabilities = ["list"] }' \
+          'path "secret/metadata/app/*" { capabilities = ["read", "list"] }' \
+          | vault policy write keyden -
         vault write auth/approle/role/keyden \
-          token_policies=default token_ttl=1h token_max_ttl=4h \
+          token_policies=keyden token_ttl=1h token_max_ttl=4h \
           secret_id_ttl=768h
-        SECRET_ID=$$(vault write -field=secret_id auth/approle/role/keyden/secret-id)
+        ROLE_ID=$$(vault read -field=role_id auth/approle/role/keyden/role-id)
+        SECRET_ID=$$(vault write -force -field=secret_id auth/approle/role/keyden/secret-id)
         vault kv put secret/app/db password=pg-s3cr3t api_key=ak-test-123
         vault kv put secret/app/stripe secret_key=sk_test_fake
+        printf '%s' "$$ROLE_ID" > /shared/approle-role-id
         printf '%s' "$$SECRET_ID" > /shared/approle-secret-id
         echo "APPROLE_READY"
     volumes:
@@ -62,25 +69,25 @@ services:
       KEYDEN_ALLOW_PRIVATE_EGRESS: "1"
       KEYDEN_ADMIN_TOKEN: test-admin-token
       KEYDEN_POLICY_DIR: /policies
-      KEYDEN_AUDIT_LOG: /data/audit.jsonl
+      KEYDEN_AUDIT_LOG: /var/lib/keyden/audit.jsonl
       KEYDEN_VAULT_ADDR: http://vault:8200
-      KEYDEN_VAULT_ROLE_ID: keyden
       KEYDEN_STATIC_API_KEY: static-dev-value
-      KEYDEN_AUDIT_EXPORT: "stdout,file:/data/audit-export.jsonl"
+      KEYDEN_AUDIT_EXPORT: "stdout,file:/var/lib/keyden/audit-export.jsonl"
       RUST_LOG: info
     entrypoint: ["/bin/sh", "-c"]
     # Read the AppRole secret_id vault-init wrote, then exec the broker.
     command:
-      - export KEYDEN_VAULT_SECRET_ID=$$(cat /shared/approle-secret-id) && exec keyden-server
+      - export KEYDEN_VAULT_ROLE_ID=$$(cat /shared/approle-role-id) KEYDEN_VAULT_SECRET_ID=$$(cat /shared/approle-secret-id) && exec keyden-server
     ports: ["18400:8400"]
     volumes:
       - ../deploy/test-policies:/policies:ro
-      - keyden-data:/data
+      - keyden-data:/var/lib/keyden
       - ./.test-state:/shared:ro
 
   fake-upstream:
     image: python:3.12-alpine
     command:
+      - python3
       - -c
       - |
         import http.server, json

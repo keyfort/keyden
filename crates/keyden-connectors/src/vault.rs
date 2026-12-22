@@ -331,6 +331,13 @@ impl Connector for VaultConnector {
         prefix: &str,
     ) -> Result<Vec<SecretMeta>, ConnectorError> {
         tracing::debug!(request_id = %ctx.request_id, prefix, "vault list");
+        // Health probes call list(""). Vault has no LIST on /v1/, so
+        // treat an empty prefix as the default KV v2 metadata root.
+        let prefix = if prefix.is_empty() {
+            "secret/metadata"
+        } else {
+            prefix
+        };
         let resp = self
             .vault_request(ctx, list_method(), &format!("/v1/{prefix}"))
             .await?;

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # keyden installer — downloads the latest release binary for this
 # platform from GitHub. Usage:
 #
@@ -8,7 +8,7 @@
 #   KEYDEN_VERSION   release tag (default: latest)
 #   KEYDEN_INSTALL_DIR  install prefix (default: /usr/local/bin, falls
 #                       back to ~/.local/bin without sudo)
-set -euo pipefail
+set -eu
 
 REPO="keyfort/keyden"
 VERSION="${KEYDEN_VERSION:-latest}"
@@ -30,14 +30,23 @@ if [ "$VERSION" = "latest" ]; then
 fi
 [ -n "$VERSION" ] || { echo "could not resolve latest release" >&2; exit 1; }
 
-TARBALL="keyden-${VERSION}-${OS}-${ARCH}.tar.gz"
-BASE="https://github.com/$REPO/releases/download/$VERSION"
+# Release tags are v0.1.0. Tarball names drop the leading v.
+TAG="$VERSION"
+case "$TAG" in
+  v*) ;;
+  *) TAG="v$TAG" ;;
+esac
+VER="${TAG#v}"
+
+TARBALL="keyden-${VER}-${OS}-${ARCH}.tar.gz"
+BASE="https://github.com/$REPO/releases/download/$TAG"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-echo "installing keyden $VERSION ($OS/$ARCH)"
+echo "installing keyden $TAG ($OS/$ARCH)"
 curl -fsSL "$BASE/$TARBALL" -o "$TMP/$TARBALL"
 tar -xzf "$TMP/$TARBALL" -C "$TMP"
+PKG="$TMP/keyden-${VER}-${OS}-${ARCH}"
 
 if [ -n "${KEYDEN_INSTALL_DIR:-}" ]; then
   DIR="$KEYDEN_INSTALL_DIR"
@@ -47,5 +56,5 @@ else
   DIR="$HOME/.local/bin"
 fi
 mkdir -p "$DIR"
-install -m 0755 "$TMP/keyden" "$TMP/keyden-server" "$DIR/"
+install -m 0755 "$PKG/keyden" "$PKG/keyden-server" "$DIR/"
 echo "installed to $DIR — run: keyden --version"

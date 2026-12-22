@@ -212,9 +212,8 @@ mod tests {
     fn test_key_and_jwks() -> (Value, String) {
         use rsa::pkcs1::EncodeRsaPrivateKey;
         use rsa::traits::PublicKeyParts;
-        use rsa::RsaPrivateKey;
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        use rsa::{Generate, PrivateKey};
+        let priv_key = PrivateKey::generate();
         let pub_key = priv_key.to_public_key();
         let pem = priv_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
         let jwks = json!({
@@ -223,8 +222,8 @@ mod tests {
                 "kid": "test-key-1",
                 "use": "sig",
                 "alg": "RS256",
-                "n": b64url(&pub_key.n().to_bytes_be()),
-                "e": b64url(&pub_key.e().to_bytes_be()),
+                "n": b64url(&pub_key.n_bytes()),
+                "e": b64url(&pub_key.e_bytes()),
             }]
         });
         (jwks, pem.to_string())

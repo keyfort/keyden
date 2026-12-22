@@ -15,8 +15,8 @@ jobs:
         include:
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,   arch: x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: aarch64 }
-          - { os: macos-14,         target: aarch64-apple-darwin,      arch: aarch64 }
-          - { os: macos-13,         target: x86_64-apple-darwin,       arch: x86_64 }
+          - { os: macos-15,         target: aarch64-apple-darwin,      arch: aarch64 }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin,       arch: x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +29,21 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web console
+        run: |
+          npm ci --prefix web
+          npm run build --prefix web
+
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p keyden-cli -p keyden-server \
+          cargo build --release --locked -p keyden-cli --target ${{ matrix.target }}
+          cargo build --release --locked -p keyden-server --features aws-sm,hashicorp-vault \
             --target ${{ matrix.target }}
 
       - name: Package

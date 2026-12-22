@@ -37,8 +37,9 @@ credential injection verified by the echo upstream, SSRF denial
 (metadata IP + Vault admin port), dead-upstream failure injection,
 audit hash-chain verify.
 
-The compose file requires Docker; it has not been executed in CI yet —
-run it before releases.
+The compose file requires Docker. CI builds the stack and runs
+`scripts/itest.sh` on every push and pull request. Run the same
+commands locally before a release.
 
 ## Load test
 
