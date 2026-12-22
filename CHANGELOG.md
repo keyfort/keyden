@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache
 - Clippy and tests compile `--all-features --locked`, matching the
   Vault and AWS connectors shipped in release and Docker builds
+- Web console builds with Vite 8, `@vitejs/plugin-react` 6,
+  TypeScript 7, and lucide-react 1
 
 ## [0.1.0] - 2026-12-21
 
