@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-21
+
+First tagged release. The repository stays private pending a security audit.
+
 ### Fixed
 - Docker image builds the web console before `cargo build` so the
   embedded `/ui/` bundle is present in the container
@@ -54,12 +58,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `exact_request` rules (break-glass excepted); bound approvals
     cannot be exchanged for reusable grants via `/v1/approvals/{id}/use`
   - `GET /admin/v1/services` service-alias listing (metadata only)
-
-## [0.1.0] - 2026-12-21
-
-First public release.
-
-### Added
 - Audit export (issue #18): `KEYDEN_AUDIT_EXPORT` sinks — `stdout`,
   `file:PATH[:max-bytes]` (rotating), `webhook:URL` (HMAC-signed
   `audit.batch` posts). At-least-once delivery: bounded queues,
@@ -197,4 +195,5 @@ First public release.
 - CI: fmt, clippy `-D warnings`, tests, `cargo audit`, `cargo deny`,
   policy lint + fixture checks
 
-[Unreleased]: https://github.com/keyfort/keyden/commits/main
+[Unreleased]: https://github.com/keyfort/keyden/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/keyfort/keyden/releases/tag/v0.1.0

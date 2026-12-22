@@ -60,7 +60,8 @@ environment for legacy jobs. The secretless path is the proxy and
 
 ## Quick start
 
-Release binaries ship with the first tagged GitHub Release. Until then,
+Tagged binaries are published on the GitHub Release. The repository is
+private pending a security audit, so download them with GitHub access or
 build from source. You need a stable Rust toolchain.
 
 ```bash
