@@ -65,9 +65,48 @@ pub struct ApprovalDecision {
     pub at: u64,
 }
 
+/// Largest request body kept for an approver to read.
+pub const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+
+/// What an approver sees of the request body. It lives only while the
+/// approval is pending; the audit log and receipts carry the hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyPreview {
+    pub content_type: Option<String>,
+    /// Size of the whole body in bytes.
+    pub size: usize,
+    /// The body as text. `None` when it is not UTF-8.
+    pub text: Option<String>,
+    /// True when `text` stops before the end of the body. The approval
+    /// still covers the whole body through its hash.
+    pub truncated: bool,
+}
+
+impl BodyPreview {
+    /// `None` for an empty body.
+    #[must_use]
+    pub fn new(body: &[u8], content_type: Option<&str>) -> Option<Self> {
+        if body.is_empty() {
+            return None;
+        }
+        let text = std::str::from_utf8(body).ok().map(|full| {
+            let mut end = full.len().min(MAX_PREVIEW_BYTES);
+            while !full.is_char_boundary(end) {
+                end -= 1;
+            }
+            full[..end].to_string()
+        });
+        Some(Self {
+            content_type: content_type.map(str::to_string),
+            size: body.len(),
+            truncated: text.as_ref().is_some_and(|t| t.len() < body.len()),
+            text,
+        })
+    }
+}
+
 /// The exact upstream request an `exact_request`-bound approval
-/// authorizes. Approvers see method/host/path and the body hash —
-/// never the body itself.
+/// authorizes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoundRequest {
     pub method: String,
@@ -76,6 +115,9 @@ pub struct BoundRequest {
     pub path: String,
     /// sha256 hex of the request body.
     pub body_sha256: String,
+    /// The body itself, until the approval is decided or expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<BodyPreview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +141,7 @@ pub struct Approval {
     /// secret-scoped approvals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
-    /// Display/audit copy of the bound request (no body).
+    /// The bound request, for approvers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_request: Option<BoundRequest>,
     /// Single-use semantics for bound approvals: how many times the
@@ -438,7 +480,18 @@ impl ApprovalStore {
     /// Persist current state atomically: write temp file in the same
     /// directory, then rename. Restrictive perms (0600) — grant tokens
     /// live in this file.
-    pub fn save(&self) -> Result<(), ApprovalError> {
+    ///
+    /// Request bodies are dropped here once an approval stops being
+    /// pending, so they never outlive the decision they were kept for.
+    pub fn save(&mut self) -> Result<(), ApprovalError> {
+        let now = unix_now();
+        for a in &mut self.approvals {
+            if a.effective_status(now) != ApprovalStatus::Pending {
+                if let Some(bound) = &mut a.bound_request {
+                    bound.body = None;
+                }
+            }
+        }
         let tmp = self.path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(&self.approvals)?;
         std::fs::write(&tmp, text)?;
@@ -615,6 +668,7 @@ mod tests {
                 host: "api.stripe.com".into(),
                 path: "/v1/refunds".into(),
                 body_sha256: "cafe".into(),
+                body: None,
             },
         );
         let now = unix_now();
@@ -660,5 +714,57 @@ mod tests {
         assert_eq!(store.list(None).len(), 1);
         assert_eq!(store.list(Some(ApprovalStatus::Pending)).len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn request_body_is_kept_only_while_pending() {
+        let dir = std::env::temp_dir().join(format!("keyden-preview-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("approvals.json");
+        let mut store = ApprovalStore::load(&path).unwrap();
+        let mut a = pending();
+        a.bound_request = Some(BoundRequest {
+            method: "POST".into(),
+            host: "api.stripe.com".into(),
+            path: "/v1/refunds".into(),
+            body_sha256: "x".into(),
+            body: BodyPreview::new(br#"{"amount":4200}"#, Some("application/json")),
+        });
+        let id = a.id.clone();
+        store.insert(a).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("4200"));
+
+        store
+            .get_mut(&id)
+            .unwrap()
+            .record_decision(
+                &principal("h", &[("role", "lead")]),
+                false,
+                None,
+                unix_now(),
+            )
+            .unwrap();
+        store.save().unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("4200"));
+        assert!(store
+            .get(&id)
+            .unwrap()
+            .bound_request
+            .as_ref()
+            .unwrap()
+            .body
+            .is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preview_is_bounded_and_flags_what_it_leaves_out() {
+        assert_eq!(BodyPreview::new(b"", None), None);
+        let long = "é".repeat(MAX_PREVIEW_BYTES);
+        let p = BodyPreview::new(long.as_bytes(), None).unwrap();
+        assert!(p.truncated && p.text.unwrap().len() <= MAX_PREVIEW_BYTES);
+        assert_eq!(p.size, long.len());
+        let binary = BodyPreview::new(&[0xff, 0xfe], None).unwrap();
+        assert_eq!((binary.text, binary.truncated), (None, false));
     }
 }

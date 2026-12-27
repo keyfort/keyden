@@ -1,178 +1,60 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Play, CheckCircle2, XCircle, AlertCircle, FileCode2 } from "lucide-react";
-import { type ExplainResponse, type KeydenClient, type PolicyListResponse } from "../api/client";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { AlertCircle, CheckCircle2, ChevronRight, Plus, Trash2, XCircle } from "lucide-react";
+import {
+  hasPermission,
+  type ExplainResponse,
+  type KeydenClient,
+  type PolicyFile,
+  type PolicyFilesResponse,
+  type RbacResponse,
+  type ServiceItem,
+} from "../api/client";
 import { Badge, decisionTone } from "../components/Badge";
+import { ConfirmDialog } from "../components/ui/alert-dialog";
 import { EmptyState } from "../components/ui/empty-state";
+import { ErrorState, TableSkeleton } from "../components/ui/list-state";
 import { SelectField } from "../components/ui/select";
+import { Sheet } from "../components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
+
 interface PoliciesPageProps {
   client: KeydenClient;
+  rbac: RbacResponse | null;
+  services: ServiceItem[];
 }
 
-type PolicyTab = "files" | "explain" | "lint";
+const NEW_POLICY = `policyVersion: 1
+name: my-policy
+rules: []
+`;
 
-interface ExplainPreset {
-  label: string;
-  principalId: string;
-  principalType: "agent" | "workload" | "human";
-  secretRef: string;
-  action: string;
-  body: string;
-}
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"].map((m) => ({ value: m, label: m }));
 
-const PRESETS: ExplainPreset[] = [
-  {
-    label: "MCP Refund $50 (Allow)",
-    principalId: "spiffe://acme/agent/billing-bot",
-    principalType: "agent",
-    secretRef: "static/prod/stripe-mcp",
-    action: "MCP mcp.stripe.internal/refund_charge",
-    body: '{\n  "args": {\n    "amount": 5000,\n    "currency": "usd"\n  }\n}',
-  },
-  {
-    label: "MCP Refund $250 (Quorum)",
-    principalId: "spiffe://acme/agent/billing-bot",
-    principalType: "agent",
-    secretRef: "static/prod/stripe-mcp",
-    action: "MCP mcp.stripe.internal/refund_charge",
-    body: '{\n  "args": {\n    "amount": 25000,\n    "currency": "usd"\n  }\n}',
-  },
-  {
-    label: "MCP Delete Tool (Deny)",
-    principalId: "spiffe://acme/agent/billing-bot",
-    principalType: "agent",
-    secretRef: "static/prod/stripe-mcp",
-    action: "MCP mcp.stripe.internal/delete_customer",
-    body: '{\n  "args": {\n    "customer_id": "cus_9912"\n  }\n}',
-  },
-];
-
-const PRINCIPAL_TYPE_OPTIONS = [
+const CALLERS = [
   { value: "agent", label: "agent" },
   { value: "workload", label: "workload" },
   { value: "human", label: "human" },
 ];
 
-const DELIVERY_MODE_OPTIONS = [
-  { value: "proxy", label: "proxy" },
-  { value: "inject", label: "inject" },
-  { value: "none", label: "none (list)" },
-];
+export function PoliciesPage({ client, rbac, services }: PoliciesPageProps) {
+  const [files, setFiles] = useState<PolicyFilesResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ file: PolicyFile | null } | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const canWrite = hasPermission(rbac, "policies:write");
 
-const OPERATION_OPTIONS = [
-  { value: "read", label: "read" },
-  { value: "list", label: "list" },
-];
-
-export function PoliciesPage({ client }: PoliciesPageProps) {
-  const [tab, setTab] = useState<PolicyTab>("files");
-  const [policies, setPolicies] = useState<PolicyListResponse | null>(null);
-
-  const [principalId, setPrincipalId] = useState(PRESETS[1].principalId);
-  const [principalType, setPrincipalType] = useState<"agent" | "workload" | "human">(PRESETS[1].principalType);
-  const [attrsRaw, setAttrsRaw] = useState("env=prod");
-  const [secretRef, setSecretRef] = useState(PRESETS[1].secretRef);
-  const [operation, setOperation] = useState("read");
-  const [deliveryMode, setDeliveryMode] = useState("proxy");
-  const [action, setAction] = useState(PRESETS[1].action);
-  const [bodyJson, setBodyJson] = useState(PRESETS[1].body);
-  const [explainRes, setExplainRes] = useState<ExplainResponse | null>(null);
-  const [explainErr, setExplainErr] = useState<string | null>(null);
-  const [explaining, setExplaining] = useState(false);
-
-  const [lintYaml, setLintYaml] = useState("");
-  const [lintRes, setLintRes] = useState<{ valid: boolean; errors: string[] } | null>(null);
-  const [linting, setLinting] = useState(false);
-
-  async function loadPolicies() {
+  const load = useCallback(async () => {
+    setError(null);
     try {
-      setPolicies(await client.listPolicies());
-    } catch {
-      // RBAC caller may only have explain permissions
+      setFiles(await client.listPolicyFiles());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load policies");
     }
-  }
+  }, [client]);
 
   useEffect(() => {
-    void loadPolicies();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function runExplain(overrides?: Partial<ExplainPreset>) {
-    setExplaining(true);
-    setExplainErr(null);
-
-    const pid = (overrides?.principalId ?? principalId).trim();
-    const ptype = overrides?.principalType ?? principalType;
-    const sref = (overrides?.secretRef ?? secretRef).trim();
-    const act = (overrides?.action ?? action).trim();
-    const bstr = overrides?.body ?? bodyJson;
-
-    const attributes: Record<string, string> = {};
-    for (const line of attrsRaw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const idx = trimmed.indexOf("=");
-      if (idx > 0) {
-        attributes[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
-      }
-    }
-
-    let parsedBody: unknown = undefined;
-    if (bstr.trim()) {
-      try {
-        parsedBody = JSON.parse(bstr);
-      } catch (err) {
-        setExplainErr(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`);
-        setExplaining(false);
-        return;
-      }
-    }
-
-    try {
-      const res = await client.explain({
-        principal_id: pid,
-        principal_type: ptype,
-        attributes,
-        secret_ref: sref,
-        operation,
-        delivery_mode: deliveryMode === "none" ? undefined : deliveryMode,
-        action: act || undefined,
-        body: parsedBody,
-      });
-      setExplainRes(res);
-    } catch (err) {
-      setExplainErr(err instanceof Error ? err.message : "Explain failed");
-      setExplainRes(null);
-    } finally {
-      setExplaining(false);
-    }
-  }
-
-  function handleExplainSubmit(e: FormEvent) {
-    e.preventDefault();
-    void runExplain();
-  }
-
-  function applyPreset(preset: ExplainPreset) {
-    setPrincipalId(preset.principalId);
-    setPrincipalType(preset.principalType);
-    setSecretRef(preset.secretRef);
-    setAction(preset.action);
-    setBodyJson(preset.body);
-    void runExplain(preset);
-  }
-
-  async function handleLint() {
-    if (!lintYaml.trim()) return;
-    setLinting(true);
-    try {
-      setLintRes(await client.lintPolicy(lintYaml));
-    } catch (err) {
-      setLintRes({ valid: false, errors: [err instanceof Error ? err.message : "Lint failed"] });
-    } finally {
-      setLinting(false);
-    }
-  }
+    void load();
+  }, [load]);
 
   return (
     <>
@@ -180,54 +62,83 @@ export function PoliciesPage({ client }: PoliciesPageProps) {
         <div>
           <h1 className="page-title">Policies</h1>
           <p className="page-subtitle">
-            See which YAML rules are loaded, dry-run a request, or lint a draft.
+            What each caller may do. Anything no rule allows is denied.
           </p>
+        </div>
+        <div className="page-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!canWrite}
+            onClick={() => setEditing({ file: null })}
+          >
+            <Plus size={14} /> New policy
+          </button>
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={(v) => setTab(v as PolicyTab)} className="stack-md" style={{ gap: 20 }}>
+      {saved && (
+        <div className="banner banner-allow" role="status">
+          <CheckCircle2 size={15} />
+          <span>{saved}</span>
+        </div>
+      )}
+
+      <Tabs defaultValue="files" className="stack-md" style={{ gap: 20 }}>
         <TabsList aria-label="Policy views">
           <TabsTrigger value="files">
-            Loaded policies
-            {policies && <span className="page-tab-count">{policies.data.length}</span>}
+            Policy files
+            {files && <span className="page-tab-count">{files.data.length}</span>}
           </TabsTrigger>
-          <TabsTrigger value="explain">Explain simulator</TabsTrigger>
-          <TabsTrigger value="lint">YAML linter</TabsTrigger>
+          <TabsTrigger value="try">Try a request</TabsTrigger>
         </TabsList>
 
         <TabsContent value="files">
           <section className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">Policy directory</h2>
-                <p className="card-desc mono">{policies?.policy_dir ?? "KEYDEN_POLICY_DIR"}</p>
-              </div>
-              <button type="button" className="btn btn-sm" onClick={() => setTab("explain")}>
-                <Play size={12} /> Open Simulator
-              </button>
-            </div>
-
-            {!policies || policies.data.length === 0 ? (
-              <EmptyState
-                title="No policy files loaded."
-                description="Default deny stays on until a YAML policy is loaded."
+            {error ? (
+              <ErrorState
+                title="Could not load policies"
+                message={error}
+                onRetry={() => void load()}
+                retrying={false}
               />
+            ) : !files ? (
+              <TableSkeleton columns={3} label="Loading policies" />
             ) : (
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>Policy file</th>
-                      <th>Version</th>
+                      <th>File</th>
+                      <th>Name</th>
                       <th className="text-right">Rules</th>
+                      <th className="text-right">
+                        <span className="sr-only">Open</span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
-                    {policies.data.map((p) => (
-                      <tr key={p.name}>
-                        <td className="cell-primary">{p.name}</td>
-                        <td className="mono tabular">v{p.policy_version}</td>
-                        <td className="mono tabular text-right">{p.rules}</td>
+                    {files.data.map((f) => (
+                      <tr
+                        key={f.file}
+                        className="clickable"
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`Open ${f.file}`}
+                        onClick={() => setEditing({ file: f })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setEditing({ file: f });
+                          }
+                        }}
+                      >
+                        <td className="cell-primary mono">{f.file}</td>
+                        <td>{f.name}</td>
+                        <td className="mono tabular text-right">{f.rules}</td>
+                        <td className="text-right">
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -237,218 +148,387 @@ export function PoliciesPage({ client }: PoliciesPageProps) {
           </section>
         </TabsContent>
 
-        <TabsContent value="explain">
-          <div className="split-2">
-            <form className="card" onSubmit={handleExplainSubmit}>
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Request parameters</h2>
-                  <p className="card-desc">Evaluate any HTTP or MCP action against live policies.</p>
-                </div>
-                <button type="submit" className="btn btn-primary btn-sm" disabled={explaining}>
-                  <Play size={12} /> {explaining ? "Running…" : "Explain"}
-                </button>
-              </div>
-
-              <div className="card-body stack-md">
-                <div className="chip-row">
-                  {PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      className="chip"
-                      onClick={() => applyPreset(p)}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="form-grid-2">
-                  <div className="field">
-                    <label>Principal ID</label>
-                    <input className="input mono" value={principalId} onChange={(e) => setPrincipalId(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label>Principal type</label>
-                    <SelectField
-                      value={principalType}
-                      onValueChange={(v) => setPrincipalType(v as "agent" | "workload" | "human")}
-                      options={PRINCIPAL_TYPE_OPTIONS}
-                      ariaLabel="Principal type"
-                    />
-                  </div>
-                </div>
-
-                <div className="form-grid-2">
-                  <div className="field">
-                    <label>Secret ref</label>
-                    <input className="input mono" value={secretRef} onChange={(e) => setSecretRef(e.target.value)} />
-                  </div>
-                  <div className="field">
-                    <label>Delivery / Operation</label>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                      <SelectField
-                        value={deliveryMode}
-                        onValueChange={setDeliveryMode}
-                        options={DELIVERY_MODE_OPTIONS}
-                        ariaLabel="Delivery mode"
-                      />
-                      <SelectField
-                        value={operation}
-                        onValueChange={setOperation}
-                        options={OPERATION_OPTIONS}
-                        ariaLabel="Operation"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <label>
-                    Action (<span className="mono">METHOD host/path</span> or <span className="mono">MCP host/tool</span>)
-                  </label>
-                  <input
-                    className="input mono"
-                    placeholder="MCP mcp.stripe.internal/refund_charge"
-                    value={action}
-                    onChange={(e) => setAction(e.target.value)}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>
-                    Principal attributes (one <span className="mono">key=value</span> per line)
-                  </label>
-                  <textarea
-                    className="textarea"
-                    style={{ minHeight: 54 }}
-                    value={attrsRaw}
-                    onChange={(e) => setAttrsRaw(e.target.value)}
-                  />
-                </div>
-
-                <div className="field">
-                  <label>
-                    JSON body / MCP arguments (<span className="mono">when.body</span>)
-                  </label>
-                  <textarea
-                    className="textarea"
-                    style={{ minHeight: 112 }}
-                    value={bodyJson}
-                    onChange={(e) => setBodyJson(e.target.value)}
-                  />
-                </div>
-              </div>
-            </form>
-
-            <section className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Rule trace</h2>
-                  <p className="card-desc">Precedence: deny &gt; require_approval &gt; allow &gt; default-deny.</p>
-                </div>
-              </div>
-              <div className="card-body stack-md">
-                {explainErr && (
-                  <div className="banner banner-deny">
-                    <AlertCircle size={15} />
-                    <span>{explainErr}</span>
-                  </div>
-                )}
-
-                {!explainRes ? (
-                  <EmptyState
-                    title="No decision yet."
-                    description="Pick a preset or run Explain to see which rule matched."
-                  />
-                ) : (
-                  <>
-                    <div
-                      className={`banner banner-${decisionTone(explainRes.decision.kind)}`}
-                      style={{ justifyContent: "space-between", flexWrap: "wrap" }}
-                    >
-                      <div>
-                        <strong className="mono" style={{ marginRight: 8 }}>
-                          {explainRes.decision.kind}
-                        </strong>
-                        <span>{explainRes.decision.reason}</span>
-                      </div>
-                      {explainRes.decision.matched_rule && (
-                        <span className="mono-pill">{explainRes.decision.matched_rule}</span>
-                      )}
-                    </div>
-
-                    <div className="stack-sm">
-                      {(explainRes.rules ?? []).map((t, i) => (
-                        <div
-                          key={`${t.policy_file}-${t.rule}-${i}`}
-                          className={`trace-item ${t.matched ? "trace-item-matched" : ""}`}
-                        >
-                          <div className="row-between">
-                            <div className="row-gap">
-                              {t.matched ? (
-                                <CheckCircle2 size={14} color="var(--allow-fg)" />
-                              ) : (
-                                <XCircle size={14} color="var(--ink-muted)" />
-                              )}
-                              <span style={{ fontWeight: 600, fontSize: 13 }}>{t.rule}</span>
-                              <span className="mono text-muted" style={{ fontSize: 11 }}>
-                                ({t.policy_file})
-                              </span>
-                            </div>
-                            <Badge tone={decisionTone(t.effect)}>{t.effect}</Badge>
-                          </div>
-                          <div className="trace-reason">{t.reason}</div>
-                        </div>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-            </section>
-          </div>
-        </TabsContent>
-
-        <TabsContent value="lint">
-          <section className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">Policy YAML linter</h2>
-                <p className="card-desc">
-                  Validate draft policies (including <span className="mono">when.body</span> and{" "}
-                  <span className="mono">MCP</span> actions) before committing.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={linting || !lintYaml.trim()}
-                onClick={() => void handleLint()}
-              >
-                <FileCode2 size={13} /> {linting ? "Linting…" : "Lint YAML"}
-              </button>
-            </div>
-            <div className="card-body stack-md">
-              <textarea
-                className="textarea"
-                style={{ minHeight: 220 }}
-                placeholder="Paste a policyVersion: 1 YAML document to validate…"
-                value={lintYaml}
-                onChange={(e) => setLintYaml(e.target.value)}
-              />
-              {lintRes && (
-                <div className={`banner banner-${lintRes.valid ? "allow" : "deny"}`}>
-                  {lintRes.valid ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
-                  <span>
-                    {lintRes.valid ? "Valid policy — zero lint errors." : lintRes.errors.join(" · ")}
-                  </span>
-                </div>
-              )}
-            </div>
-          </section>
+        <TabsContent value="try">
+          <TryRequest client={client} services={services} />
         </TabsContent>
       </Tabs>
+
+      <PolicyEditor
+        client={client}
+        target={editing}
+        canWrite={canWrite}
+        onClose={() => setEditing(null)}
+        onChanged={(message) => {
+          setEditing(null);
+          setSaved(message);
+          void load();
+        }}
+      />
     </>
   );
 }
+
+function PolicyEditor({
+  client,
+  target,
+  canWrite,
+  onClose,
+  onChanged,
+}: {
+  client: KeydenClient;
+  target: { file: PolicyFile | null } | null;
+  canWrite: boolean;
+  onClose: () => void;
+  onChanged: (message: string) => void;
+}) {
+  const existing = target?.file ?? null;
+  const original = existing?.content ?? NEW_POLICY;
+  const [name, setName] = useState("");
+  const [text, setText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState<"delete" | "discard" | null>(null);
+
+  useEffect(() => {
+    if (!target) return;
+    setName("");
+    setText(target.file?.content ?? NEW_POLICY);
+    setError(null);
+  }, [target]);
+
+  const editable = canWrite && (existing?.editable ?? true);
+  const dirty = text !== original;
+  const typed = name.trim();
+  const file = existing?.file ?? (/\.ya?ml$/.test(typed) ? typed : `${typed}.yaml`);
+
+  async function run(action: () => Promise<unknown>, message: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      onChanged(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The change was rejected");
+    } finally {
+      setBusy(false);
+      setConfirm(null);
+    }
+  }
+
+  return (
+    <>
+      <Sheet
+        open={target !== null}
+        onOpenChange={(open) => {
+          if (open) return;
+          if (dirty) setConfirm("discard");
+          else onClose();
+        }}
+        title={existing?.file ?? "New policy"}
+        description={
+          editable
+            ? "Checked with your other policies when you save, and active right away."
+            : "You can read this policy but not change it here."
+        }
+        footer={
+          editable ? (
+            <>
+              {existing && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy}
+                  onClick={() => setConfirm("delete")}
+                >
+                  <Trash2 size={14} /> Delete
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || (existing ? !dirty : !typed)}
+                onClick={() =>
+                  void run(() => client.savePolicyFile(file, text), `Saved ${file}. It is active now.`)
+                }
+              >
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </>
+          ) : undefined
+        }
+      >
+        {error && (
+          <div className="banner banner-deny" role="alert">
+            <AlertCircle size={15} />
+            <span>Not saved. {error}</span>
+          </div>
+        )}
+        {!existing && (
+          <div className="field">
+            <label htmlFor="policy-file">File name</label>
+            <input
+              id="policy-file"
+              className="input mono"
+              placeholder="team.yaml"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+        )}
+        <div className="field">
+          <label htmlFor="policy-text">Rules (YAML)</label>
+          <textarea
+            id="policy-text"
+            className="textarea policy-editor"
+            spellCheck={false}
+            readOnly={!editable}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+        </div>
+      </Sheet>
+      <ConfirmDialog
+        open={confirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirm(null);
+        }}
+        title={confirm === "delete" ? `Delete ${existing?.file}?` : "Discard your changes?"}
+        description={
+          confirm === "delete"
+            ? "Its rules stop applying right away. Callers that relied on them are denied."
+            : "What you typed is not saved."
+        }
+        confirmLabel={confirm === "delete" ? "Delete" : "Discard"}
+        confirmTone="danger"
+        busy={busy}
+        onConfirm={() => {
+          if (confirm === "delete" && existing) {
+            void run(() => client.deletePolicyFile(existing.file), `Deleted ${existing.file}.`);
+          } else {
+            setConfirm(null);
+            onClose();
+          }
+        }}
+      />
+    </>
+  );
+}
+
+function TryRequest({ client, services }: { client: KeydenClient; services: ServiceItem[] }) {
+  const [service, setService] = useState("");
+  const [method, setMethod] = useState("GET");
+  const [path, setPath] = useState("/");
+  const [body, setBody] = useState("");
+  const [callerType, setCallerType] = useState("agent");
+  const [callerId, setCallerId] = useState("agent:local");
+  const [attributes, setAttributes] = useState("");
+  const [result, setResult] = useState<ExplainResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const target = services.find((s) => s.name === service) ?? services[0];
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!target) return;
+    setError(null);
+    let parsed: unknown;
+    if (body.trim()) {
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        setResult(null);
+        setError("The body is not valid JSON.");
+        return;
+      }
+    }
+    const url = new URL(target.upstream);
+    const prefix = url.pathname.replace(/\/$/, "");
+    const suffix = path.startsWith("/") ? path : `/${path}`;
+    setBusy(true);
+    try {
+      setResult(
+        await client.explain({
+          principal_id: callerId.trim(),
+          principal_type: callerType as "agent" | "workload" | "human",
+          attributes: Object.fromEntries(
+            attributes
+              .split("\n")
+              .map((line) => line.trim().split(/=(.*)/s))
+              .filter(([k, v]) => k && v !== undefined)
+              .map(([k, v]) => [k.trim(), v.trim()]),
+          ),
+          secret_ref: target.secret_ref,
+          operation: "read",
+          delivery_mode: "proxy",
+          action:
+            target.protocol === "mcp"
+              ? `MCP ${url.hostname}${suffix}`
+              : `${method} ${url.hostname}${prefix}${suffix.split("?")[0]}`,
+          body: parsed,
+        }),
+      );
+    } catch (err) {
+      setResult(null);
+      setError(err instanceof Error ? err.message : "Could not evaluate the request");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!target) {
+    return (
+      <section className="card">
+        <EmptyState
+          title="No services to try yet."
+          description="Add a service, then see what policy says about calls to it."
+        />
+      </section>
+    );
+  }
+
+  const matched = result?.rules.filter((r) => r.matched) ?? [];
+  return (
+    <div className="split-2">
+      <form className="card" onSubmit={(e) => void submit(e)}>
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Request</h2>
+            <p className="card-desc">Nothing is sent to the API.</p>
+          </div>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+            {busy ? "Checking…" : "Check"}
+          </button>
+        </div>
+        <div className="card-body stack-md">
+          <div className="form-grid-2">
+            <div className="field">
+              <label>Service</label>
+              <SelectField
+                value={target.name}
+                onValueChange={setService}
+                options={services.map((s) => ({ value: s.name, label: s.name }))}
+                ariaLabel="Service"
+              />
+            </div>
+            {target.protocol !== "mcp" && (
+              <div className="field">
+                <label>Method</label>
+                <SelectField
+                  value={method}
+                  onValueChange={setMethod}
+                  options={METHODS}
+                  ariaLabel="Method"
+                />
+              </div>
+            )}
+          </div>
+          <div className="field">
+            <label htmlFor="try-path">{target.protocol === "mcp" ? "Tool" : "Path"}</label>
+            <input
+              id="try-path"
+              className="input mono"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="try-body">Body (JSON, optional)</label>
+            <textarea
+              id="try-body"
+              className="textarea"
+              style={{ minHeight: 90 }}
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+            />
+          </div>
+          <details className="more">
+            <summary>Caller: {callerId || "none"}</summary>
+            <div className="stack-md">
+              <div className="form-grid-2">
+                <div className="field">
+                  <label htmlFor="try-caller">Caller id</label>
+                  <input
+                    id="try-caller"
+                    className="input mono"
+                    value={callerId}
+                    onChange={(e) => setCallerId(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label>Type</label>
+                  <SelectField
+                    value={callerType}
+                    onValueChange={setCallerType}
+                    options={CALLERS}
+                    ariaLabel="Caller type"
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="try-attrs">Attributes, one key=value per line</label>
+                <textarea
+                  id="try-attrs"
+                  className="textarea"
+                  style={{ minHeight: 54 }}
+                  value={attributes}
+                  onChange={(e) => setAttributes(e.target.value)}
+                />
+              </div>
+            </div>
+          </details>
+        </div>
+      </form>
+
+      <section className="card" aria-live="polite">
+        <div className="card-header">
+          <h2 className="card-title">Result</h2>
+        </div>
+        <div className="card-body stack-md">
+          {error && (
+            <div className="banner banner-deny" role="alert">
+              <AlertCircle size={15} />
+              <span>{error}</span>
+            </div>
+          )}
+          {!result && !error && (
+            <EmptyState title="No result yet." description="Check a request to see which rule decides it." />
+          )}
+          {result && (
+            <>
+              <div className={`banner banner-${decisionTone(result.decision.kind)}`}>
+                <span>
+                  <strong>{VERDICT[result.decision.kind]}</strong> {result.decision.reason}
+                </span>
+              </div>
+              <div className="stack-sm">
+                {(matched.length > 0 ? matched : result.rules).map((r, i) => (
+                  <div
+                    key={`${r.policy_file}-${r.rule}-${i}`}
+                    className={`trace-item ${r.matched ? "trace-item-matched" : ""}`}
+                  >
+                    <div className="row-between">
+                      <span className="row-gap">
+                        {r.matched ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+                        <span>{r.rule}</span>
+                        <span className="mono text-muted">{r.policy_file}</span>
+                      </span>
+                      <Badge tone={decisionTone(r.effect)}>{r.effect}</Badge>
+                    </div>
+                    <div className="trace-reason">{r.reason}</div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+const VERDICT: Record<ExplainResponse["decision"]["kind"], string> = {
+  ALLOW: "Allowed.",
+  DENY: "Denied.",
+  REQUIRE_APPROVAL: "Waits for approval.",
+};

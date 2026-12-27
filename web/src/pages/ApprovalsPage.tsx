@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Check, X, ShieldCheck, Lock, Ban } from "lucide-react";
-import { hasPermission, type ApprovalItem, type KeydenClient, type RbacResponse } from "../api/client";
+import { Check, X, ShieldCheck, Ban } from "lucide-react";
+import { hasPermission, type ApprovalItem, type BoundRequest, type KeydenClient, type RbacResponse } from "../api/client";
 import { Badge, decisionTone, formatShortTime } from "../components/Badge";
 import { CopyButton } from "../components/CopyButton";
 import { ConfirmDialog } from "../components/ui/alert-dialog";
@@ -18,6 +18,37 @@ interface ApprovalsPageProps {
 
 type StatusFilter = "pending" | "approved" | "denied" | "expired" | "all";
 
+function prettyBody(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
+/** What the agent wants to send, in full, before anyone approves it. */
+function RequestPreview({ request }: { request: BoundRequest }) {
+  const body = request.body;
+  return (
+    <section aria-label="Request to approve" className="stack-sm">
+      <pre className="code-block code-block-wrap">
+        {`${request.method} ${request.host}${request.path}`}
+        {body?.text != null ? `\n\n${prettyBody(body.text)}` : ""}
+      </pre>
+      {body && body.text === null && (
+        <div className="banner banner-warn">
+          The body is {body.size.toLocaleString()} bytes that are not text, so it cannot be shown.
+        </div>
+      )}
+      {body?.truncated && (
+        <div className="banner banner-warn">
+          Only the first part of {body.size.toLocaleString()} bytes is shown. Approving covers all of it.
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPageProps) {
   const [filter, setFilter] = useState<StatusFilter>("pending");
   const [items, setItems] = useState<ApprovalItem[]>([]);
@@ -33,14 +64,14 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
   const canDecide = hasPermission(rbac, "approvals:decide");
   const canRevoke = hasPermission(rbac, "revocations:write");
 
-  async function load(status: StatusFilter) {
-    setLoading(true);
+  async function load(status: StatusFilter, quiet = false) {
+    if (!quiet) setLoading(true);
     setError(null);
     try {
       const res = await client.listApprovals(status === "all" ? undefined : status);
       setItems(res.data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load approvals");
+      if (!quiet) setError(err instanceof Error ? err.message : "Failed to load approvals");
     } finally {
       setLoading(false);
     }
@@ -48,6 +79,10 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
 
   useEffect(() => {
     void load(filter);
+    if (filter !== "pending") return;
+    // The agent is holding its request open, so new ones must show up on their own.
+    const timer = window.setInterval(() => void load(filter, true), 3_000);
+    return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter]);
 
@@ -63,8 +98,10 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         tone: decision === "approved" ? "allow" : "deny",
         text:
           decision === "approved"
-            ? `Recorded approval for ${updated.id} (status: ${updated.status}).`
-            : `Denied ${updated.id} — paused live wait aborted immediately.`,
+            ? updated.status === "approved"
+              ? "Approved. This exact request runs once."
+              : "Your approval is recorded. It still needs another approver."
+            : "Denied. The agent gets an error for this call.",
       });
       await Promise.all([load(filter), onStatsChanged()]);
     } catch (err) {
@@ -88,7 +125,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
       });
       setActionBanner({
         tone: "deny",
-        text: `Revoked grant for ${revokeConfirm.id} — bearer JTI denylisted / exact-request uses burned immediately.`,
+        text: "Revoked. The grant can no longer be used.",
       });
       setRevokeConfirm(null);
       setSelected(null);
@@ -110,7 +147,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         <div>
           <h1 className="page-title">Approvals</h1>
           <p className="page-subtitle">
-            Review requests that policy paused. Each grant is bound to one exact call.
+            Requests that policy holds for a person. Approving one lets that exact request run once.
           </p>
         </div>
       </div>
@@ -141,7 +178,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
             retrying={loading}
           />
         ) : loading ? (
-          <TableSkeleton columns={6} label="Loading approval queue" />
+          <TableSkeleton columns={4} label="Loading approval queue" />
         ) : items.length === 0 ? (
           <EmptyState
             title={filter === "pending" ? "No approvals waiting." : `No ${filter === "all" ? "" : `${filter} `}approvals.`}
@@ -158,10 +195,8 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                 <tr>
                   <th>Status</th>
                   <th>Requester</th>
-                  <th>Target</th>
-                  <th>Binding</th>
-                  <th>Votes</th>
-                  <th className="text-right">Expires</th>
+                  <th>Request</th>
+                  <th className="text-right">Asked</th>
                 </tr>
               </thead>
               <tbody>
@@ -196,17 +231,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                         <div className="cell-primary">{target}</div>
                         <div className="cell-secondary mono">{item.secret_ref}</div>
                       </td>
-                      <td>
-                        {item.approval_binding === "exact_request" ? (
-                          <Badge tone="mcp">
-                            <Lock size={10} /> exact_request
-                          </Badge>
-                        ) : (
-                          <Badge tone="neutral">secret</Badge>
-                        )}
-                      </td>
-                      <td className="mono tabular">{item.decisions.length}</td>
-                      <td className="mono tabular text-right">{formatShortTime(item.expires_at)}</td>
+                      <td className="mono tabular text-right">{formatShortTime(item.created_at)}</td>
                     </tr>
                   );
                 })}
@@ -221,13 +246,17 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         onOpenChange={(open) => {
           if (!open) setSelected(null);
         }}
-        title={selected ? `Approval · ${selected.id}` : ""}
-        description={selected ? `${selected.approval_binding} · TTL ${selected.grant_ttl_secs}s` : undefined}
+        title={
+          selected?.bound_request
+            ? `${selected.bound_request.method} ${selected.bound_request.path}`
+            : "Approval"
+        }
+        description={selected ? `Asked for by ${selected.requester.id}` : undefined}
         footer={
           selected?.status === "pending" ? (
             <>
               <Tooltip
-                label={canDecide ? "Deny this request and abort live wait" : "Requires approvals:decide permission"}
+                label={canDecide ? "The agent gets an error for this call" : "Requires approvals:decide permission"}
               >
                 <span>
                   <button
@@ -236,12 +265,12 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                     disabled={deciding || !canDecide}
                     onClick={() => void submitDecision("denied")}
                   >
-                    <X size={14} /> Deny Request
+                    <X size={14} /> Deny
                   </button>
                 </span>
               </Tooltip>
               <Tooltip
-                label={canDecide ? "Cast approval vote toward quorum" : "Requires approvals:decide permission"}
+                label={canDecide ? "Allow this exact request to run once" : "Requires approvals:decide permission"}
               >
                 <span>
                   <button
@@ -250,7 +279,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                     disabled={deciding || !canDecide}
                     onClick={() => void submitDecision("approved")}
                   >
-                    <Check size={14} /> Approve Request
+                    <Check size={14} /> Approve once
                   </button>
                 </span>
               </Tooltip>
@@ -259,7 +288,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
             <Tooltip
               label={
                 canRevoke
-                  ? "Denylist this grant's JTI or burn remaining exact-request uses"
+                  ? "Stop this grant from being used"
                   : "Requires revocations:write permission"
               }
             >
@@ -270,7 +299,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                   disabled={revoking || !canRevoke}
                   onClick={() => setRevokeConfirm(selected)}
                 >
-                  <Ban size={14} /> Revoke Grant
+                  <Ban size={14} /> Revoke
                 </button>
               </span>
             </Tooltip>
@@ -279,73 +308,69 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
       >
         {selected && (
           <>
-            <div className="row-gap" style={{ gap: 8, flexWrap: "wrap" }}>
-              <Badge tone={decisionTone(selected.status)}>{selected.status}</Badge>
-              {selected.approval_binding === "exact_request" && (
-                <Badge tone="mcp">
-                  <Lock size={10} /> exact_request bound
-                </Badge>
-              )}
-              {selected.max_uses != null && (
-                <Badge tone="neutral">
-                  Uses: {selected.uses ?? 0}/{selected.max_uses}
-                </Badge>
-              )}
-            </div>
+            {selected.bound_request && <RequestPreview request={selected.bound_request} />}
 
             <div className="kv-list">
-              <div className="kv-key">Approval ID</div>
-              <div className="kv-val mono row-gap">
-                <span>{selected.id}</span>
-                <CopyButton value={selected.id} label="Copy approval ID" />
+              <div className="kv-key">Status</div>
+              <div className="kv-val">
+                <Badge tone={decisionTone(selected.status)}>{selected.status}</Badge>
               </div>
-              <div className="kv-key">Requester</div>
-              <div className="kv-val mono row-gap">
-                <span>
-                  {selected.requester.id} ({selected.requester.type})
-                </span>
-                <CopyButton value={selected.requester.id} label="Copy requester ID" />
-              </div>
-              <div className="kv-key">Secret ref</div>
-              <div className="kv-val mono">{selected.secret_ref}</div>
-              <div className="kv-key">Delivery modes</div>
-              <div className="kv-val mono">{selected.delivery_modes.join(", ") || "—"}</div>
-              {selected.request_hash && (
+              <div className="kv-key">Asked</div>
+              <div className="kv-val">{formatShortTime(selected.created_at)}</div>
+              {!selected.bound_request && (
                 <>
-                  <div className="kv-key">Request hash</div>
-                  <div className="kv-val mono row-gap">
-                    <span>{selected.request_hash}</span>
-                    <CopyButton value={selected.request_hash} label="Copy request_hash" />
-                  </div>
-                </>
-              )}
-              <div className="kv-key">Created</div>
-              <div className="kv-val mono">{formatShortTime(selected.created_at)}</div>
-              <div className="kv-key">Expires</div>
-              <div className="kv-val mono">{formatShortTime(selected.expires_at)}</div>
-              {selected.justification && (
-                <>
-                  <div className="kv-key">Justification</div>
+                  <div className="kv-key">Reason</div>
                   <div className="kv-val">{selected.justification}</div>
+                  <div className="kv-key">Secret</div>
+                  <div className="kv-val mono">{selected.secret_ref}</div>
+                  <div className="kv-key">Lasts</div>
+                  <div className="kv-val">{Math.round(selected.grant_ttl_secs / 60)} minutes</div>
                 </>
               )}
             </div>
 
-            {selected.bound_request && (
-              <div>
-                <h4 className="card-title" style={{ marginBottom: 8 }}>
-                  Bound request
-                </h4>
-                <pre className="code-block">{JSON.stringify(selected.bound_request, null, 2)}</pre>
+            <details className="more">
+              <summary>Technical details</summary>
+              <div className="kv-list">
+                <div className="kv-key">Approval ID</div>
+                <div className="kv-val mono row-gap">
+                  <span>{selected.id}</span>
+                  <CopyButton value={selected.id} label="Copy approval ID" />
+                </div>
+                <div className="kv-key">Requester</div>
+                <div className="kv-val mono">
+                  {selected.requester.id} ({selected.requester.type})
+                </div>
+                <div className="kv-key">Secret ref</div>
+                <div className="kv-val mono">{selected.secret_ref}</div>
+                {selected.request_hash && (
+                  <>
+                    <div className="kv-key">Request hash</div>
+                    <div className="kv-val mono row-gap">
+                      <span>{selected.request_hash}</span>
+                      <CopyButton value={selected.request_hash} label="Copy request hash" />
+                    </div>
+                  </>
+                )}
+                <div className="kv-key">Expires</div>
+                <div className="kv-val mono">{formatShortTime(selected.expires_at)}</div>
+                {selected.max_uses != null && (
+                  <>
+                    <div className="kv-key">Uses</div>
+                    <div className="kv-val mono">
+                      {selected.uses ?? 0} of {selected.max_uses}
+                    </div>
+                  </>
+                )}
               </div>
-            )}
+            </details>
 
             <div>
               <h4 className="card-title" style={{ marginBottom: 8 }}>
-                Approver votes ({selected.decisions.length})
+                Decisions
               </h4>
               {selected.decisions.length === 0 ? (
-                <p className="card-desc">No votes recorded yet.</p>
+                <p className="card-desc">None yet.</p>
               ) : (
                 <div className="activity-list">
                   {selected.decisions.map((vote, i) => (
@@ -363,11 +388,11 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
 
             {selected.status === "pending" && (
               <div className="field">
-                <label htmlFor="approval-decision-note">Decision note (audited)</label>
+                <label htmlFor="approval-decision-note">Note for the audit log</label>
                 <input
                   id="approval-decision-note"
                   className="input"
-                  placeholder="Optional ticket ID or audit note…"
+                  placeholder="Optional, such as a ticket number"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                 />
@@ -382,10 +407,10 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         onOpenChange={(open) => {
           if (!open) setRevokeConfirm(null);
         }}
-        title="Revoke approved grant?"
-        description="This immediately denylists the issued grant JWT (or burns remaining exact-request uses) so it can no longer be used on the wire:"
+        title="Revoke this approval?"
+        description="It stops working right away. The requester has to ask again."
         icon={<Ban size={18} color="var(--deny-fg)" />}
-        confirmLabel={revoking ? "Revoking…" : "Revoke Immediately"}
+        confirmLabel={revoking ? "Revoking…" : "Revoke"}
         confirmTone="danger"
         busy={revoking}
         onConfirm={() => void executeRevokeGrant()}

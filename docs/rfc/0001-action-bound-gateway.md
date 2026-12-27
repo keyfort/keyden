@@ -109,7 +109,7 @@ When a `/p/{service}/*` request hits a `require_approval` rule with `approval_bi
 
 1. Keyden computes `request_hash = sha256(METHOD \n host \n canonical_path \n raw_query \n sha256(body))`.
 2. Keyden creates a single-use `Approval` bound to `(requester.id, secret_ref, request_hash)` with `max_uses = 1` and emits an `approval.requested` audit event + webhook containing `bound_request` (`method`, `host`, `path`, `body_sha256` — never body plaintext).
-3. If `Prefer: wait=N` (or `service.approval_wait_secs`, default 30s, hard cap 120s) is `> 0` and a slot is available in the bounded wait semaphore (`64` max concurrent waiters), Keyden holds the HTTP request open on `tokio::sync::Notify`.
+3. If `Prefer: wait=N` (or `service.approval_wait_secs`, default and hard cap 120s) is `> 0` and a slot is available in the bounded wait semaphore (`64` max concurrent waiters), Keyden holds the HTTP request open on `tokio::sync::Notify`.
 4. The instant M-of-N quorum approves, Keyden wakes, atomically verifies and burns `uses = 1`, re-checks principal/secret revocation, forwards upstream, and returns the upstream response + `X-Keyden-Receipt`.
 5. If denied, revoked/disabled mid-wait, or expired, Keyden wakes immediately and returns `403`.
 6. If the wait times out or `Prefer: wait=0` is set, Keyden returns `403 APPROVAL_REQUIRED` with `error.details.approval_id`. Once approved, the caller replays the exact request with `X-Keyden-Approval-Id: <id>`. Any single-byte mutation changes `request_hash` and fails closed without burning the approval.

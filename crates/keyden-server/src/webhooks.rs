@@ -13,7 +13,8 @@
 //! Endpoint URLs are admin-registered; HTTPS is required except for
 //! loopback hosts (local dev receivers).
 
-use crate::{api_error, ApiError, AppState};
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -181,7 +182,7 @@ async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) 
         "event_type".into(),
         body["type"].as_str().unwrap_or("").to_string(),
     );
-    crate::record_audit(state, event).await;
+    crate::audit::record_audit(state, event).await;
 }
 
 // ---------- Admin API ----------
@@ -205,7 +206,7 @@ fn endpoint_json(e: &WebhookEndpoint, include_secret: bool) -> Value {
 pub async fn list_webhooks(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     crate::approvals_api::require_admin(
@@ -240,7 +241,7 @@ pub struct CreateWebhook {
 pub async fn create_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
     Json(body): Json<CreateWebhook>,
 ) -> Result<axum::response::Response, ApiError> {
@@ -301,7 +302,7 @@ pub async fn create_webhook(
     event.request_id = Some(ctx.request_id.clone());
     event.principal_id = Some(ctx.principal.id.clone());
     event.extra.insert("webhook_id".into(), id.clone());
-    crate::record_audit(&state, event).await;
+    crate::audit::record_audit(&state, event).await;
 
     // Verification challenge: fire a signed `webhook.test` event so
     // the receiver can confirm delivery + signature before go-live.
@@ -331,7 +332,7 @@ pub async fn create_webhook(
 pub async fn delete_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -368,7 +369,7 @@ pub async fn delete_webhook(
 pub async fn test_webhook(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {

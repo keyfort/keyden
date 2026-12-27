@@ -23,7 +23,8 @@
 //!   KEYDEN_SLACK_USER_MAP        — optional JSON map above
 
 use crate::approvals_api::decide_approval;
-use crate::{api_error, ApiError, AppState};
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 use axum::{
     body::Bytes,
     extract::State,

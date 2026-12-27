@@ -29,6 +29,36 @@ export function saveSession(session: AdminSession): void {
   sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
 }
 
+/** Fired when the broker no longer accepts the saved credential. */
+export const SIGNED_OUT_EVENT = "keyden-signed-out";
+
+/** Local and broker tokens are bearer credentials. Anything else is the admin token. */
+export function sessionFor(secret: string): AdminSession {
+  const bearer = secret.startsWith("kd_") || /^ey[\w-]+\.[\w-]+\.[\w-]+$/.test(secret);
+  return { mode: bearer ? "bearer_jwt" : "admin_token", secret };
+}
+
+/** Trade the single-use code from `keyden ui` for a console session. */
+export async function redeemCode(code: string): Promise<AdminSession> {
+  const res = await fetch("/v1/console/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    token?: string;
+    error?: { code?: string; message?: string };
+  } | null;
+  if (!res.ok || !body?.token) {
+    throw new ApiError(
+      res.status,
+      body?.error?.code ?? "LOGIN_FAILED",
+      body?.error?.message ?? "This sign-in link did not work. Run `keyden ui` again.",
+    );
+  }
+  return { mode: "bearer_jwt", secret: body.token };
+}
+
 export function clearSession(): void {
   sessionStorage.removeItem(SESSION_KEY);
 }
@@ -112,9 +142,32 @@ export interface ServiceItem {
   oauth_provider?: string | null;
   extra_headers?: string[];
   approval_wait_secs: number;
+  /** Environment variables `keyden run` points at this service. */
+  base_url_env?: string[];
+  /** Present when the list was asked to verify keys. */
+  secret?: "found" | "missing" | "connect" | "unverified";
   allow_private_ip: boolean;
   mtls_upstream: boolean;
   mcp_pin_schemas: "off" | "tofu" | "strict" | null;
+}
+
+export interface CreateServiceInput {
+  catalog_id?: string;
+  name?: string;
+  secret_ref?: string;
+  /** Write-only. The broker stores it and never returns it. */
+  secret_value?: string;
+  upstream?: string;
+  header_name?: string;
+  allow_private_ip?: boolean;
+  use_key?: boolean;
+  starter_policy?: boolean;
+}
+
+export interface CreateServiceResult {
+  service: ServiceItem | null;
+  secret: "stored" | "found" | "missing" | "connect" | "unverified";
+  policy: { file: string; content: string; status: "created" | "kept" } | null;
 }
 
 export interface OAuthConnectionItem {
@@ -161,6 +214,13 @@ export interface BoundRequest {
   host: string;
   path: string;
   body_sha256: string;
+  /** Only while the approval is pending. */
+  body?: {
+    content_type: string | null;
+    size: number;
+    text: string | null;
+    truncated: boolean;
+  };
 }
 
 export interface ApprovalItem {
@@ -219,17 +279,19 @@ export interface AuditVerifyResponse {
   error?: string;
 }
 
-export interface PolicyMeta {
-  object: "policy";
+export interface PolicyFile {
+  object: "policy_file";
+  file: string;
   name: string;
-  policy_version: number;
   rules: number;
+  content: string;
+  editable: boolean;
 }
 
-export interface PolicyListResponse {
+export interface PolicyFilesResponse {
   object: "list";
   policy_dir: string;
-  data: PolicyMeta[];
+  data: PolicyFile[];
 }
 
 export interface RuleTrace {
@@ -312,8 +374,10 @@ export interface ReadyzResponse {
   status: string;
   policies: number;
   services: number;
-  audit_log: string;
   mtls: boolean;
+  /** Set up by `keyden init`, so `keyden ui` can sign in. */
+  local: boolean;
+  version: string;
 }
 
 export interface ConnectorItem {
@@ -419,6 +483,7 @@ export class KeydenClient {
       parsed = null;
     }
 
+    if (res.status === 401) window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
     if (!res.ok) {
       const errObj = (parsed as { error?: { code?: string; message?: string; request_id?: string } } | null)?.error;
       throw new ApiError(
@@ -435,8 +500,15 @@ export class KeydenClient {
     return this.request<StatsResponse>("/admin/v1/stats");
   }
 
-  listServices(): Promise<{ data: ServiceItem[] }> {
-    return this.request("/admin/v1/services");
+  /** End a console session. Other credentials are simply forgotten. */
+  async signOut(): Promise<void> {
+    if (this.session.secret.startsWith("kd_con_")) {
+      await this.request("/v1/console/session", { method: "DELETE" }).catch(() => undefined);
+    }
+  }
+
+  listServices(verify = false): Promise<{ data: ServiceItem[] }> {
+    return this.request(`/admin/v1/services${verify ? "?verify=true" : ""}`);
   }
 
   listSessions(params: {
@@ -494,16 +566,27 @@ export class KeydenClient {
     return this.request("/admin/v1/services/reload", { method: "POST" });
   }
 
-  createService(body: {
-    catalog_id?: string;
-    name?: string;
-    secret_ref: string;
-    upstream?: string;
-    header_name?: string;
-  }): Promise<{ service: ServiceItem | null; services: string[] }> {
+  createService(body: CreateServiceInput): Promise<CreateServiceResult> {
     return this.request("/admin/v1/services", {
       method: "POST",
       body: JSON.stringify(body),
+    });
+  }
+
+  removeService(
+    name: string,
+    deleteSecret: boolean,
+  ): Promise<{ secret_deleted: boolean; policy: "removed" | "kept" | "none"; policy_file: string }> {
+    return this.request(
+      `/admin/v1/services/${encodeURIComponent(name)}?delete_secret=${deleteSecret}`,
+      { method: "DELETE" },
+    );
+  }
+
+  setServiceSecret(name: string, value: string): Promise<{ secret_ref: string }> {
+    return this.request(`/admin/v1/services/${encodeURIComponent(name)}/secret`, {
+      method: "PUT",
+      body: JSON.stringify({ value }),
     });
   }
 
@@ -572,18 +655,20 @@ export class KeydenClient {
     return this.request("/admin/v1/audit/verify");
   }
 
-  listPolicies(): Promise<PolicyListResponse> {
-    return this.request("/admin/v1/policies");
+  listPolicyFiles(): Promise<PolicyFilesResponse> {
+    return this.request("/admin/v1/policies/files");
   }
 
-  reloadPolicies(): Promise<{ files_loaded: number; warnings: string[] }> {
-    return this.request("/admin/v1/policies/reload", { method: "POST" });
+  savePolicyFile(file: string, content: string): Promise<unknown> {
+    return this.request(`/admin/v1/policies/files/${encodeURIComponent(file)}`, {
+      method: "PUT",
+      body: JSON.stringify({ content }),
+    });
   }
 
-  lintPolicy(yaml: string): Promise<{ valid: boolean; errors: string[] }> {
-    return this.request("/admin/v1/policies/lint", {
-      method: "POST",
-      body: JSON.stringify({ yaml }),
+  deletePolicyFile(file: string): Promise<unknown> {
+    return this.request(`/admin/v1/policies/files/${encodeURIComponent(file)}`, {
+      method: "DELETE",
     });
   }
 

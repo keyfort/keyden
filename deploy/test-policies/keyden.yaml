@@ -5,11 +5,11 @@ policyVersion: 1
 name: integration-test
 
 rules:
-  - name: workload-static
+  - name: agent-static
     effect: allow
     when:
       principal:
-        type: workload
+        type: agent
     access:
       secrets: ["static/*"]
       operations: ["read", "list"]
@@ -18,24 +18,12 @@ rules:
       # port used for failure-injection tests.
       upstreams: ["fake-upstream:9000", "fake-upstream:1"]
 
-  - name: workload-vault-app
-    effect: allow
-    when:
-      principal:
-        type: workload
-    access:
-      secrets: ["vault/app/*", "vault/secret/data/app/*"]
-      operations: ["read", "list"]
-      delivery: ["inject"]
-
-  # Agents are second-class: reads allowed, but writes/rotation denied
-  # by default-deny (no matching rule).
-  - name: agent-read-only
+  - name: agent-vault-app
     effect: allow
     when:
       principal:
         type: agent
     access:
-      secrets: ["static/*", "vault/app/*"]
-      operations: ["read"]
+      secrets: ["vault/app/*", "vault/secret/data/app/*"]
+      operations: ["read", "list"]
       delivery: ["inject"]

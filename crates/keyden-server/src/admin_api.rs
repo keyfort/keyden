@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::approvals_api::{require_admin, AdminGrant};
-use crate::{api_error, ApiError, AppState, CallerAuth};
+use crate::authn::CallerAuth;
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 
 // ---------- Disabled principals ----------
 
@@ -411,7 +413,7 @@ pub async fn verify_audit(
             ev.principal_id = Some(ctx.principal.id.clone());
             ev.extra.insert("events".into(), n.to_string());
             admin_grant.annotate_audit(&mut ev);
-            crate::record_audit(&state, ev).await;
+            crate::audit::record_audit(&state, ev).await;
             Ok(Json(json!({
                 "object": "audit_verification",
                 "valid": true,
@@ -490,8 +492,8 @@ pub async fn list_policies(
 }
 
 /// POST /admin/v1/policies/reload — re-read the policy dir and swap
-/// in the result atomically. Lint findings are returned, not fatal —
-/// the same policy would load at boot.
+/// in the result atomically. A policy that fails lint is rejected and
+/// the running one stays, exactly as it would be refused at startup.
 pub async fn reload_policies(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
@@ -515,6 +517,17 @@ pub async fn reload_policies(
         )
     })?;
     let warnings = policy::lint(&loaded);
+    if !warnings.is_empty() {
+        return Err(api_error(
+            &ctx.request_id,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "POLICY_INVALID",
+            format!(
+                "reload rejected, the running policy is unchanged: {}",
+                warnings.join("; ")
+            ),
+        ));
+    }
     let count = loaded.len();
     *state.policies.write().unwrap() = loaded;
 
@@ -525,7 +538,7 @@ pub async fn reload_policies(
     ev.extra
         .insert("warnings".into(), warnings.len().to_string());
     admin_grant.annotate_audit(&mut ev);
-    crate::record_audit(&state, ev).await;
+    crate::audit::record_audit(&state, ev).await;
 
     Ok(Json(json!({
         "object": "policy_reload",
@@ -571,7 +584,7 @@ pub async fn lint_policy(
     ev.extra.insert("policy".into(), name.clone());
     ev.extra.insert("errors".into(), errors.len().to_string());
     admin_grant.annotate_audit(&mut ev);
-    crate::record_audit(&state, ev).await;
+    crate::audit::record_audit(&state, ev).await;
 
     Ok(Json(json!({
         "object": "policy_lint",
@@ -655,7 +668,7 @@ async fn set_disabled(
     ev.extra.insert("target_principal".into(), id.to_string());
     ev.extra.insert("changed".into(), changed.to_string());
     admin_grant.annotate_audit(&mut ev);
-    crate::record_audit(state, ev).await;
+    crate::audit::record_audit(state, ev).await;
     Ok(Json(json!({
         "object": "principal_status",
         "id": id,
@@ -870,7 +883,7 @@ pub async fn breakglass(
         .insert("second_approver".into(), body.second_approver.clone());
     ev.extra
         .insert("justification".into(), body.justification.clone());
-    crate::record_audit(&state, ev).await;
+    crate::audit::record_audit(&state, ev).await;
 
     crate::webhooks::emit(
         &state,
@@ -1132,7 +1145,7 @@ pub async fn revoke(
     }
 
     state.approval_notify.notify_waiters();
-    crate::record_audit(&state, ev).await;
+    crate::audit::record_audit(&state, ev).await;
     crate::webhooks::emit(
         &state,
         "access.denied",
@@ -1178,7 +1191,7 @@ pub async fn get_rbac(
         auth_method: caller_auth.method.as_str(),
         now_unix: keyden_core::audit::unix_now(),
     };
-    let effective = if admin_grant.auth_mode == "static_token" {
+    let effective = if matches!(admin_grant.auth_mode, "static_token" | "local_operator") {
         vec!["*"]
     } else {
         rbac.effective_permissions(&ctx.principal, auth_ctx)
@@ -1245,7 +1258,7 @@ pub async fn reload_rbac(
     ev.principal_id = Some(ctx.principal.id.clone());
     ev.extra.insert("bindings".into(), count.to_string());
     admin_grant.annotate_audit(&mut ev);
-    crate::record_audit(&state, ev).await;
+    crate::audit::record_audit(&state, ev).await;
 
     Ok(Json(json!({
         "object": "admin_rbac_reload",

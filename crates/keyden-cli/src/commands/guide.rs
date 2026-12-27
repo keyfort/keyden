@@ -1,0 +1,44 @@
+//! `keyden guide`: instructions for the agent itself.
+
+pub(crate) const GUIDE: &str = "\
+# Using Keyden
+
+You are running inside a Keyden session. You can call production APIs, but you
+do not hold their keys. Keyden adds the key on the way out and decides what each
+call may do.
+
+## Make a call
+
+- `KEYDEN_SERVICES` lists the services you may use, separated by commas.
+- `$KEYDEN_PROXY_URL/p/SERVICE` replaces the API's address. For example:
+
+  curl \"$KEYDEN_PROXY_URL/p/stripe/v1/customers\"
+
+- Many SDKs already point there through variables such as STRIPE_API_BASE and
+  OPENAI_BASE_URL. Calls to the API's own address do not go through Keyden and
+  fail, because there is no key.
+- Do not look for a key. A value of `keyden-managed` is a placeholder, and any
+  Authorization header you send is replaced.
+
+## Know what is allowed
+
+  keyden service list
+  keyden check stripe POST /v1/refunds --body '{\"amount\": 500}'
+
+`check` sends nothing. It exits 5 when the call would be denied.
+
+## When a call is refused
+
+- PERMISSION_DENIED: policy does not allow it. Tell the person what you needed
+  and why. Do not retry or look for another way around it.
+- APPROVAL_REQUIRED: a person has to approve this exact request. The call waits
+  up to two minutes for them, so do not time out sooner. If it still returns
+  this error, ask the person to run `keyden approvals`, then send the same
+  request again with the header `X-Keyden-Approval-Id` set to the approval_id in
+  the error. Changing anything in the request needs a new approval.
+";
+
+pub(crate) fn run() -> anyhow::Result<()> {
+    print!("{GUIDE}");
+    Ok(())
+}

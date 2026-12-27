@@ -7,10 +7,13 @@
 # Services:
 #   vault          — HashiCorp Vault dev server (in-memory, auto-unsealed)
 #   vault-init     — one-shot: enables KV v2, creates AppRole, seeds secrets
-#   keyden         — the broker under test (plaintext dev listener on
-#                    :18400; tests mint bearer tokens via /v1/token)
+#   keyden         — the broker under test, plain HTTP on :18400. Tests
+#                    use the operator and agent tokens below
 #   fake-upstream  — echo server proving /v1/proxy credential injection
 #                    and acting as an SSRF target that must be denied
+
+# Its own project, so it never touches other containers from this folder.
+name: keyden-test
 
 services:
   vault:
@@ -64,13 +67,13 @@ services:
     depends_on:
       vault-init: {condition: service_completed_successfully}
     environment:
-      KEYDEN_BIND: 0.0.0.0
-      KEYDEN_PORT: "8400"
-      KEYDEN_DEV_MODE: "1"
+      KEYDEN_ALLOW_PLAINTEXT: "1"
+      # Test values. Never reuse them.
+      KEYDEN_OPERATOR_TOKEN: kd_op_integration-test-operator-0000000000
+      KEYDEN_AGENT_TOKEN: kd_agent_integration-test-agent-0000000000
       KEYDEN_ALLOW_PRIVATE_EGRESS: "1"
       KEYDEN_ADMIN_TOKEN: test-admin-token
       KEYDEN_POLICY_DIR: /policies
-      KEYDEN_AUDIT_LOG: /var/lib/keyden/audit.jsonl
       KEYDEN_VAULT_ADDR: http://vault:8200
       KEYDEN_STATIC_API_KEY: static-dev-value
       KEYDEN_AUDIT_EXPORT: "stdout,file:/var/lib/keyden/audit-export.jsonl"
@@ -78,7 +81,7 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     # Read the AppRole secret_id vault-init wrote, then exec the broker.
     command:
-      - export KEYDEN_VAULT_ROLE_ID=$$(cat /shared/approle-role-id) KEYDEN_VAULT_SECRET_ID=$$(cat /shared/approle-secret-id) && exec keyden-server
+      - export KEYDEN_VAULT_ROLE_ID=$$(cat /shared/approle-role-id) KEYDEN_VAULT_SECRET_ID=$$(cat /shared/approle-secret-id) && exec docker-entrypoint.sh
     ports: ["18400:8400"]
     volumes:
       - ../deploy/test-policies:/policies:ro

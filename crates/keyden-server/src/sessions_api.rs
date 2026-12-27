@@ -4,7 +4,9 @@
 //! Session tokens cannot create sessions, inject secrets, or reach admin.
 //! They may describe themselves, list their services, and end themselves.
 
-use crate::{api_error, ApiError, AppState, CallerAuth};
+use crate::authn::CallerAuth;
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
@@ -215,7 +217,7 @@ fn map_session_error(request_id: &str, err: SessionError) -> ApiError {
 }
 
 fn reject_session_caller(request_id: &str, caller: CallerAuth) -> Result<(), ApiError> {
-    if caller.method == crate::AuthMethod::Session {
+    if caller.method == crate::authn::AuthMethod::Session {
         return Err(api_error(
             request_id,
             StatusCode::FORBIDDEN,
@@ -333,7 +335,7 @@ async fn audit_session(
     for (key, value) in extra {
         ev.extra.insert((*key).into(), value.clone());
     }
-    crate::record_audit(state, ev).await;
+    crate::audit::record_audit(state, ev).await;
 }
 
 fn apply_patch(
@@ -387,8 +389,8 @@ pub async fn create_session(
     Json(body): Json<CreateSessionRequest>,
 ) -> Result<Response, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
-    let idem_key = crate::require_idempotency_key(&headers, &ctx.request_id)?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
+    let idem_key = crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
     // Token is shown once and is secret material, so the create response
     // is never cached. Reserve the key before minting so two concurrent
     // creates cannot both succeed.
@@ -525,7 +527,7 @@ pub async fn list_own_sessions(
     Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     Ok(Json(list_sessions_json(
         &state,
         &ctx.request_id,
@@ -542,7 +544,7 @@ pub async fn get_own_session(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     let session = require_own_session(&state, &ctx.request_id, &ctx.principal.id, &id)?;
     Ok(Json(session_json(&session)))
 }
@@ -652,7 +654,7 @@ pub async fn end_session(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     require_own_session(&state, &ctx.request_id, &ctx.principal.id, &id)?;
     let ended = state
         .sessions
@@ -683,7 +685,7 @@ pub async fn patch_own_session(
     Json(body): Json<PatchSessionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     require_own_session(&state, &ctx.request_id, &ctx.principal.id, &id)?;
     let session = apply_patch(&state, &ctx.request_id, &id, &body)?;
     audit_session(
@@ -706,7 +708,7 @@ async fn own_pause_resume(
     pause: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     require_own_session(&state, &ctx.request_id, &ctx.principal.id, &id)?;
     let session = {
         let mut store = state.sessions.lock().unwrap();
@@ -761,7 +763,7 @@ pub async fn remove_own_service(
     Path((id, service)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
-    crate::ensure_principal_active(&state, &ctx, None).await?;
+    crate::access::ensure_principal_active(&state, &ctx, None).await?;
     require_own_session(&state, &ctx.request_id, &ctx.principal.id, &id)?;
     let session = state
         .sessions

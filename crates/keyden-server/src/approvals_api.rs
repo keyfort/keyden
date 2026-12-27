@@ -16,7 +16,8 @@
 //! lands. The *approver identity* is always the authenticated
 //! principal (mTLS cert or verified JWT), never a request field.
 
-use crate::{api_error, ApiError, AppState};
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -65,7 +66,7 @@ pub(crate) async fn check_approval_limit(
             event
                 .extra
                 .insert("scope".into(), "approvals_per_day".into());
-            crate::record_audit(state, event).await;
+            crate::audit::record_audit(state, event).await;
             Err(api_error(
                 &ctx.request_id,
                 StatusCode::TOO_MANY_REQUESTS,
@@ -110,6 +111,11 @@ fn approval_json(a: &Approval, viewer: &Principal) -> serde_json::Value {
     }
     if let Some(bound) = &a.bound_request {
         v["bound_request"] = serde_json::json!(bound);
+        if a.effective_status(unix_now()) != ApprovalStatus::Pending {
+            v["bound_request"]
+                .as_object_mut()
+                .map(|bound| bound.remove("body"));
+        }
     }
     if a.max_uses > 0 {
         v["max_uses"] = serde_json::json!(a.max_uses);
@@ -143,7 +149,7 @@ pub async fn request_approval(
     headers: HeaderMap,
     Json(body): Json<ApprovalRequest>,
 ) -> Result<Response, ApiError> {
-    crate::require_idempotency_key(&headers, &ctx.request_id)?;
+    crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
 
     let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
         api_error(
@@ -321,7 +327,7 @@ pub async fn request_approval(
     event
         .extra
         .insert("secret_ref".into(), secret_ref.as_full_with_version());
-    crate::record_audit(&state, event).await;
+    crate::audit::record_audit(&state, event).await;
 
     crate::webhooks::emit(
         &state,
@@ -402,7 +408,7 @@ pub async fn use_approval(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::require_idempotency_key(&headers, &ctx.request_id)?;
+    crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
     let mut store = state.approvals.lock().await;
     store
         .expire_if_needed(&id)
@@ -490,14 +496,18 @@ impl AdminGrant {
 pub(crate) async fn require_admin(
     state: &AppState,
     ctx: &RequestContext,
-    caller_auth: crate::CallerAuth,
+    caller_auth: crate::authn::CallerAuth,
     headers: &HeaderMap,
     permission: keyden_core::rbac::AdminPermission,
 ) -> Result<AdminGrant, ApiError> {
     let rbac_configured = !state.admin_rbac.read().unwrap().is_empty();
     let static_token = state.config.admin_token.as_deref();
 
-    if !rbac_configured && static_token.is_none() {
+    // A local operator holds every permission: this is their own broker.
+    // An explicit but wrong X-Admin-Token is still rejected below.
+    let local_operator = caller_auth.method == crate::authn::AuthMethod::LocalOperator;
+
+    if !rbac_configured && static_token.is_none() && !local_operator {
         return Err(api_error(
             &ctx.request_id,
             StatusCode::FORBIDDEN,
@@ -528,6 +538,13 @@ pub(crate) async fn require_admin(
         }
     }
 
+    if local_operator {
+        return Ok(AdminGrant {
+            auth_mode: "local_operator",
+            binding: None,
+        });
+    }
+
     if !rbac_configured {
         return Err(api_error(
             &ctx.request_id,
@@ -537,7 +554,7 @@ pub(crate) async fn require_admin(
         ));
     }
 
-    if caller_auth.method == crate::AuthMethod::DevFallback {
+    if caller_auth.method == crate::authn::AuthMethod::DevFallback {
         return Err(api_error(
             &ctx.request_id,
             StatusCode::UNAUTHORIZED,
@@ -568,7 +585,7 @@ pub(crate) async fn require_admin(
             .insert("auth_method".into(), caller_auth.method.as_str().into());
         ev.extra
             .insert("reason".into(), "principal_disabled".into());
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         return Err(api_error(
             &ctx.request_id,
             StatusCode::FORBIDDEN,
@@ -611,7 +628,7 @@ pub(crate) async fn require_admin(
             if let Some(ref b) = denied_by {
                 ev.extra.insert("rbac_binding".into(), b.clone());
             }
-            crate::record_audit(state, ev).await;
+            crate::audit::record_audit(state, ev).await;
             Err(api_error(
                 &ctx.request_id,
                 StatusCode::FORBIDDEN,
@@ -626,7 +643,7 @@ pub(crate) async fn require_admin(
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -682,7 +699,7 @@ pub async fn list_my_approvals(
 pub async fn admin_list_approvals(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -725,7 +742,7 @@ pub struct DecisionBody {
 pub async fn admin_decision(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::CallerAuth>,
+    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<DecisionBody>,
@@ -836,7 +853,7 @@ pub(crate) async fn decide_approval(
     event.principal_id = Some(ctx.principal.id.clone());
     event.extra.insert("approval_id".into(), id.clone());
     event.extra.insert("decision".into(), decision.to_string());
-    crate::record_audit(state, event).await;
+    crate::audit::record_audit(state, event).await;
 
     if !approve {
         let latency_ms = unix_now().saturating_sub(created_at).saturating_mul(1000);
@@ -878,7 +895,7 @@ pub(crate) async fn decide_approval(
         ev.extra.insert("approval_id".into(), id.clone());
         ev.extra.insert("secret_ref".into(), secret_ref.clone());
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         tracing::info!(approval = %id, "approval grant issued");
     } else if quorum_reached && is_bound {
         store.save().map_err(store_err(&ctx.request_id))?;
@@ -892,7 +909,7 @@ pub(crate) async fn decide_approval(
             ev.extra.insert("request_hash".into(), h.clone());
         }
         ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         tracing::info!(approval = %id, "bound single-use approval granted");
     } else {
         store.save().map_err(store_err(&ctx.request_id))?;
@@ -903,7 +920,12 @@ pub(crate) async fn decide_approval(
         // Requester-view JSON carries grant_token once minted (API.md §4:
         // the decided event includes it so the requester learns without
         // polling — the webhook endpoint is admin-registered/trusted).
-        let requester_view = approval_json(approval, &approval.requester);
+        // Webhook payload. Bodies stay on this machine, so a decision that
+        // leaves the approval pending must not carry one.
+        let mut requester_view = approval_json(approval, &approval.requester);
+        if let Some(bound) = requester_view["bound_request"].as_object_mut() {
+            bound.remove("body");
+        }
         let mut out = approval_json(approval, &ctx.principal);
         // Admin sees the token too — they minted the decision.
         out["grant_token"] = serde_json::json!(approval.grant_token);
@@ -942,5 +964,5 @@ async fn audit_decision_denied(
     event
         .extra
         .insert("secret_ref".into(), secret_ref.as_full_with_version());
-    crate::record_audit(state, event).await;
+    crate::audit::record_audit(state, event).await;
 }

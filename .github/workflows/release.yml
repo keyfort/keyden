@@ -62,8 +62,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p keyden-cli --target ${{ matrix.target }}
-          cargo build --release --locked -p keyden-server --features aws-sm,hashicorp-vault \
+          cargo build --release --locked -p keyden-cli -p keyden-server \
             --target ${{ matrix.target }}
 
       - name: Package
@@ -78,7 +77,7 @@ jobs:
           mkdir -p "$PKG"
           cp "target/${{ matrix.target }}/release/keyden" \
              "target/${{ matrix.target }}/release/keyden-server" "$PKG/"
-          cp README.md LICENSE "$PKG/" 2>/dev/null || true
+          cp README.md LICENSE "$PKG/"
           tar -czf "$PKG.tar.gz" "$PKG"
           echo "PKG_NAME=$PKG.tar.gz" >> "$GITHUB_ENV"
 
@@ -116,10 +115,16 @@ jobs:
         run: |
           cargo cyclonedx \
             --manifest-path crates/keyden-server/Cargo.toml \
-            --features aws-sm,hashicorp-vault \
             --format json \
             --override-filename keyden-sbom
           cp crates/keyden-server/keyden-sbom.cdx.json dist/keyden-sbom.cdx.json
+
+      - name: Checksums (install.sh checks these)
+        working-directory: dist
+        run: |
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

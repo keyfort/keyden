@@ -15,6 +15,10 @@ vulnerability publicly until it is fixed. Expect an acknowledgment within
 - Policy engine bypass (access granted that should be denied)
 - Authentication bypass on any endpoint
 - Audit log tampering or chain verification bypass
+- An agent session acting outside its services, or approving its own request
+
+A local agent that runs as your own user can read `~/.keyden`. That is a
+known limit, described in [the threat model](docs/THREAT-MODEL.md).
 
 ## Supported versions
 

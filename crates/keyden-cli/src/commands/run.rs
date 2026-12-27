@@ -3,8 +3,12 @@
 //! Starts a broker session, holds the session token in a localhost
 //! reverse proxy, and gives the child only placeholder credentials plus
 //! `/p/{service}` base URLs. The starter token never enters the child.
+//!
+//! This keeps keys away from the command. It does not sandbox it: a
+//! command running as the same user can still read that user's files.
 
-use crate::{require_url, BrokerClient};
+use crate::client::{BrokerClient, PROXY_ENV};
+use crate::output::{error, exit, note};
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -41,7 +45,7 @@ struct ProxyState {
 }
 
 /// True when an inherited env var is a credential the child must not see.
-fn is_credential_env(name: &str) -> bool {
+pub(crate) fn is_credential_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     if upper.starts_with("KEYDEN_") {
         return true;
@@ -108,7 +112,21 @@ pub(crate) fn child_env(
             }
         }
     }
+    // For agents: one address for every service, and their names. Only
+    // set here, so its presence marks an agent session.
+    env.insert(PROXY_ENV.to_string(), local_base.to_string());
+    let names: Vec<&str> = run_plan.iter().filter_map(|s| s["name"].as_str()).collect();
+    env.insert("KEYDEN_SERVICES".to_string(), names.join(","));
     env
+}
+
+/// Paths the session token may use, besides service calls: describe the
+/// session and dry-run a call. Ending the session stays with `run`.
+fn is_forwarded(method: &Method, path: &str) -> bool {
+    path.starts_with("p/")
+        || path.starts_with("r/")
+        || (method == Method::GET && matches!(path, "v1/sessions/me" | "v1/sessions/me/services"))
+        || (method == Method::POST && path == "v1/check")
 }
 
 fn random_nonce() -> String {
@@ -129,8 +147,12 @@ async fn proxy_handler(
     let Some(rest) = uri.path().strip_prefix(&prefix) else {
         return (StatusCode::NOT_FOUND, "unknown run proxy path").into_response();
     };
-    if !rest.starts_with("p/") && !rest.starts_with("r/") {
-        return (StatusCode::FORBIDDEN, "run proxy forwards /p and /r only").into_response();
+    if !is_forwarded(&method, rest) {
+        return (
+            StatusCode::FORBIDDEN,
+            "an agent session can only call its services",
+        )
+            .into_response();
     }
     let mut url = format!("{}/{}", state.broker.trim_end_matches('/'), rest);
     if let Some(q) = uri.query() {
@@ -190,7 +212,10 @@ async fn start_proxy(
         session_token,
         nonce,
         http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            // The broker holds a call for up to two minutes while someone
+            // decides, and a model may stream for much longer, so only
+            // silence counts as a timeout.
+            .read_timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
     });
@@ -208,61 +233,179 @@ async fn start_proxy(
     Ok((addr, tx))
 }
 
-pub(crate) async fn cmd_run_secretless(
+pub(crate) async fn run(
     url: Option<&str>,
     services: Vec<String>,
     ttl: Option<String>,
     label: Option<String>,
     workdir: Option<PathBuf>,
     command: Vec<String>,
-) -> anyhow::Result<()> {
-    let base = require_url(url)?;
-    let client = BrokerClient::new(base)?;
-    let mut body = serde_json::json!({ "services": services });
+) -> anyhow::Result<i32> {
+    let client = BrokerClient::caller(url)?;
+    let label = label.or_else(|| program_name(&command[0]));
+    let mut body = serde_json::json!({ "services": services, "label": label });
     if let Some(ttl) = ttl {
         body["ttl"] = serde_json::Value::String(ttl);
     }
-    if let Some(label) = label {
-        body["label"] = serde_json::Value::String(label);
+    let created = client.post("/v1/sessions", body).await.map_err(|e| {
+        if e.to_string().contains("no /p services") {
+            error(
+                exit::ERROR,
+                "there are no services for this command to use yet",
+                "add one with `keyden service add stripe`",
+            )
+        } else {
+            e
+        }
+    })?;
+    let field = |k: &str| {
+        created[k]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("session response is missing {k}"))
+    };
+    let session_id = field("id")?.to_string();
+    let session_token = SecretValue::new_str(field("token")?);
+    let run_plan = created["run_plan"].as_array().cloned().unwrap_or_default();
+
+    let result = supervise(&client, session_token, &run_plan, workdir, &command).await;
+    // Whatever happened above, the session must not outlive the command.
+    if let Err(e) = client.delete(&format!("/v1/sessions/{session_id}")).await {
+        note(format!(
+            "could not end session {session_id}: {e}. It expires on its own"
+        ));
     }
-    let created = client.post("/v1/sessions", body).await?;
-    let session_id = created
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("session response missing id"))?
-        .to_string();
-    let session_token = SecretValue::new_str(
-        created
-            .get("token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("session response missing token"))?,
-    );
-    let run_plan = created
-        .get("run_plan")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    result
+}
 
+fn program_name(command: &str) -> Option<String> {
+    let name = std::path::Path::new(command).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// Run the command behind the session proxy and return its exit status.
+async fn supervise(
+    client: &BrokerClient,
+    session_token: SecretValue,
+    run_plan: &[serde_json::Value],
+    workdir: Option<PathBuf>,
+    command: &[String],
+) -> anyhow::Result<i32> {
+    // Before the child exists, so no signal can arrive unhandled.
+    let mut signals = Signals::new()?;
     let nonce = random_nonce();
-    let (addr, shutdown) = start_proxy(base.to_string(), session_token, nonce.clone()).await?;
+    let (addr, shutdown) =
+        start_proxy(client.base().to_string(), session_token, nonce.clone()).await?;
     let local_base = format!("http://{addr}/r/{nonce}");
-    eprintln!("keyden: session {session_id} via {local_base}/p/… (ends when the command exits)");
+    let names: Vec<&str> = run_plan.iter().filter_map(|s| s["name"].as_str()).collect();
+    if !crate::output::json_mode() {
+        note(format!(
+            "agent session for {}; it ends when the command exits",
+            names.join(", ")
+        ));
+    }
 
-    let env = child_env(std::env::vars(), &local_base, &run_plan);
     let mut proc = tokio::process::Command::new(&command[0]);
-    proc.args(&command[1..]);
-    proc.env_clear();
-    proc.envs(&env);
+    proc.args(&command[1..])
+        .env_clear()
+        .envs(child_env(std::env::vars(), &local_base, run_plan));
     if let Some(wd) = workdir {
         proc.current_dir(wd);
     }
-    let status = proc.status().await;
+    let mut child = proc.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            error(127, format!("command not found: {}", command[0]), None)
+        }
+        _ => anyhow::anyhow!("cannot run {}: {e}", command[0]),
+    })?;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            signal = signals.next() => {
+                if let Some(pid) = child.id() {
+                    signal.forward(pid);
+                }
+            }
+        }
+    };
     let _ = shutdown.send(());
-    if let Err(e) = client.delete(&format!("/v1/sessions/{session_id}")).await {
-        eprintln!("keyden: warning: could not end session {session_id}: {e}");
+    Ok(exit_code(status))
+}
+
+/// A shell reports a command ended by a signal as 128 + the signal.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
     }
-    let status = status?;
-    std::process::exit(status.code().unwrap_or(1));
+    status.code().unwrap_or(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Received {
+    /// The terminal already sent Ctrl-C to the child too, so forwarding
+    /// it would interrupt the child twice.
+    Interrupt,
+    #[cfg(unix)]
+    Other(nix::sys::signal::Signal),
+}
+
+impl Received {
+    fn forward(self, pid: u32) {
+        match self {
+            Self::Interrupt => {}
+            #[cfg(unix)]
+            Self::Other(signal) => {
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+}
+
+/// Signals that would otherwise end this process before the session.
+struct Signals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    #[cfg(unix)]
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn next(&mut self) -> Received {
+        use nix::sys::signal::Signal;
+        tokio::select! {
+            _ = self.interrupt.recv() => Received::Interrupt,
+            _ = self.terminate.recv() => Received::Other(Signal::SIGTERM),
+            _ = self.hangup.recv() => Received::Other(Signal::SIGHUP),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(not(unix))]
+    async fn next(&mut self) -> Received {
+        let _ = tokio::signal::ctrl_c().await;
+        Received::Interrupt
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +444,8 @@ mod tests {
         assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
         assert!(!env.contains_key("KEYDEN_TOKEN"));
         assert!(!env.contains_key("KEYDEN_ADMIN_TOKEN"));
+        assert_eq!(env["KEYDEN_PROXY_URL"], "http://127.0.0.1:9/r/nonce");
+        assert_eq!(env["KEYDEN_SERVICES"], "stripe,openai");
         assert_eq!(
             env.get("STRIPE_SECRET_KEY").map(String::as_str),
             Some("keyden-managed")
@@ -383,5 +528,25 @@ mod tests {
         assert_eq!(inject.status(), 403);
 
         let _ = shutdown.send(());
+    }
+
+    #[test]
+    fn sessions_reach_services_and_nothing_else() {
+        let ok = |m: Method, p| is_forwarded(&m, p);
+        assert!(ok(Method::POST, "p/stripe/v1/refunds"));
+        assert!(ok(Method::POST, "v1/check"));
+        assert!(ok(Method::GET, "v1/sessions/me/services"));
+        assert!(!ok(Method::DELETE, "v1/sessions/me"));
+        assert!(!ok(Method::GET, "admin/v1/stats"));
+        assert!(!ok(Method::POST, "v1/inject"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_become_shell_style_exit_codes() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw;
+        assert_eq!(exit_code(status(15)), 143);
+        assert_eq!(exit_code(status(7 << 8)), 7);
     }
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, ChevronRight, Link2, Plus } from "lucide-react";
 import {
   hasPermission,
+  type CreateServiceResult,
   type KeydenClient,
   type OAuthConnectionItem,
   type OAuthProviderItem,
@@ -25,7 +26,7 @@ import {
   oauthStatusTone,
 } from "../../lib/oauthConnect";
 import { AddServiceDialog } from "./AddServiceDialog";
-import { IntegrationSheet } from "./IntegrationSheet";
+import { IntegrationSheet, KeyBadge } from "./IntegrationSheet";
 
 interface AppsPanelProps {
   client: KeydenClient;
@@ -76,7 +77,8 @@ export function AppsPanel({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
+  const [removeTarget, setRemoveTarget] = useState<ServiceItem | null>(null);
+  const [deleteKey, setDeleteKey] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<OAuthConnectionItem | null>(null);
 
@@ -87,7 +89,7 @@ export function AppsPanel({
     setError(null);
     try {
       const [svc, connections, providerList, connectors] = await Promise.all([
-        client.listServices(),
+        client.listServices(true),
         client.listOAuthConnections(),
         client.listOAuthProviders(),
         client.listConnectors(),
@@ -206,43 +208,62 @@ export function AppsPanel({
     }
   }
 
-  async function handleAdd(input: {
-    catalog?: IntegrationCatalogEntry;
-    name: string;
-    secretRef: string;
-    upstream?: string;
-    headerName?: string;
-  }) {
-    setAdding(true);
-    onBanner(null);
-    try {
-      const created = await client.createService({
-        catalog_id: input.catalog?.id,
-        name: input.catalog ? undefined : input.name,
-        secret_ref: input.secretRef,
-        upstream: input.upstream,
-        header_name: input.headerName,
-      });
-      const serviceName = created.service?.name ?? input.catalog?.id ?? input.name;
-      onAddOpenChange(false);
+  async function handleAdded(result: CreateServiceResult, oauth: boolean) {
+    const name = result.service?.name;
+    onAddOpenChange(false);
+    await Promise.all([load(), onStatsChanged()]);
+    if (!name) return;
+    if (oauth) {
+      setSelected(name);
       const providerList = await client.listOAuthProviders();
-      await Promise.all([load(), onStatsChanged()]);
-      setSelected(serviceName);
-      const provider = providerList.data.find((item) => item.name === input.catalog?.id);
-      const canConnect =
-        input.catalog?.auth === "oauth" && Boolean(provider?.client_configured);
-      if (canConnect) {
-        await handleConnect(serviceName);
-      } else {
-        onBanner({ tone: "allow", text: `${serviceName} added.` });
-      }
+      const provider = providerList.data.find((p) => p.name === result.service?.oauth_provider);
+      if (provider?.client_configured) await handleConnect(name);
+      return;
+    }
+    onBanner(
+      result.secret === "missing"
+        ? { tone: "deny", text: `${name} was added, but nothing is stored at ${result.service?.secret_ref}.` }
+        : { tone: "allow", text: `${name} is ready. Start an agent with: keyden run -- claude` },
+    );
+  }
+
+  async function handleSetKey(value: string): Promise<boolean> {
+    if (!selected) return false;
+    setBusy(selected);
+    try {
+      await client.setServiceSecret(selected, value);
+      await load();
+      onBanner({ tone: "allow", text: `Replaced the ${selected} key.` });
+      return true;
     } catch (err) {
-      onBanner({
-        tone: "deny",
-        text: err instanceof Error ? err.message : "Failed to add service",
-      });
+      onBanner({ tone: "deny", text: err instanceof Error ? err.message : "Could not store the key" });
+      return false;
     } finally {
-      setAdding(false);
+      setBusy(null);
+    }
+  }
+
+  async function handleRemove() {
+    if (!removeTarget) return;
+    const name = removeTarget.name;
+    setBusy(name);
+    try {
+      const res = await client.removeService(name, deleteKey);
+      setRemoveTarget(null);
+      setSelected(null);
+      await Promise.all([load(), onStatsChanged()]);
+      onBanner({
+        tone: "allow",
+        text:
+          res.policy === "kept"
+            ? `Removed ${name}. Kept ${res.policy_file} because it was edited.`
+            : `Removed ${name}.`,
+      });
+    } catch (err) {
+      onBanner({ tone: "deny", text: err instanceof Error ? err.message : "Could not remove the service" });
+      setRemoveTarget(null);
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -253,7 +274,7 @@ export function AppsPanel({
           <div>
             <h2 className="card-title">Services</h2>
             <p className="card-desc">
-              Open a service to connect, reconnect, or inspect how Keyden injects the credential.
+              APIs your agents can call. Open one to change its key or remove it.
             </p>
           </div>
         </div>
@@ -276,7 +297,7 @@ export function AppsPanel({
         )}
 
         {loading ? (
-          <TableSkeleton columns={5} label="Loading services" />
+          <TableSkeleton columns={4} label="Loading services" />
         ) : visible.length === 0 ? (
           <EmptyState
             icon={<Link2 size={18} />}
@@ -284,7 +305,7 @@ export function AppsPanel({
             description={
               query
                 ? "Try a different search."
-                : "Add a connected app or API key. Agents call the mount; Keyden injects the credential."
+                : "Add an API and paste its key. Agents can then use it without seeing the key."
             }
             action={
               !query && canWriteServices ? (
@@ -304,9 +325,8 @@ export function AppsPanel({
               <thead>
                 <tr>
                   <th>Service</th>
-                  <th className="hidden md:table-cell">Account</th>
-                  <th className="hidden lg:table-cell">Mount</th>
-                  <th>Status</th>
+                  <th>Calls</th>
+                  <th>Key</th>
                   <th className="text-right">
                     <span className="sr-only">Open</span>
                   </th>
@@ -336,8 +356,8 @@ export function AppsPanel({
                           <span className="app-icon app-icon-sm" aria-hidden="true">
                             <ProviderIcon id={card.catalog.id} name={card.catalog.name} size={16} />
                           </span>
-                          <span className="min-w-0">
-                            <span className="block truncate">{card.catalog.name}</span>
+                          <span>
+                            <span style={{ display: "block" }}>{card.catalog.name}</span>
                             <span className="cell-secondary mono">
                               {card.service.name} ·{" "}
                               {isOauth ? "OAuth" : card.service.credential_type}
@@ -345,17 +365,14 @@ export function AppsPanel({
                           </span>
                         </div>
                       </td>
-                      <td className="hidden md:table-cell mono">
-                        {card.oauth?.account ?? "—"}
-                      </td>
-                      <td className="hidden lg:table-cell mono">{card.service.mount}</td>
+                      <td className="mono">{card.service.upstream}</td>
                       <td>
                         {isOauth ? (
                           <Badge tone={oauthStatusTone(status)}>
                             {oauthStatusLabel(status)}
                           </Badge>
                         ) : (
-                          <Badge tone="allow">Configured</Badge>
+                          <KeyBadge service={card.service} />
                         )}
                       </td>
                       <td className="text-right">
@@ -376,8 +393,8 @@ export function AppsPanel({
         services={services}
         providers={providers}
         backends={backends}
-        busy={adding}
-        onAdd={handleAdd}
+        client={client}
+        onAdded={(result, oauth) => void handleAdded(result, oauth)}
       />
 
       <IntegrationSheet
@@ -394,7 +411,32 @@ export function AppsPanel({
         onConnect={() => selectedCard && void handleConnect(selectedCard.service.name)}
         onRefresh={() => selectedCard && void handleRefresh(selectedCard.service.name)}
         onDisconnect={() => selectedCard?.oauth && setDisconnectTarget(selectedCard.oauth)}
+        onSetKey={handleSetKey}
+        onRemove={() => {
+          setDeleteKey(false);
+          setRemoveTarget(selectedCard?.service ?? null);
+        }}
       />
+
+      <ConfirmDialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+        title={removeTarget ? `Remove ${removeTarget.name}?` : ""}
+        description="Agents can no longer call it. Its starter policy is removed too, unless you edited it."
+        confirmLabel="Remove"
+        confirmTone="danger"
+        busy={busy !== null}
+        onConfirm={() => void handleRemove()}
+      >
+        <label className="check-row">
+          <input type="checkbox" checked={deleteKey} onChange={(e) => setDeleteKey(e.target.checked)} />
+          <span>
+            Also permanently delete the key at <span className="mono">{removeTarget?.secret_ref}</span>
+          </span>
+        </label>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={disconnectTarget !== null}

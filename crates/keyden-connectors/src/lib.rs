@@ -76,6 +76,8 @@ pub trait Connector: Send + Sync {
 
 #[cfg(feature = "aws-sm")]
 pub mod aws_sm;
+#[cfg(feature = "keychain")]
+pub mod keychain;
 #[cfg(feature = "hashicorp-vault")]
 pub mod vault;
 

@@ -7,7 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+- The broker rejects callers without a credential, on loopback too. The
+  anonymous development identity needs `KEYDEN_DEV_MODE=1` and only works
+  on loopback
+- The broker refuses to listen beyond loopback without TLS (or an explicit
+  `KEYDEN_ALLOW_PLAINTEXT=1`) and a persistent signing key
+- `keyden approvals` shows the queue of pending requests by default.
+  `--mine` shows your own; `--queue` is gone
+- `keyden approve` and `keyden deny` ask for confirmation. Pass `--yes` in
+  scripts
+- `keyden policy lint` and `policy test` take the directory as an argument
+  instead of the global `--policy-dir`
+- `keyden get` always asks the broker; the offline `static/` fallback is gone
+- `keyden receipt verify --json` is now the global `--json`
+- `POST /admin/v1/policies/reload` rejects a policy that fails lint and
+  keeps the running one. It used to activate it
+- Client certificates are verified when presented and no longer required to
+  connect, so probes, browsers, and provider callbacks work over TLS. Every
+  call is still authenticated (ADR-0008)
+- `examples/policies` replaces the top-level `policies` directory
+
 ### Added
+- A local install that needs no configuration: `keyden start` creates
+  `~/.keyden` and runs the broker. `stop`, `status`, `logs`, `init`, `ui`,
+  and `doctor` go with it
+- Separate operator and agent credentials, so one person can approve what
+  their agent asks for and an agent cannot approve itself
+- `keyden service add|list|remove|set-key`, with a starter policy: reads
+  allowed, writes approved one by one, deletes refused
+- OS keychain backend (`keychain/`) for macOS and Linux
+- Approvers see the request's query and body in the CLI and the console. The
+  body is deleted once the request is decided or expires, and never enters
+  the audit log, receipts, webhooks, or Slack
+- `keyden approvals --watch`, short ids, `keyden guide` for agents, shell
+  completions, `--json` everywhere, and stable exit codes
+- Agents get `KEYDEN_PROXY_URL` and `KEYDEN_SERVICES`, and every service has a
+  base URL variable
+- Console: one-time sign-in from `keyden ui`, first-run steps, adding a
+  service with its key, replacing keys, removing services, editing policies,
+  and a narrow-window layout
+- Admin API: service catalog, removal, and keys; policy files
+- `scripts/demo.sh`, a checksum-verified installer with tests, a `Makefile`,
+  and both run in CI on Linux and macOS
+
+### Fixed
+- `keyden run` ends its session on Ctrl-C, SIGTERM, and hangup, and exits
+  with the command's status
+- Custom API-key services sent `Bearer` in front of the key for every header.
+  Only `Authorization` gets it now
+- Stopping the broker no longer waits for requests that are held for approval
+- Requests held for approval wait two minutes by default instead of 30 seconds
+- `keyden … | head` no longer prints a panic
+
+### Changed
+- The broker's entry point and gateway are split into focused modules
+- A build from source includes the AWS, Vault, and keychain backends
+
+### Added earlier in this cycle
 - Credential injection types (RFC-0004): services can attach secrets as
   `cookie`, multi-header `headers`, and per-service `extra_headers`
   static headers alongside the credential; hop-by-hop and

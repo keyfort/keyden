@@ -313,7 +313,7 @@ export function SessionsPage({ client, rbac, onStatsChanged }: SessionsPageProps
         <div>
           <h1 className="page-title">Sessions</h1>
           <p className="page-subtitle">
-            Short-lived grants for secretless agent runs. Pause, narrow, or end a session without
+            Agents started with keyden run. Pause, narrow, or end a session without
             handing the agent a key.
           </p>
         </div>

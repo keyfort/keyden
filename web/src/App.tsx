@@ -16,6 +16,8 @@ import {
   clearSession,
   KeydenClient,
   loadSession,
+  redeemCode,
+  SIGNED_OUT_EVENT,
   saveSession,
   type AdminSession,
   type AuditEvent,
@@ -74,7 +76,7 @@ const NAV_GROUPS: NavGroup[] = [
     label: "Access",
     items: [
       { id: "agents", label: "Agents & RBAC", icon: ShieldAlert },
-      { id: "integrations", label: "Integrations", icon: Blocks },
+      { id: "integrations", label: "Services", icon: Blocks },
     ],
   },
 ];
@@ -86,6 +88,7 @@ export function App() {
   const [auditDsl, setAuditDsl] = useState("");
   const [accessTab, setAccessTab] = useState<AccessTab>("agents");
   const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>("apps");
+  const [addService, setAddService] = useState(false);
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [readyz, setReadyz] = useState<ReadyzResponse | null>(null);
   const [services, setServices] = useState<ServiceItem[]>([]);
@@ -94,6 +97,39 @@ export function App() {
   const [rbac, setRbac] = useState<RbacResponse | null>(null);
   const [lastSynced, setLastSynced] = useState<string | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(() => window.location.hash.startsWith("#code="));
+
+  // `keyden ui` opens /ui/#code=…. The code works once, so take it out of
+  // the address bar and the history before using it.
+  useEffect(() => {
+    const code = window.location.hash.match(/^#code=(.+)$/)?.[1];
+    if (!code) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    redeemCode(code)
+      .then((s) => {
+        saveSession(s);
+        setSession(s);
+      })
+      .catch((err) => {
+        clearSession();
+        setSession(null);
+        setSignInError(err instanceof Error ? err.message : "Sign-in failed");
+      })
+      .finally(() => setSigningIn(false));
+  }, []);
+
+  useEffect(() => {
+    const onSignedOut = () => {
+      if (!loadSession()) return;
+      clearSession();
+      setSession(null);
+      setStats(null);
+      setSignInError("Your session ended, or the broker restarted. Sign in again.");
+    };
+    window.addEventListener(SIGNED_OUT_EVENT, onSignedOut);
+    return () => window.removeEventListener(SIGNED_OUT_EVENT, onSignedOut);
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -131,7 +167,8 @@ export function App() {
     setRoute("agents");
   }, []);
 
-  const navigateIntegrations = useCallback((tab: IntegrationsTab = "apps") => {
+  const navigateIntegrations = useCallback((tab: IntegrationsTab = "apps", add = false) => {
+    setAddService(add);
     setIntegrationsTab(tab);
     setRoute("integrations");
   }, []);
@@ -162,7 +199,7 @@ export function App() {
   }, [client]);
 
   useEffect(() => {
-    void refreshGlobal();
+    void refreshGlobal().catch(() => undefined);
     if (!client) return;
     const timer = window.setInterval(() => {
       void refreshGlobal().catch(() => {});
@@ -170,24 +207,41 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [client, refreshGlobal]);
 
+  // An agent may be waiting on a decision, so watch for new approvals
+  // more often than everything else.
+  useEffect(() => {
+    if (!client) return;
+    const timer = window.setInterval(() => {
+      client.getStats().then(setStats).catch(() => undefined);
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [client]);
+
+  const pendingCount = stats?.approvals.pending ?? 0;
+  useEffect(() => {
+    document.title = pendingCount > 0 ? `(${pendingCount}) Approve · Keyden` : "Keyden";
+  }, [pendingCount]);
+
   const handleSignOut = useCallback(() => {
+    void client?.signOut();
     clearSession();
+    setSignInError(null);
     setSession(null);
     setStats(null);
-  }, []);
+  }, [client]);
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
       { id: "go-overview", group: "View", label: "Overview", shortcut: "1", run: () => setRoute("overview") },
       { id: "go-approvals", group: "View", label: "Approvals", shortcut: "2", run: () => setRoute("approvals") },
       { id: "go-sessions", group: "View", label: "Agent sessions", run: () => setRoute("sessions") },
-      { id: "go-policies", group: "View", label: "Policies & Explain Simulator", shortcut: "3", run: () => setRoute("policies") },
+      { id: "go-policies", group: "View", label: "Policies", shortcut: "3", run: () => setRoute("policies") },
       { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", shortcut: "4", run: () => navigateAudit("") },
       { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => navigateAgents("agents") },
       { id: "go-response", group: "View", label: "Revocations & Break-Glass", run: () => navigateAgents("response") },
-      { id: "go-apps", group: "View", label: "Integrations: Apps", shortcut: "6", run: () => navigateIntegrations("apps") },
-      { id: "go-webhooks", group: "View", label: "Integrations: Signed Webhooks", run: () => navigateIntegrations("webhooks") },
-      { id: "go-connectors", group: "View", label: "Integrations: Secret Connector Health", run: () => navigateIntegrations("connectors") },
+      { id: "go-apps", group: "View", label: "Services", shortcut: "6", run: () => navigateIntegrations("apps") },
+      { id: "go-webhooks", group: "View", label: "Webhooks", run: () => navigateIntegrations("webhooks") },
+      { id: "go-connectors", group: "View", label: "Secret stores", run: () => navigateIntegrations("connectors") },
     ];
     items.push(
       {
@@ -210,6 +264,8 @@ export function App() {
     return (
       <TooltipProvider>
         <SignInScreen
+          busy={signingIn}
+          notice={signInError}
           onAuthenticated={(s) => {
             saveSession(s);
             setSession(s);
@@ -300,7 +356,7 @@ export function App() {
                 </span>
               </span>
               <span className="mono text-muted" style={{ fontSize: 11 }}>
-                {stats?.inventory.services ?? services.length} mounts
+                {stats?.inventory.services ?? services.length} service{(stats?.inventory.services ?? services.length) === 1 ? "" : "s"}
               </span>
             </div>
             <div className="operator-line" title={operatorId}>
@@ -376,7 +432,7 @@ export function App() {
             )}
             {route === "audit" && <AuditPage client={client} initialDsl={auditDsl} />}
             {route === "policies" && (
-              <PoliciesPage client={client} />
+              <PoliciesPage client={client} rbac={rbac} services={services} />
             )}
             {route === "agents" && (
               <AgentsRbacPage
@@ -391,6 +447,7 @@ export function App() {
                 client={client}
                 rbac={rbac}
                 initialTab={integrationsTab}
+                initialAdd={addService}
                 onStatsChanged={refreshGlobal}
               />
             )}

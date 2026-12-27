@@ -11,3 +11,13 @@ dist/
 !web/dist/
 !web/dist/**
 deploy/.test-state/
+
+# State from a broker run in this checkout
+/.keyden/
+/audit.jsonl
+/audit.jsonl.*
+/approvals.json
+/disabled.json
+/revocations.json
+/webhooks.json
+/services.yaml

@@ -1,8 +1,8 @@
 # API Specification: Broker v1
 
-**Status**: v0.1 — pre-implementation
+**Status**: pre-alpha, may change between releases
 **Transports**: REST (`/v1/*` data plane, `/admin/v1/*` control plane), CLI. gRPC deferred — see §2 note.
-**Auth**: **mTLS required for all workload data-plane calls** — client cert SAN/SPIFFE ID resolves to a Principal (ADR-0008). Bearer tokens (≤15 min JWT from `POST /v1/token`) are a human/CLI fallback only. Admin/control plane: OIDC bearer + separate listener.
+**Auth**: every call needs a credential, on loopback too. Workloads use an mTLS client certificate (primary, ADR-0008) or a broker JWT from `POST /v1/token/github` or `/v1/token/oidc`. A local install uses the operator and agent credentials in `~/.keyden/credentials.json` as bearer tokens. Admin calls need a role from `KEYDEN_ADMIN_RBAC_FILE`, the local operator credential, or `X-Admin-Token`. Open without a credential: `/healthz`, `/readyz`, `/.well-known/jwks.json`, the console files, OIDC token exchange, and signed provider callbacks. `/metrics` is open on a loopback bind only.
 
 ---
 
@@ -17,7 +17,7 @@
 - **Request IDs**: every response carries `Request-Id`; errors echo it in `error.request_id`.
 - **Rate limits**: responses include `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (seconds until window reset). `429` responses include `Retry-After`.
 - **Metadata**: mutable resources accept `metadata` — a string→string map (≤50 keys, values ≤500 chars) for caller bookkeeping. Never used for authz.
-- Secret references use the form `backend/path/to/secret` — e.g. `aws-sm/prod/db/password`, `vault/secret/data/app/api-key`. **Values are never accepted or returned by any endpoint.**
+- Secret references use the form `backend/path/to/secret` — e.g. `aws-sm/prod/db/password`, `vault/secret/data/app/api-key`. `POST /v1/inject` returns a value where policy allows inject delivery. Admin endpoints accept a value to store and never return one.
 - Errors follow a uniform envelope:
 
 ```json
@@ -191,11 +191,11 @@ Response `200`:
 }
 ```
 
-**Design correction**: there is no "inject into process env" RPC — a broker cannot mutate another process's environment. Injection happens caller-side: the CLI does it (`broker run -- cmd` sets env then execs), the SDK returns the value, sidecars write tmpfs files. The broker's job ends at authenticated, authorized, audited delivery over mTLS/TLS.
+**Design correction**: there is no "inject into process env" RPC — a broker cannot mutate another process's environment. Injection happens caller-side: the CLI does it (`keyden run --secret REF=ENV -- cmd` sets env then execs), the SDK returns the value, sidecars write tmpfs files. The broker's job ends at authenticated, authorized, audited delivery over mTLS/TLS.
 
 **Security notes**:
 - `value` returned only over TLS, never logged, never cached broker-side.
-- `format: "env"` exists for CLI convenience (`broker run` parses it).
+- `format: "env"` exists for CLI convenience.
 - Response carries `Cache-Control: no-store` and `X-Broker-Secret: ephemeral`.
 
 ### 2.3 Proxy
@@ -255,14 +255,14 @@ X-Keyden-Token: <jwt|kd_sess_...>    # preferred when the SDK owns Authorization
 
 - `{service}` resolves via `KEYDEN_SERVICES_FILE` (see `examples/services.yaml`) to `{upstream_base, credential_template, actions_enabled}`.
 - The request path + query is forwarded verbatim to `upstream_base`; caller-supplied headers/params colliding with the credential name are stripped.
-- OAuth-backed services (`credential.type: oauth`) resolve the token set from the named provider in `services.yaml` (`oauth_providers`: `authorize_url`, `token_url`, `client_id`, `client_secret`, `redirect_uri`, `scopes`, `token_auth`, `token_format`, `pkce`, `account_url`), refresh when expired, and fail closed when the stored token is rejected. Connect with `GET /admin/v1/oauth/{service}/authorize` or the console Integrations → Apps page.
+- OAuth-backed services (`credential.type: oauth`) resolve the token set from the named provider in `services.yaml` (`oauth_providers`: `authorize_url`, `token_url`, `client_id`, `client_secret`, `redirect_uri`, `scopes`, `token_auth`, `token_format`, `pkce`, `account_url`), refresh when expired, and fail closed when the stored token is rejected. Connect with `GET /admin/v1/oauth/{service}/authorize` or in the console under Services.
 - Injected credentials + rendered values are scrubbed from upstream **response** bodies/headers before reaching the caller.
 - Upstream host must satisfy global `egress.allow` (POLICY.md §4) — violations return `403` + signed `deny_egress` receipt.
 
 **Live approvals** — when a request hits a `require_approval` + `approval_binding: exact_request` rule:
 
 ```
-Prefer: wait=30                     # park up to N seconds (max 120)
+Prefer: wait=30                     # hold for up to N seconds (default and max 120)
 ```
 
 The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. On success the response carries `X-Keyden-Approval-Id`; the bound grant is single-use. `412` = approval denied/expired; `429` = wait cap or queue full.
@@ -270,7 +270,7 @@ The gateway parks the request, fires `approval.requested` (webhook + Slack card)
 **Receipts** — every gateway response includes `X-Keyden-Receipt`, a compact JWS (`header.payload.sig`) binding `{request_id, principal, action, upstream, status, audit_hash, jti}`. Verify offline:
 
 ```
-keyden receipt verify <jwt> [--jwks-url URL] [--audit-log audit.jsonl]
+keyden receipt verify <jws> [--jwks FILE|URL] [--audit-log audit.jsonl]
 ```
 
 `--audit-log` replays the hash chain and matches `audit_hash` to a sealed log event. Denied requests return a signed `deny`/`deny_egress` receipt in the error body's `details.receipt`.
@@ -302,7 +302,11 @@ ANY    /r/{host}/{path...}
 ### 2.3b Admin: services & Slack
 
 ```
-POST /admin/v1/services             # add a catalog app or custom API-key service
+GET  /admin/v1/services             # ?verify=true also checks each key
+GET  /admin/v1/services/catalog     # built-in apps
+POST /admin/v1/services             # add a built-in app or custom API-key service
+DELETE /admin/v1/services/{name}    # ?delete_secret=true also deletes the key
+PUT  /admin/v1/services/{name}/secret  # replace the key: {"value": "..."}
 POST /admin/v1/services/reload      # atomic services.yaml reload (X-Admin-Token)
 GET  /admin/v1/oauth                # OAuth connection status; never returns tokens
 GET  /admin/v1/oauth/providers      # configured providers and callback URLs
@@ -312,6 +316,16 @@ DELETE /admin/v1/oauth/{service}
 GET  /oauth/start                   # public; sets state cookie, redirects to provider
 GET  /oauth/callback                # public provider redirect; HMAC state + cookie
 POST /slack/interactions            # Slack v0-signed approval callbacks (public)
+```
+
+`POST /admin/v1/services` accepts `catalog_id`, or `name` with `upstream`, and optionally `header_name`, `header_template`, `secret_ref`, `secret_value`, `use_key`, `allow_private_ip`, `starter_policy`, and `dry_run`. `secret_ref` defaults to `keychain/{name}`. `starter_policy` also needs `policies:write`. A dry run returns the service and the policy text without writing anything.
+
+### 2.3d Console sign-in (local install)
+
+```
+POST   /v1/console/code             # local operator: single-use code, 60 seconds
+POST   /v1/console/login            # public: {"code"} for a console token, 12 hours
+DELETE /v1/console/session          # sign out
 ```
 
 Slack approval cards post to `KEYDEN_SLACK_CHANNEL` on `approval.requested`; `Approve`/`Deny` buttons hit `/slack/interactions` (HMAC-verified, 5-min replay window). Configure via `KEYDEN_SLACK_SIGNING_SECRET`, `KEYDEN_SLACK_BOT_TOKEN`, `KEYDEN_SLACK_USER_MAP`.
@@ -382,9 +396,11 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/admin/v1/policies` | GET/POST | List/load policy files from git |
-| `/admin/v1/policies/{id}/reload` | POST | Hot-reload a policy |
-| `/admin/v1/policies/{id}/lint` | POST | Validate a policy without loading (CI use) |
+| `/admin/v1/policies` | GET | List loaded policies |
+| `/admin/v1/policies/files` | GET | Policy files with their text |
+| `/admin/v1/policies/files/{file}` | PUT/DELETE | Change a file. Checked with every other policy before it is written |
+| `/admin/v1/policies/reload` | POST | Load changes made on disk. Rejected if any policy fails lint |
+| `/admin/v1/policies/lint` | POST | Validate a policy without loading (CI use) |
 | `/admin/v1/explain` | POST | Dry-run: "would principal X be allowed secret Y?" — returns matched rules |
 | `/admin/v1/approvals` | GET | List pending approvals (cursor-paginated) |
 | `/admin/v1/approvals/{id}/decision` | POST | Approve/deny (idempotency-key required) |
@@ -433,22 +449,18 @@ Delivery: HTTPS POST (http allowed for loopback only), JSON body `{id, type, cre
 
 ## 5. Health, Metrics, CLI
 
-```
-broker login                    # interactive OIDC / token auth
-broker whoami                   # show current principal + attributes
-broker list <backend>/<path>    # list secret metadata (never values)
-broker get <ref>                # inject + print (explicit, audited, for humans/CI)
-broker run -- <cmd>             # inject into subprocess env, exec command
-broker proxy <ref> -- <cmd>     # proxy mode: cmd calls broker endpoint instead of real API
-broker request <ref> --reason "..." --ttl 1h   # request approval
-broker approvals                 # list pending approvals (admin)
-broker approve <id> / deny <id>
-broker revoke <agent-id>         # kill switch
-broker audit --since 1h          # tail audit events
-broker verify-audit              # verify hash chain
-```
+Run `keyden --help` for every command. `--json` works on all of them, and exit codes are stable:
 
-`broker run` and `broker get` are the daily-driver commands — they must be fast, well-documented, and never surprise the user.
+| Code | Meaning |
+|---|---|
+| 0 | Done. For `keyden check`: allowed, or would wait for approval |
+| 1 | Something went wrong |
+| 2 | Wrong usage |
+| 3 | No broker is answering |
+| 4 | The credential is missing or not allowed to do this |
+| 5 | `keyden check`: policy would deny the call |
+
+`keyden run` exits with the command's own status, or 128 plus the signal that ended it.
 
 ## 6. Observability Endpoints
 

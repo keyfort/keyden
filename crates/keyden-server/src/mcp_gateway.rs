@@ -11,7 +11,8 @@
 //!   for both `application/json` and `text/event-stream` (SSE), emitting
 //!   `mcp.schema_drift` security audit & webhook events on mutation.
 
-use crate::{ApiError, AppState};
+use crate::error::ApiError;
+use crate::state::AppState;
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -386,7 +387,7 @@ pub async fn filter_discovery_response(
             ev.extra
                 .insert("expected_schema_sha256".into(), exp.clone());
         }
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         crate::webhooks::emit(
             state,
             "mcp.schema_drift",

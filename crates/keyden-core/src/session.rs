@@ -506,7 +506,24 @@ pub fn default_run_env(service: &str) -> (Vec<String>, Vec<(String, String)>) {
             vec!["ANTHROPIC_BASE_URL".into()],
             vec![("ANTHROPIC_API_KEY".into(), PLACEHOLDER.into())],
         ),
-        _ => (Vec::new(), Vec::new()),
+        // Any other service gets `{NAME}_BASE_URL`, so scripts and agents
+        // always have a variable to point at.
+        other => {
+            let mut name: String = other
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                name.insert(0, '_');
+            }
+            (vec![format!("{name}_BASE_URL")], Vec::new())
+        }
     }
 }
 

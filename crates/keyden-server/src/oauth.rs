@@ -17,8 +17,9 @@
 //! unauthenticated — the HMAC-signed, expiring `state` plus the
 //! matching cookie are the credential.
 
+use crate::error::{api_error, ApiError};
 use crate::services::Service;
-use crate::{api_error, ApiError, AppState};
+use crate::state::AppState;
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -819,7 +820,7 @@ impl OAuthBroker {
                 ev.principal_id = Some(ctx.principal.id.clone());
                 ev.secret_ref = Some(secret_ref.as_full_with_version());
                 ev.extra.insert("provider".into(), provider.name.clone());
-                crate::record_audit(state, ev).await;
+                crate::audit::record_audit(state, ev).await;
                 return Err(e);
             }
             Err(join_err) => {
@@ -838,7 +839,7 @@ impl OAuthBroker {
         ev.principal_id = Some(ctx.principal.id.clone());
         ev.secret_ref = Some(secret_ref.as_full_with_version());
         ev.extra.insert("provider".into(), provider.name.clone());
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         {
             let mut st = oauth.status.lock().await;
             let entry = st.entry(secret_ref.as_full()).or_default();
@@ -936,7 +937,7 @@ impl OAuthBroker {
         ev.secret_ref = Some(secret_ref.as_full_with_version());
         ev.extra.insert("provider".into(), provider.name.clone());
         ev.extra.insert("reason".into(), "upstream_rejected".into());
-        crate::record_audit(state, ev).await;
+        crate::audit::record_audit(state, ev).await;
         let token = refreshed.access_token.clone().ok_or_else(|| {
             api_error(
                 &ctx.request_id,
@@ -1161,7 +1162,7 @@ impl OAuthBroker {
     pub async fn list_providers(
         State(state): State<Arc<AppState>>,
         Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::CallerAuth>,
+        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
         headers: HeaderMap,
     ) -> Result<Json<serde_json::Value>, ApiError> {
         crate::approvals_api::require_admin(
@@ -1199,7 +1200,7 @@ impl OAuthBroker {
     pub async fn list_connections(
         State(state): State<Arc<AppState>>,
         Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::CallerAuth>,
+        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
         headers: HeaderMap,
     ) -> Result<Json<serde_json::Value>, ApiError> {
         crate::approvals_api::require_admin(
@@ -1232,7 +1233,7 @@ impl OAuthBroker {
     pub async fn authorize(
         State(state): State<Arc<AppState>>,
         Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::CallerAuth>,
+        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
         headers: HeaderMap,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1417,7 +1418,7 @@ impl OAuthBroker {
     pub async fn disconnect(
         State(state): State<Arc<AppState>>,
         Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::CallerAuth>,
+        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
         headers: HeaderMap,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1468,7 +1469,7 @@ impl OAuthBroker {
         ev.principal_id = Some(ctx.principal.id.clone());
         ev.secret_ref = Some(secret_ref.as_full_with_version());
         admin.annotate_audit(&mut ev);
-        crate::record_audit(&state, ev).await;
+        crate::audit::record_audit(&state, ev).await;
         Ok(Json(json!({
             "object": "oauth_disconnect",
             "service": service_name,
@@ -1481,7 +1482,7 @@ impl OAuthBroker {
     pub async fn refresh_now(
         State(state): State<Arc<AppState>>,
         Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::CallerAuth>,
+        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
         headers: HeaderMap,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1549,7 +1550,7 @@ impl OAuthBroker {
                 ev.secret_ref = Some(secret_ref.as_full_with_version());
                 ev.extra.insert("provider".into(), provider.name.clone());
                 ev.extra.insert("manual".into(), "true".into());
-                crate::record_audit(&state, ev).await;
+                crate::audit::record_audit(&state, ev).await;
                 return Err(e);
             }
         };
@@ -1573,7 +1574,7 @@ impl OAuthBroker {
         ev.secret_ref = Some(secret_ref.as_full_with_version());
         ev.extra.insert("provider".into(), provider.name.clone());
         ev.extra.insert("manual".into(), "true".into());
-        crate::record_audit(&state, ev).await;
+        crate::audit::record_audit(&state, ev).await;
         Ok(Json(json!({
             "object": "oauth_refresh",
             "service": service_name,
@@ -1734,7 +1735,7 @@ impl OAuthBroker {
                         ev.secret_ref = Some(secret_ref.as_full_with_version());
                         ev.extra.insert("provider".into(), provider.name.clone());
                         ev.extra.insert("service".into(), service_name.clone());
-                        crate::record_audit(&state, ev).await;
+                        crate::audit::record_audit(&state, ev).await;
                         let mut resp_headers = HeaderMap::new();
                         if let Ok(value) = axum::http::HeaderValue::from_str(&clear_state_cookie())
                         {
@@ -1770,7 +1771,7 @@ impl OAuthBroker {
                         ev.extra.insert("service".into(), service_name.clone());
                         ev.principal_id = Some(ctx.principal.id.clone());
                         ev.extra.insert("error".into(), e.message.clone());
-                        crate::record_audit(&state, ev).await;
+                        crate::audit::record_audit(&state, ev).await;
                         html_page(
                             StatusCode::BAD_REQUEST,
                             "OAuth connection failed",
@@ -1788,7 +1789,7 @@ impl OAuthBroker {
                 ev.extra.insert("service".into(), service_name.clone());
                 ev.principal_id = Some(ctx.principal.id.clone());
                 ev.extra.insert("error".into(), e.message.clone());
-                crate::record_audit(&state, ev).await;
+                crate::audit::record_audit(&state, ev).await;
                 fail("token exchange failed")
             }
         }
