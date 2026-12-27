@@ -22,7 +22,10 @@
 //!   KEYDEN_SLACK_CHANNEL         — channel id (`C…`) or name (`#ops`)
 //!   KEYDEN_SLACK_USER_MAP        — optional JSON map above
 
+pub(crate) mod notify;
+
 use crate::approvals_api::decide_approval;
+use crate::clock::unix_now;
 use crate::error::{api_error, ApiError};
 use crate::state::AppState;
 use axum::{
@@ -39,12 +42,11 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 /// Slack rejects interaction responses older than ~5 minutes; we
 /// enforce the same window on inbound signatures (replay protection).
 const SIGNATURE_MAX_AGE_SECS: u64 = 300;
-const SLACK_API: &str = "https://slack.com/api/chat.postMessage";
 
 #[derive(Debug, Clone, Deserialize)]
 struct MappedUser {
@@ -108,13 +110,6 @@ fn is_valid_slack_response_url(raw: &str) -> bool {
     };
     host.eq_ignore_ascii_case("hooks.slack.com")
         || host.to_ascii_lowercase().ends_with(".slack.com")
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Slack request signature: `v0=` + hex HMAC-SHA256 of
@@ -181,120 +176,6 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-// ---------- Outbound: approval.requested → Block Kit message ----------
-
-/// Fire-and-forget: post an approve/deny card to the configured
-/// channel. Called from `webhooks::emit` for `approval.requested`
-/// events; silently no-ops when Slack isn't configured.
-pub fn notify_approval(state: &Arc<AppState>, data: &Value) {
-    let cfg = &state.config.slack;
-    if !cfg.can_notify() {
-        return;
-    }
-    let approval_id = data["approval_id"].as_str().unwrap_or("").to_string();
-    if approval_id.is_empty() {
-        return;
-    }
-    let bot_token = cfg.bot_token.clone();
-    let channel = cfg.channel.clone();
-    let client = state.proxy_client.clone();
-    // Extract owned fields — the spawned task outlives `data`.
-    // `bound_request` is only present for exact_request approvals;
-    // secret-scoped approvals fall back to the justification text.
-    let fields: Vec<String> = [
-        "secret_ref",
-        "service",
-        "justification",
-        "expires_at",
-        "requester.id",
-        "bound_request.method",
-        "bound_request.path",
-    ]
-    .iter()
-    .map(|k| {
-        let mut cur = data;
-        for part in k.split('.') {
-            cur = &cur[part];
-        }
-        cur.as_str().unwrap_or("").to_string()
-    })
-    .collect();
-    tokio::spawn(async move {
-        let [secret_ref, service, justification, expires_at, requester, method, path] =
-            fields.try_into().unwrap_or_default();
-        // Non-bound approvals have no bound_request — show the
-        // justification as the request line instead of empty method/path.
-        let request_line = if method.is_empty() {
-            justification.clone()
-        } else {
-            format!("`{} {}`", method, path)
-        };
-        let text = format!("Approval required: {} — {}", request_line, secret_ref);
-        let service_line = if service.is_empty() {
-            String::new()
-        } else {
-            format!("\n*Service:* `{service}`")
-        };
-        let blocks = json!([
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": format!(
-                        "*Approval required*\n*Request:* {}\n*Secret:* `{}`{}\n*Requester:* `{}`\n*Expires:* {}",
-                        request_line,
-                        secret_ref,
-                        service_line,
-                        requester,
-                        expires_at,
-                    )
-                }
-            },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "action_id": "keyden:approve",
-                        "style": "primary",
-                        "value": approval_id,
-                        "text": { "type": "plain_text", "text": "Approve" }
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "keyden:deny",
-                        "style": "danger",
-                        "value": approval_id,
-                        "text": { "type": "plain_text", "text": "Deny" }
-                    }
-                ]
-            }
-        ]);
-        let resp = client
-            .post(SLACK_API)
-            .bearer_auth(&bot_token)
-            .json(&json!({
-                "channel": channel,
-                "text": text,
-                "blocks": blocks,
-            }))
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                if let Ok(v) = r.json::<Value>().await {
-                    if v["ok"].as_bool() != Some(true) {
-                        tracing::warn!("slack chat.postMessage failed: {}", v["error"]);
-                    }
-                }
-            }
-            Ok(r) => tracing::warn!(status = %r.status(), "slack chat.postMessage http error"),
-            Err(e) => tracing::warn!("slack chat.postMessage failed: {e}"),
-        }
-    });
 }
 
 // ---------- Inbound: POST /slack/interactions ----------

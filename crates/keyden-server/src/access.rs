@@ -1,6 +1,6 @@
 //! Shared access checks: kill switch, policy gate, and grant scope.
 
-use crate::audit::{audit_decision, record_audit};
+use crate::audit::record_audit;
 use crate::error::{api_error, ApiError};
 use crate::state::AppState;
 use axum::http::StatusCode;
@@ -167,4 +167,54 @@ pub(crate) fn connector_err(e: ConnectorError, request_id: &str) -> ApiError {
             other.to_string(),
         ),
     }
+}
+
+/// Audit a data-plane decision — records the access, never the value.
+/// Policy denials also emit the opt-in `access.denied` webhook
+/// (API.md §4) for anomaly detection.
+/// Returns the sealed audit event so callers can link receipts to
+/// the hash chain (`audit_hash`).
+pub(crate) async fn audit_decision(
+    state: &Arc<AppState>,
+    ctx: &RequestContext,
+    event_type: &str,
+    secret_ref: &SecretRef,
+    decision: &policy::Decision,
+) -> Option<keyden_core::audit::AuditEvent> {
+    let mut event = keyden_core::audit::AuditEvent::new(event_type);
+    event.request_id = Some(ctx.request_id.clone());
+    event.principal_id = Some(ctx.principal.id.clone());
+    event.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+    event
+        .extra
+        .insert("secret_ref".into(), secret_ref.as_full_with_version());
+    event
+        .extra
+        .insert("decision".into(), format!("{:?}", decision.kind));
+    if let Some(r) = &decision.matched_rule {
+        event.extra.insert("matched_rule".into(), r.clone());
+    }
+    if let Some(f) = &decision.policy_file {
+        event.extra.insert("policy_file".into(), f.clone());
+    }
+    if let Some(ip) = ctx.source_ip {
+        event.extra.insert("source_ip".into(), ip.to_string());
+    }
+    let sealed = record_audit(state, event).await;
+
+    if decision.kind == policy::DecisionKind::Deny {
+        crate::notify::emit(
+            state,
+            "access.denied",
+            serde_json::json!({
+                "principal": { "id": ctx.principal.id, "type": format!("{:?}", ctx.principal.principal_type) },
+                "secret_ref": secret_ref.as_full_with_version(),
+                "reason": decision.reason.as_str(),
+                "request_id": ctx.request_id.as_str(),
+                "matched_rule": decision.matched_rule.as_deref(),
+            }),
+        )
+        .await;
+    }
+    sealed
 }

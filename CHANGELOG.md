@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- `POST /v1/proxy` is gone. It let a caller choose where a key was sent. Use a
+  service: `/p/{service}/…`, or `call()` in the SDKs
+- GitHub sign-in is off until `KEYDEN_GITHUB_OWNERS` lists accounts, and its
+  audience defaults to `keyden`. OIDC issuers without audiences are refused
+- Approvals also cover headers such as `Stripe-Account`
+- Requests with a method override or a repeated JSON key get `400`
+- When the audit log cannot be written, the broker answers `503`
+- `GET /admin/v1/audit` returns the newest events first
+- A loopback broker refuses unknown `Host` headers (`KEYDEN_ALLOWED_HOSTS`)
+- `keyden run` hides `~/.keyden` from the command (`--no-isolation`) and removes
+  more credential variables (`--keep-env NAME`)
 - The broker rejects callers without a credential, on loopback too. The
   anonymous development identity needs `KEYDEN_DEV_MODE=1` and only works
   on loopback
@@ -40,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Approvers see the request's query and body in the CLI and the console. The
   body is deleted once the request is decided or expires, and never enters
   the audit log, receipts, webhooks, or Slack
-- `keyden approvals --watch`, short ids, `keyden guide` for agents, shell
+- `keyden watch`: a full-screen view of requests, sessions, services, and
+  activity. Short ids, `keyden guide` for agents, shell
   completions, `--json` everywhere, and stable exit codes
 - Agents get `KEYDEN_PROXY_URL` and `KEYDEN_SERVICES`, and every service has a
   base URL variable
@@ -51,7 +63,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/demo.sh`, a checksum-verified installer with tests, a `Makefile`,
   and both run in CI on Linux and macOS
 
+### Security
+- The session token, and a credential sent as a query parameter, no longer reach
+  the API or an error message
+- `deny` and `require_approval` rules match percent-encoded and other spellings
+  of a path, form bodies, and bodies that cannot be read
+- The CLI checks that it is talking to your broker before it sends a credential
+- Failed sign-ins are audited and limited, and request ids are bounded
+- Invisible and right-to-left characters are visible to approvers, and agents
+  cannot add markup to Slack messages
+- `jsonwebtoken` 10, which fixes a type confusion advisory
+
 ### Fixed
+- The audit page, overview, and `keyden audit query` showed the oldest events
+  once there was more than one page
+- A line cut off by a crash no longer stops the broker from starting
+- Console pages have their own addresses, so links and the back button work
 - `keyden run` ends its session on Ctrl-C, SIGTERM, and hangup, and exits
   with the command's status
 - Custom API-key services sent `Bearer` in front of the key for every header.

@@ -58,6 +58,9 @@ pub(crate) struct BrokerClient {
     /// The credential came from the local home, so this caller is the
     /// local operator rather than a remote principal.
     local: bool,
+    role: Role,
+    /// The broker proved it knows the local credential.
+    proven: tokio::sync::OnceCell<()>,
 }
 
 impl BrokerClient {
@@ -131,6 +134,8 @@ impl BrokerClient {
             token,
             admin_token: admin_token.filter(|_| role == Role::Operator || !local),
             local,
+            role,
+            proven: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -153,6 +158,9 @@ impl BrokerClient {
         path: &str,
         body: Option<Value>,
     ) -> anyhow::Result<Value> {
+        if self.local {
+            self.proven.get_or_try_init(|| self.check_broker()).await?;
+        }
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -168,6 +176,48 @@ impl BrokerClient {
         }
         let resp = req.send().await.map_err(|e| unreachable(&self.base, &e))?;
         parse(resp).await
+    }
+
+    /// Make sure the program on this port is our broker, and not another
+    /// one waiting to be handed the credential.
+    async fn check_broker(&self) -> anyhow::Result<()> {
+        use sha2::Digest as _;
+        let token = self.token.as_ref().and_then(SecretValue::expose_str);
+        let port = reqwest::Url::parse(&self.base)
+            .ok()
+            .and_then(|u| u.port_or_known_default());
+        let (Some(token), Some(port)) = (token, port) else {
+            anyhow::bail!("cannot check the broker at {}", self.base);
+        };
+        let nonce = keyden_core::home::random_token("");
+        let resp = self
+            .http
+            .post(format!("{}/v1/broker/proof", self.base))
+            .json(&serde_json::json!({
+                "role": match self.role {
+                    Role::Operator => "operator",
+                    Role::Agent => "agent",
+                },
+                "nonce": nonce,
+            }))
+            .send()
+            .await
+            .map_err(|e| unreachable(&self.base, &e))?;
+        let answer: Value = resp.json().await.unwrap_or(Value::Null);
+        let digest: [u8; 32] = sha2::Sha256::digest(token.as_bytes()).into();
+        let expected = keyden_core::home::broker_proof(&digest, port, &nonce);
+        if answer["proof"].as_str() == Some(expected.as_str()) {
+            return Ok(());
+        }
+        Err(error(
+            exit::AUTH,
+            format!(
+                "the program at {} did not prove that it is your broker, so nothing was sent to it",
+                self.base
+            ),
+            "restart yours with `keyden stop` and `keyden start`. For a broker with other \
+             credentials, set KEYDEN_TOKEN",
+        ))
     }
 
     pub(crate) async fn get(&self, path: &str) -> anyhow::Result<Value> {
@@ -263,5 +313,35 @@ mod tests {
     #[test]
     fn path_segments_are_encoded() {
         assert_eq!(urlencode("a/b ü"), "a%2Fb%20%C3%BC");
+    }
+
+    #[tokio::test]
+    async fn an_impostor_on_the_port_gets_no_credential() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let log = Arc::clone(&log);
+            async move {
+                log.lock().unwrap().push(format!("{req:?}"));
+                axum::Json(serde_json::json!({ "proof": "00" }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = BrokerClient {
+            http: reqwest::Client::new(),
+            base,
+            token: Some(SecretValue::new_str("kd_op_test")),
+            admin_token: None,
+            local: true,
+            role: Role::Operator,
+            proven: tokio::sync::OnceCell::new(),
+        };
+        assert!(client.get("/admin/v1/stats").await.is_err());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains("kd_op_test"), "{}", seen[0]);
     }
 }

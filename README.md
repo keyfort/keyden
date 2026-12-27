@@ -107,8 +107,12 @@ The command gets a base URL for each service, such as `STRIPE_API_BASE`, and
 placeholder keys. The session ends when the command exits. `keyden guide` prints
 instructions you can give the agent.
 
-**4. Decide what it may change.** Use `keyden approvals`, `keyden approvals
---watch`, or the console:
+**4. Decide what it may change.** Follow your agents live in the terminal, or
+use the console:
+
+```bash
+keyden watch
+```
 
 ```bash
 keyden ui
@@ -123,11 +127,15 @@ an upgrade, macOS may ask whether `keyden-server` may read a stored key. Choose
 Keyden keeps API keys away from an agent and controls what the agent does with
 them. Know the limits:
 
-- **It is not a sandbox.** An agent running as your user can read your files,
-  including `~/.keyden`. With that file it could approve its own requests. To
-  contain an agent you do not trust, run it as another user, in a container, or
-  under a sandbox such as [nono](https://github.com/nolabs-ai/nono), and block
-  access to `~/.keyden`.
+- **It is not a sandbox.** `keyden run` stops the agent from reading
+  `~/.keyden`, where the credential that approves requests is, and removes
+  variables that look like credentials. On Linux this needs `bwrap`
+  (bubblewrap). The agent can still read and change your other files. To contain
+  one you do not trust, use a container, another user, or a sandbox such as
+  [nono](https://github.com/nolabs-ai/nono) as well.
+- **Some tools bring their own sandbox**, and macOS does not allow one inside
+  another. If a tool fails for that reason, pass `--no-isolation` and know that
+  it can then read `~/.keyden`.
 - **Calls must go through Keyden.** SDKs that read a base URL from the
   environment work as they are. Tools with a fixed address, such as `gh`, do not
   yet ([#46](https://github.com/keyfort/keyden/issues/46)). They either fail or
@@ -152,7 +160,8 @@ The [threat model](docs/THREAT-MODEL.md) has the detail.
 - **Policy** is YAML in `~/.keyden/policies`. Rules match the caller, method,
   path, and JSON body, and can set quotas. Deny wins, and anything unmatched is
   denied. See [POLICY.md](POLICY.md).
-- **Approvals** are bound to a hash of the method, host, path, query, and body.
+- **Approvals** are bound to a hash of the method, host, path, query, body, and
+  the headers that matter.
   Changing any of it needs a new approval. A rule can require several approvers.
 - **Receipts** are Ed25519 signatures linked to a hash-chained audit log.
   `keyden receipt verify` checks both.
@@ -193,7 +202,8 @@ permissions:
 The broker verifies the token against GitHub's JWKS and maps claims to a
 `github:{owner}/{repo}` principal. Policy can gate on `repository`,
 `environment`, `workflow_ref`, and `event_name`. Set
-`KEYDEN_GITHUB_AUDIENCE` on the broker to pin the audience.
+`KEYDEN_GITHUB_AUDIENCE` on the broker to change the audience. The exchange is
+off until `KEYDEN_GITHUB_OWNERS` lists the GitHub accounts you trust.
 
 ## Documentation
 

@@ -19,7 +19,7 @@ pub async fn admin_stats(
     Extension(caller_auth): Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,

@@ -4,8 +4,8 @@
 //! reverse proxy, and gives the child only placeholder credentials plus
 //! `/p/{service}` base URLs. The starter token never enters the child.
 //!
-//! This keeps keys away from the command. It does not sandbox it: a
-//! command running as the same user can still read that user's files.
+//! This keeps keys away from the command. It is not a full sandbox. See
+//! `isolate` for what the command is stopped from reading.
 
 use crate::client::{BrokerClient, PROXY_ENV};
 use crate::output::{error, exit, note};
@@ -51,6 +51,15 @@ pub(crate) fn is_credential_env(name: &str) -> bool {
         return true;
     }
     const EXACT: &[&str] = &[
+        "DATABASE_URL",
+        "REDIS_URL",
+        "MONGODB_URI",
+        "MYSQL_PWD",
+        "PGPASSWORD",
+        "API_KEY",
+        "PASSWORD",
+        "SECRET",
+        "TOKEN",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
@@ -68,29 +77,67 @@ pub(crate) fn is_credential_env(name: &str) -> bool {
         return true;
     }
     const SUFFIXES: &[&str] = &[
-        "_API_KEY",
-        "_SECRET_KEY",
+        "_KEY",
         "_SECRET",
+        "_SECRETS",
         "_TOKEN",
+        "_PAT",
         "_PASSWORD",
-        "_PRIVATE_KEY",
-        "_ACCESS_KEY",
-        "_AUTH_TOKEN",
+        "_PASSWD",
+        "_PASSPHRASE",
+        "_PASS",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+        "_DSN",
+        "_CONNECTION_STRING",
     ];
     SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
+}
+
+/// True when a value is plainly a credential, whatever it is called.
+fn is_credential_value(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "-----BEGIN",
+    ];
+    if PREFIXES.iter().any(|p| value.starts_with(p)) {
+        return true;
+    }
+    // A URL with a password in it: scheme://user:password@host
+    value
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .and_then(|authority| authority.rsplit_once('@'))
+        .is_some_and(|(user, _)| user.split_once(':').is_some_and(|(_, p)| !p.is_empty()))
 }
 
 /// Build the child environment for a secretless run.
 ///
 /// Inherited vendor keys are stripped even when that service is outside
-/// the session. Placeholders from the run plan are written afterwards.
-pub(crate) fn child_env(
+/// the session, except for names in `keep`. Placeholders from the run plan
+/// are written afterwards.
+fn child_env(
     current: impl IntoIterator<Item = (String, String)>,
+    keep: &[String],
     local_base: &str,
     run_plan: &[serde_json::Value],
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = current.into_iter().collect();
-    env.retain(|name, _| !is_credential_env(name));
+    env.retain(|name, value| {
+        let kept = keep.contains(name) && !name.starts_with("KEYDEN_");
+        kept || !(is_credential_env(name) || is_credential_value(value))
+    });
     for svc in run_plan {
         if let Some(map) = svc.get("placeholders").and_then(|v| v.as_object()) {
             for (name, value) in map {
@@ -166,7 +213,10 @@ async fn proxy_handler(
     let mut req = state.http.request(forward_method, url);
     for (k, v) in &headers {
         let name = k.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&name.as_str()) || name == "x-keyden-token" {
+        if HOP_BY_HOP.contains(&name.as_str())
+            || name == "x-keyden-token"
+            || name == "x-admin-token"
+        {
             continue;
         }
         req = req.header(k, v);
@@ -233,14 +283,31 @@ async fn start_proxy(
     Ok((addr, tx))
 }
 
+pub(crate) struct Options {
+    pub(crate) services: Vec<String>,
+    pub(crate) ttl: Option<String>,
+    pub(crate) label: Option<String>,
+    pub(crate) workdir: Option<PathBuf>,
+    /// Credential variables the command may see after all.
+    pub(crate) keep_env: Vec<String>,
+    pub(crate) isolate: bool,
+}
+
 pub(crate) async fn run(
     url: Option<&str>,
-    services: Vec<String>,
-    ttl: Option<String>,
-    label: Option<String>,
-    workdir: Option<PathBuf>,
+    options: Options,
     command: Vec<String>,
 ) -> anyhow::Result<i32> {
+    let Options {
+        services,
+        ttl,
+        label,
+        workdir,
+        keep_env,
+        isolate,
+    } = options;
+    // Before a session exists, so a mistake here leaves nothing behind.
+    let program = super::isolate::Program::new(&command, isolate)?;
     let client = BrokerClient::caller(url)?;
     let label = label.or_else(|| program_name(&command[0]));
     let mut body = serde_json::json!({ "services": services, "label": label });
@@ -267,7 +334,15 @@ pub(crate) async fn run(
     let session_token = SecretValue::new_str(field("token")?);
     let run_plan = created["run_plan"].as_array().cloned().unwrap_or_default();
 
-    let result = supervise(&client, session_token, &run_plan, workdir, &command).await;
+    let result = supervise(
+        &client,
+        session_token,
+        &run_plan,
+        workdir,
+        &keep_env,
+        &program,
+    )
+    .await;
     // Whatever happened above, the session must not outlive the command.
     if let Err(e) = client.delete(&format!("/v1/sessions/{session_id}")).await {
         note(format!(
@@ -288,7 +363,8 @@ async fn supervise(
     session_token: SecretValue,
     run_plan: &[serde_json::Value],
     workdir: Option<PathBuf>,
-    command: &[String],
+    keep_env: &[String],
+    program: &super::isolate::Program,
 ) -> anyhow::Result<i32> {
     // Before the child exists, so no signal can arrive unhandled.
     let mut signals = Signals::new()?;
@@ -304,19 +380,19 @@ async fn supervise(
         ));
     }
 
-    let mut proc = tokio::process::Command::new(&command[0]);
-    proc.args(&command[1..])
+    let mut proc = tokio::process::Command::new(&program.path);
+    // Variables that are not UTF-8 cannot be checked, so they are dropped.
+    let current = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    proc.args(&program.args)
         .env_clear()
-        .envs(child_env(std::env::vars(), &local_base, run_plan));
+        .envs(child_env(current, keep_env, &local_base, run_plan));
     if let Some(wd) = workdir {
         proc.current_dir(wd);
     }
-    let mut child = proc.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            error(127, format!("command not found: {}", command[0]), None)
-        }
-        _ => anyhow::anyhow!("cannot run {}: {e}", command[0]),
-    })?;
+    let mut child = proc
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot run {}: {e}", program.path.display()))?;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,
@@ -440,7 +516,7 @@ mod tests {
                 "placeholders": { "OPENAI_API_KEY": "keyden-managed" }
             }),
         ];
-        let env = child_env(current, "http://127.0.0.1:9/r/nonce", &plan);
+        let env = child_env(current, &[], "http://127.0.0.1:9/r/nonce", &plan);
         assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
         assert!(!env.contains_key("KEYDEN_TOKEN"));
         assert!(!env.contains_key("KEYDEN_ADMIN_TOKEN"));
@@ -470,6 +546,35 @@ mod tests {
                 || v.contains("ghp_inherited")
                 || v.contains("aws-secret")
         }));
+    }
+
+    #[test]
+    fn credentials_are_removed_by_name_and_by_value() {
+        let current = [
+            ("GITHUB_PAT", "x"),
+            ("DATABASE_URL", "postgres://localhost/app"),
+            ("SNOWFLAKE_PASS", "x"),
+            ("CI_SETTINGS", "ghp_abcdef"),
+            ("QUEUE", "amqp://svc:hunter2@mq.internal/x"),
+            ("HOMEPAGE", "https://example.com/a:b@c"),
+            ("EDITOR", "vim"),
+            ("MODEL_API_KEY", "wanted"),
+            ("KEYDEN_TOKEN", "never"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let keep = ["MODEL_API_KEY".to_string(), "KEYDEN_TOKEN".to_string()];
+        let env = child_env(current, &keep, "http://127.0.0.1:9/r/n", &[]);
+        let names: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "EDITOR",
+                "HOMEPAGE",
+                "KEYDEN_PROXY_URL",
+                "KEYDEN_SERVICES",
+                "MODEL_API_KEY"
+            ]
+        );
     }
 
     #[tokio::test]

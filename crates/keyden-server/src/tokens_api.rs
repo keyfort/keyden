@@ -150,11 +150,19 @@ pub(crate) async fn issue_github_token(
     headers: HeaderMap,
     Json(body): Json<GithubTokenRequest>,
 ) -> Result<Response, ApiError> {
+    if state.config.github_owners.is_empty() {
+        return Err(api_error(
+            &request_id,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "GitHub sign-in is off; set KEYDEN_GITHUB_OWNERS to the accounts you trust",
+        ));
+    }
     let jwks = github_jwks(&state, &request_id).await?;
     let claims = keyden_core::github::verify_github_token(
         &body.github_token,
         &jwks,
-        state.config.github_audience.as_deref(),
+        Some(&state.config.github_audience),
     )
     .map_err(|e| {
         let code = match e {
@@ -164,6 +172,20 @@ pub(crate) async fn issue_github_token(
         api_error(&request_id, StatusCode::UNAUTHORIZED, code, e.to_string())
     })?;
     let principal = keyden_core::github::principal_from_claims(&claims);
+    let owner = principal
+        .attributes
+        .get("repository")
+        .and_then(|r| r.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !state.config.github_owners.contains(&owner) {
+        return Err(api_error(
+            &request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            format!("GitHub account '{owner}' is not in KEYDEN_GITHUB_OWNERS"),
+        ));
+    }
 
     // Idempotent replay — same store as /v1/token, scoped to the
     // resolved principal.

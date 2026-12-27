@@ -117,7 +117,7 @@ rules:
 | `access.upstreams` | list of host/`host:port` globs | optional — egress allowlist for `proxy` delivery; empty/absent = any host. The *first* matching rule governs, same as delivery |
 | `access.actions` | list of `"METHOD host[/path/glob]"` strings | optional — HTTP method+host+path capability patterns (gateway `/p` calls). A rule whose `access.actions` is non-empty matches **only** requests satisfying at least one pattern |
 | `access.action_quotas` | map of action pattern → `"N/unit"` | optional — per-principal fixed-window rate limits on matched actions (units: `second(s)`/`s`, `minute(s)`/`m`, `hour(s)`/`h`, `day(s)`/`d`). Most specific matching pattern wins; violations return `429 RATE_LIMITED` + signed `quota_exceeded` receipt |
-| `approval_binding` | `none` \| `exact_request` | optional, default `none` — `exact_request` binds approval to the exact method/host/path/query/body hash; grant is single-use and request-specific |
+| `approval_binding` | `none` \| `exact_request` | optional, default `none` — `exact_request` binds approval to the exact method, host, path, query, body, and headers; grant is single-use and request-specific |
 | `when.time` | `"HH:MM-HH:MM"` daily window OR cron expression | optional |
 | `when.source_cidr` | list of CIDRs | optional |
 | `when.env` | environment name | optional — matches `principal.attributes.env` |
@@ -155,10 +155,24 @@ When a request arrives through a service alias (`/p/stripe/v1/charges`), the pol
     min_approvals: 2
 ```
 
-- **Pattern syntax**: `"METHOD host[/path/glob]"` where method may be `*` and the host may be `*` or a glob; the optional path supports `*`/`?` globs. Examples: `"GET api.stripe.com/v1/charges*"`, `"POST api.stripe.com/v1/refunds"`, `"DELETE *"` (any host/path). Method is case-insensitive; path matching is case-sensitive and runs against the canonicalized path (traversal and ambiguous encodings rejected before matching).
+- **Pattern syntax**: `"METHOD host[/path/glob]"` where method may be `*` and the host may be `*` or a glob; the optional path supports `*`/`?` globs. Examples: `"GET api.stripe.com/v1/charges*"`, `"POST api.stripe.com/v1/refunds"`, `"DELETE *"` (any host/path). Method is case-insensitive. Paths are matched after normalization, and traversal and ambiguous encodings are rejected. An `allow` rule matches the path exactly as normalized. A `deny` or `require_approval` rule also matches other spellings that APIs often accept: another letter case, a trailing slash, and `;parameters`.
 - **Fail-closed**: a rule with non-empty `access.actions` that does not match the request's action yields **no grant** — evaluation falls through to the next rule. A `deny` rule with matching `access.actions` denies only that action; `*` in `actions` covers all.
-- **`approval_binding: exact_request`**: the approval is bound to `sha256(method + host + canonical_path + query + body)`. The bound grant is **single-use** — `POST /v1/approvals/{id}/use` consumes it atomically; tampered or replayed uses fail closed. `approval_binding` only applies to `require_approval` rules (lint warns otherwise).
+- **`approval_binding: exact_request`**: the approval is bound to the method, host, path, query, body, and the headers that can change what the request does. The bound grant is **single-use** — `POST /v1/approvals/{id}/use` consumes it atomically; tampered or replayed uses fail closed. `approval_binding` only applies to `require_approval` rules (lint warns otherwise).
 - **Live approvals**: a request denied by `exact_request` binding can be approved in-band — the gateway holds the request for up to 120 seconds (`Prefer: wait=30` shortens it) until quorum reaches `min_approvals` or the approval expires. The granted request proceeds with the injected credential; the agent still never sees the secret.
+
+### Rules about the body (`when.body`)
+
+`when.body` tests fields of a JSON body, or of a form body such as Stripe's. `metadata[order]=7` is `metadata.order`, and plain numbers in a form count as numbers.
+
+```yaml
+- name: large-refunds-need-a-person
+  effect: require_approval
+  when:
+    body:
+      amount: { gt: 10000 }
+```
+
+Sometimes Keyden cannot tell: the body is not readable, a form repeats a field, or `amount` is the text `"5000"`, which the API may or may not turn into a number. Then the rule that restricts applies and the rule that allows does not.
 
 ### Global egress allowlist
 
@@ -170,7 +184,7 @@ egress:
 ```
 
 - Patterns: `host`, `host:port`, or `*.domain` wildcard. All policy files' `egress.allow` lists are unioned at load time.
-- Enforced on both `/p/{service}/*` and `/v1/proxy` before any credential injection; violations are audited and (on `/p`) return a signed `deny_egress` receipt.
+- Enforced on `/p/{service}/*` before any credential injection; violations are audited and return a signed `deny_egress` receipt.
 - Secret connectors stay read-only for agent traffic; the broker's only write path is OAuth token persistence (`store`/`delete` on the `Connector` trait) under `oauth_providers` config, scoped to token-set paths only.
 - Absent `egress` = unrestricted (backward compatible).
 

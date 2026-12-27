@@ -2,7 +2,7 @@
 //!
 //! mTLS workload identity (ADR-0008) + bearer JWT fallback, audit
 //! log, graceful shutdown, request IDs, rate limits, idempotency.
-//! Data plane: `/v1/inject`, `/v1/list`, `/v1/proxy`, approvals
+//! Data plane: `/v1/inject`, `/v1/list`, approvals
 //! (`/v1/approvals`, `/admin/v1/approvals`).
 
 mod access;
@@ -12,6 +12,8 @@ mod approvals_api;
 mod audit;
 mod audit_export;
 mod authn;
+mod authz;
+mod clock;
 mod config;
 mod data_plane;
 mod egress;
@@ -22,9 +24,9 @@ mod limits;
 mod local_auth;
 mod mcp_gateway;
 mod metrics;
+mod notify;
 mod oauth;
 mod policy_files;
-mod proxy;
 mod receipt;
 mod registry;
 mod request_context;
@@ -145,15 +147,6 @@ async fn main() -> anyhow::Result<()> {
             keyden_core::rbac::AdminRbacPolicy::empty()
         }
     };
-    for iss in &config.oidc_issuers {
-        if iss.audiences.is_empty() {
-            tracing::warn!(
-                issuer = %iss.issuer,
-                "OIDC issuer has empty audiences — set explicit audiences in production \
-                 to prevent cross-application token reuse"
-            );
-        }
-    }
     let rotation_jobs = rotator::jobs_from_env()?;
     if !rotation_jobs.is_empty() {
         tracing::info!(count = rotation_jobs.len(), "rotation jobs configured");

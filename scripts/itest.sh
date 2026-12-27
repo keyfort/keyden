@@ -89,24 +89,22 @@ check "agent write denied" '"kind":"DENY"' \
 check "aws-sm ref denied (no rule)" '"kind":"DENY"' \
   "$(post /admin/v1/explain '{"principal_id":"dev","secret_ref":"aws-sm/prod/db","operation":"read"}' -H "x-admin-token: $ADMIN")"
 
-echo "-- proxy + SSRF guards --"
-PROXY_BODY='{"secret_ref":"static/api-key","upstream":{"scheme":"http","host":"fake-upstream","port":9000,"path":"/echo","credential":{"type":"header","name":"Authorization","template":"Bearer {secret}"}}}'
-PROXY_OUT=$(post /v1/proxy "$PROXY_BODY" -H 'Idempotency-Key: itest-proxy-1')
-check "proxy injects credential upstream" "[REDACTED]" "$PROXY_OUT"
+echo "-- gateway --"
+PROXY_OUT=$(post /p/echo/echo '{"hello":1}')
+check "gateway attaches the credential" "[REDACTED]" "$PROXY_OUT"
 if [[ "$PROXY_OUT" == *"static-dev-value"* ]]; then
-  bad "proxy response leaked the secret"
+  bad "the reply leaked the secret"
 else
-  ok "proxy response does not echo the secret"
+  ok "the reply does not echo the secret"
 fi
-SSRF_BODY='{"secret_ref":"static/api-key","upstream":{"scheme":"http","host":"169.254.169.254","path":"/latest","credential":{"type":"header","name":"Authorization","template":"Bearer {secret}"}}}'
-check "SSRF: metadata endpoint denied" "PERMISSION_DENIED" \
-  "$(post /v1/proxy "$SSRF_BODY" -H 'Idempotency-Key: itest-ssrf-1')"
-VAULT_SSRF='{"secret_ref":"static/api-key","upstream":{"scheme":"http","host":"vault","port":8200,"path":"/v1/sys/health","credential":{"type":"header","name":"Authorization","template":"Bearer {secret}"}}}'
-check "SSRF: vault admin port denied" "PERMISSION_DENIED" \
-  "$(post /v1/proxy "$VAULT_SSRF" -H 'Idempotency-Key: itest-ssrf-2')"
-DEAD_BODY='{"secret_ref":"static/api-key","upstream":{"scheme":"http","host":"fake-upstream","port":1,"path":"/x","credential":{"type":"header","name":"Authorization","template":"Bearer {secret}"}}}'
-check "dead upstream -> error not crash" "BACKEND_ERROR" \
-  "$(post /v1/proxy "$DEAD_BODY" -H 'Idempotency-Key: itest-dead-1')"
+check "an upstream the policy does not list is denied" "PERMISSION_DENIED" \
+  "$(post /p/vault-admin/v1/sys/health '{}')"
+check "a repeated JSON key is refused" "VALIDATION" \
+  "$(post /p/echo/echo '{"amount":1,"amount":2}')"
+check "a method override is refused" "VALIDATION" \
+  "$(post /p/echo/echo '{}' -H 'X-HTTP-Method-Override: DELETE')"
+code "the generic proxy endpoint is gone" 404 -X POST "$URL/v1/proxy" -H "authorization: Bearer $AGENT"
+check "dead upstream -> error not crash" "BACKEND_ERROR" "$(post /p/dead/x '{}')"
 code "broker still healthy after upstream failure" 200 "$URL/healthz"
 
 echo "-- connectors --"

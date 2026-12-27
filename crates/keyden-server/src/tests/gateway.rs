@@ -222,23 +222,9 @@ async fn service_gateway_disables_redirects_and_forces_identity_encoding() {
 }
 
 #[tokio::test]
-async fn action_quotas_enforced_across_service_and_proxy_and_imds_blocked() {
+async fn action_quotas_are_shared_by_a_rule_and_imds_is_never_a_service() {
     let h = TestHarness::start().await;
     let agent_tok = h.token_for("agent:support-bot", PrincipalType::Agent, &[]);
-
-    // Extract upstream port from the configured stripe service.
-    let up_port: u16 = {
-        let resp = h
-            .client
-            .get(format!("{}/admin/v1/services", h.base_url))
-            .header("X-Admin-Token", &h.admin_token)
-            .send()
-            .await
-            .unwrap();
-        let v: serde_json::Value = resp.json().await.unwrap();
-        let up = v["data"][0]["upstream"].as_str().unwrap();
-        reqwest::Url::parse(up).unwrap().port().unwrap()
-    };
 
     // 1. Call 1 via `/p/stripe/v1/limited/a` succeeds (1/2 used).
     let r1 = h
@@ -250,52 +236,17 @@ async fn action_quotas_enforced_across_service_and_proxy_and_imds_blocked() {
         .unwrap();
     assert_eq!(r1.status(), 200);
 
-    // 2. Call 2 via `POST /v1/proxy` hits the SAME rule-scoped quota (2/2 used).
+    // 2. Another path under the same rule shares the quota (2/2 used).
     let r2 = h
-            .client
-            .post(format!("{}/v1/proxy", h.base_url))
-            .bearer_auth(&agent_tok)
-            .header("Idempotency-Key", "quota-proxy-1")
-            .json(&json!({
-                "secret_ref": "static/prod/stripe",
-                "method": "GET",
-                "upstream": {
-                    "scheme": "http",
-                    "host": "127.0.0.1",
-                    "port": up_port,
-                    "path": "/v1/limited/b",
-                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
+        .client
+        .get(format!("{}/p/stripe/v1/limited/b", h.base_url))
+        .bearer_auth(&agent_tok)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r2.status(), 200);
 
-    // 3. Call 3 via `POST /v1/proxy` MUST be 429 RATE_LIMITED with Retry-After!
-    let r3 = h
-            .client
-            .post(format!("{}/v1/proxy", h.base_url))
-            .bearer_auth(&agent_tok)
-            .header("Idempotency-Key", "quota-proxy-2")
-            .json(&json!({
-                "secret_ref": "static/prod/stripe",
-                "method": "GET",
-                "upstream": {
-                    "scheme": "http",
-                    "host": "127.0.0.1",
-                    "port": up_port,
-                    "path": "/v1/limited/c",
-                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-    assert_eq!(r3.status(), 429);
-    assert!(r3.headers().get("retry-after").is_some());
-
-    // 4. Call 4 via `/p/stripe/v1/limited/d` ALSO returns 429 + Retry-After + signed receipt.
+    // 3. The next call returns 429, Retry-After, and a signed receipt.
     let r4 = h
         .client
         .get(format!("{}/p/stripe/v1/limited/d", h.base_url))
@@ -309,27 +260,17 @@ async fn action_quotas_enforced_across_service_and_proxy_and_imds_blocked() {
     assert_eq!(body4["error"]["code"], "RATE_LIMITED");
     assert!(body4["error"]["details"]["receipt"].is_string());
 
-    // 5. Cloud metadata IP (169.254.169.254) is ALWAYS blocked on `/v1/proxy`
-    //    even when the policy explicitly listed it AND allow_private_egress = true.
-    let imds = h
-            .client
-            .post(format!("{}/v1/proxy", h.base_url))
-            .bearer_auth(&agent_tok)
-            .header("Idempotency-Key", "imds-blocked-1")
-            .json(&json!({
-                "secret_ref": "static/prod/stripe",
-                "method": "GET",
-                "upstream": {
-                    "scheme": "http",
-                    "host": "169.254.169.254",
-                    "path": "/latest/meta-data/",
-                    "credential": { "type": "header", "name": "Authorization", "template": "Bearer {secret}" }
-                }
-            }))
-            .send()
-            .await
-            .unwrap();
-    assert_eq!(imds.status(), 403);
-    let imds_body: serde_json::Value = imds.json().await.unwrap();
-    assert_eq!(imds_body["error"]["code"], "PERMISSION_DENIED");
+    // 4. Cloud metadata can never be a service, even with private
+    //    addresses allowed.
+    for host in ["169.254.169.254", "[::ffff:169.254.169.254]", "0xa9fea9fe"] {
+        let yaml = format!(
+            "services:\n  - name: imds\n    upstream: \"http://{host}\"\n    secret_ref: static/x\n    credential: {{type: header, name: X-Key}}\n"
+        );
+        let loaded = services::ServiceRegistry::from_yaml_with(
+            &yaml,
+            egress::EgressPolicy::AllowPrivate,
+            Duration::from_secs(5),
+        );
+        assert!(loaded.is_err(), "{host}");
+    }
 }

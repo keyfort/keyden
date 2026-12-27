@@ -12,7 +12,6 @@
 //!   `mcp.schema_drift` security audit & webhook events on mutation.
 
 use crate::error::ApiError;
-use crate::state::AppState;
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -23,11 +22,10 @@ use keyden_core::{
     mcp::{self, ListKind, McpError, McpErrorCode, McpRequestHeaders, PinMode, SchemaPinStore},
     policy::{self, EvalContext},
 };
-use keyden_types::{RequestContext, SecretRef};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Header carrying an MCP session identifier (`2025-03-26` .. `2025-11-25`).
@@ -316,18 +314,16 @@ pub fn api_error_to_mcp_response(err: ApiError, rpc_id: Option<Value>) -> Respon
 /// (supporting both `application/json` and `text/event-stream`), recording
 /// Prometheus counters and emitting `mcp.schema_drift` security audit + webhook
 /// events for any detected tool-poisoning / rug-pull mutations.
-#[allow(clippy::too_many_arguments)]
-pub async fn filter_discovery_response(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    service_name: &str,
-    service_host: &str,
-    secret_ref: &SecretRef,
-    mcp_cfg: &McpServiceConfig,
+pub(crate) async fn filter_discovery_response(
+    call: crate::services::call::Call<'_>,
     list_kind: ListKind,
     is_sse: bool,
     scrubbed_body: &[u8],
 ) -> mcp::FilterReport {
+    let (state, ctx, service_name) = (call.state, call.ctx, call.service_name);
+    let service_host = call.service.host.as_str();
+    let secret_ref = &call.service.secret_ref;
+    let mcp_cfg = &call.service.mcp;
     let base_eval = EvalContext::at(ctx.timestamp, ctx.source_ip);
 
     let report = {
@@ -388,7 +384,7 @@ pub async fn filter_discovery_response(
                 .insert("expected_schema_sha256".into(), exp.clone());
         }
         crate::audit::record_audit(state, ev).await;
-        crate::webhooks::emit(
+        crate::notify::emit(
             state,
             "mcp.schema_drift",
             json!({

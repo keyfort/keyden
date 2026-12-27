@@ -120,8 +120,10 @@ Response `200`:
 - Principal id is repo-scoped (`github:{owner}/{repo}`); workflow,
   environment, event, ref, actor, and run claims become **attributes**
   for `when.principal.match.attributes` policy matching.
-- `aud` is enforced when `KEYDEN_GITHUB_AUDIENCE` is set — pin it to
-  the workflow's `audience:` input. Unset accepts any audience (dev).
+- The exchange is off (`404`) until `KEYDEN_GITHUB_OWNERS` lists the
+  accounts you trust, such as `myorg,myuser`. GitHub signs these tokens for
+  every repository, and the caller picks the audience.
+- `aud` must equal `KEYDEN_GITHUB_AUDIENCE` (default `keyden`).
 - CLI: `keyden auth github` performs the whole exchange inside a job.
 
 ### 2.1b Generic OIDC exchange (Kubernetes SA tokens)
@@ -198,50 +200,11 @@ Response `200`:
 - `format: "env"` exists for CLI convenience.
 - Response carries `Cache-Control: no-store` and `X-Broker-Secret: ephemeral`.
 
-### 2.3 Proxy
+### 2.3 Calling an API
 
-Broker attaches the credential and forwards upstream (Mode B — preferred for agents and services).
+Agents and services call an API through a **registered service** (§2.3a). The operator decides where each key may be sent and how it is attached. A caller never can. The earlier `POST /v1/proxy`, where the caller named the host and the header, is gone for that reason.
 
-```
-POST /v1/proxy
-Idempotency-Key: <uuid>
-```
-
-Request:
-
-```json
-{
-  "secret_ref": "aws-sm/prod/api/key",
-  "upstream": {
-    "scheme": "https",
-    "host": "api.stripe.com",
-    "port": 443,
-    "path": "/v1/charges",
-    "credential": {
-      "type": "header",
-      "name": "Authorization",
-      "template": "Bearer {secret}"
-    }
-  },
-  "method": "POST",
-  "headers": { "Content-Type": "application/json" },
-  "body": "<base64 or raw depending on content-type>"
-}
-```
-
-`credential.type` variants: `header` (template with `{secret}` placeholder), `query` (`?api_key={secret}`), `basic` (`{username}:{password}` split — for JSON secrets with both fields), `cookie` (raw `name=value; …` string, `{"name","value"}`, `{"pairs":[…]}`, or `[{name,value}]`), `headers` (JSON object or `[{name,value}]` array mapping every header from one secret), and `oauth` (`{type: oauth, provider: <name>}` resolved against `oauth_providers` in services.yaml — see below). Cookie JSON objects are never read as cookie-name maps. Services may also set `extra_headers: {Name: value}` for static headers sent beside the credential; names colliding with credential or hop-by-hop headers, and values containing CR/LF/NUL, are rejected at load.
-
-Response `200`:
-
-```json
-{
-  "status_code": 200,
-  "headers": { "content-type": "application/json" },
-  "body": "..."
-}
-```
-
-**v1 scope**: HTTP/HTTPS upstreams, request/response bodies ≤ 1MB, upstream timeout 30s (configurable per-policy). Streaming, websocket, and DB-protocol proxying are Phase 2 — the `upstream` object is versioned to allow extension without breaking v1 clients.
+`credential.type` in services.yaml is one of: `header` (template with a `{secret}` placeholder), `query`, `basic` (a JSON secret with `username` and `password`), `cookie` (raw `name=value; …` string, `{"name","value"}`, `{"pairs":[…]}`, or `[{name,value}]`), `headers` (a JSON object or `[{name,value}]` array that maps several headers from one secret), and `oauth` (`{type: oauth, provider: <name>}`, resolved against `oauth_providers`, see below). Cookie JSON objects are never read as cookie-name maps. Services may also set `extra_headers: {Name: value}` for static headers sent beside the credential. Names that collide with credential or hop-by-hop headers, and values containing CR/LF/NUL, are rejected at load.
 
 ### 2.3a Service Gateway (`/p/{service}`)
 
@@ -254,7 +217,8 @@ X-Keyden-Token: <jwt|kd_sess_...>    # preferred when the SDK owns Authorization
 ```
 
 - `{service}` resolves via `KEYDEN_SERVICES_FILE` (see `examples/services.yaml`) to `{upstream_base, credential_template, actions_enabled}`.
-- The request path + query is forwarded verbatim to `upstream_base`; caller-supplied headers/params colliding with the credential name are stripped.
+- The path is normalized before policy sees it, and the API gets that same path. The query is forwarded as sent. Caller-supplied headers and parameters that collide with the credential are stripped, and so are all `X-Keyden-*` headers.
+- Refused with `400`: `X-HTTP-Method-Override` and similar headers, a `_method` parameter, and JSON bodies that repeat a key.
 - OAuth-backed services (`credential.type: oauth`) resolve the token set from the named provider in `services.yaml` (`oauth_providers`: `authorize_url`, `token_url`, `client_id`, `client_secret`, `redirect_uri`, `scopes`, `token_auth`, `token_format`, `pkce`, `account_url`), refresh when expired, and fail closed when the stored token is rejected. Connect with `GET /admin/v1/oauth/{service}/authorize` or in the console under Services.
 - Injected credentials + rendered values are scrubbed from upstream **response** bodies/headers before reaching the caller.
 - Upstream host must satisfy global `egress.allow` (POLICY.md §4) — violations return `403` + signed `deny_egress` receipt.
@@ -264,6 +228,8 @@ X-Keyden-Token: <jwt|kd_sess_...>    # preferred when the SDK owns Authorization
 ```
 Prefer: wait=30                     # hold for up to N seconds (default and max 120)
 ```
+
+The approval covers the method, host, path, query, body, and every header that can change what the request does, such as `Stripe-Account`. Tracing, caching, and client-identification headers and `Idempotency-Key` are left out, so an SDK can retry.
 
 The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. On success the response carries `X-Keyden-Approval-Id`; the bound grant is single-use. `412` = approval denied/expired; `429` = wait cap or queue full.
 
@@ -364,7 +330,7 @@ Response `202`:
 }
 ```
 
-**Use** `POST /v1/approvals/{id}/use` — returns a short-lived **grant token** (≤ grant TTL, ≤ 1h hard cap) that the caller then uses on `/v1/inject` or `/v1/proxy` exactly like a normal access token but scoped to that one secret_ref. This fixes the earlier design flaw where approval was bound to inject only.
+**Use** `POST /v1/approvals/{id}/use` — returns a short-lived **grant token** (≤ grant TTL, ≤ 1h hard cap) that the caller then uses on `/v1/inject` exactly like a normal access token but scoped to that one secret_ref. This fixes the earlier design flaw where approval was bound to inject only.
 
 ```json
 { "grant_token": "brk_gr_...", "expires_at": "...", "secret_ref": "..." }
@@ -405,7 +371,7 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 | `/admin/v1/approvals` | GET | List pending approvals (cursor-paginated) |
 | `/admin/v1/approvals/{id}/decision` | POST | Approve/deny (idempotency-key required) |
 | `/admin/v1/agents` | GET | List registered agent principals + attributes (cursor-paginated) |
-| `/admin/v1/audit` | GET | Query audit events (filterable, cursor-paginated) |
+| `/admin/v1/audit` | GET | Query audit events, newest first (filterable, cursor-paginated) |
 | `/admin/v1/audit/verify` | GET | Verify hash-chain integrity |
 | `/admin/v1/connectors` | GET | Connector health/status |
 | `/admin/v1/principals/{id}/disable` | POST | Disable a workload/agent identity |
@@ -479,28 +445,14 @@ let client = BrokerClient::new(std::env::var("BROKER_TOKEN")?);
 // Inject mode
 let secret = client.inject("aws-sm/prod/db/password").await?;
 
-// Proxy mode — preferred
-let resp = client.proxy(ProxyRequest {
-    secret_ref: "aws-sm/prod/api/key".into(),
-    upstream: Upstream {
-        scheme: "https".into(), host: "api.stripe.com".into(),
-        path: "/v1/charges".into(),
-        credential: Credential::header("Authorization", "Bearer {secret}"),
-    },
-    method: "POST".into(), body: payload,
-}).await?;
+// Through a service — preferred, the key stays in the broker
+let resp = client.call("stripe", Method::POST, "/v1/refunds", Some(&body)).await?;
 ```
 
 ```typescript
 // TypeScript SDK — same surface
-const client = new BrokerClient({ token: process.env.BROKER_TOKEN });
-const resp = await client.proxy({
-  secretRef: "aws-sm/prod/api/key",
-  upstream: { host: "api.stripe.com", path: "/v1/charges",
-              credential: { type: "header", name: "Authorization",
-                            template: "Bearer {secret}" } },
-  method: "POST", body: payload,
-});
+const client = new KeydenClient(url, process.env.KEYDEN_TOKEN!);
+const resp = await client.call("stripe", "/v1/refunds", { method: "POST", body });
 ```
 
 ## 8. Versioning & Compatibility

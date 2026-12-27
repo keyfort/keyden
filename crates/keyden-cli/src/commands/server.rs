@@ -74,7 +74,7 @@ pub(crate) fn init() -> anyhow::Result<()> {
 }
 
 /// `keyden-server` beside this binary, else on `PATH`.
-fn server_binary() -> anyhow::Result<PathBuf> {
+pub(super) fn server_binary() -> anyhow::Result<PathBuf> {
     const NAME: &str = "keyden-server";
     let beside = std::env::current_exe()
         .ok()
@@ -362,7 +362,19 @@ pub(crate) async fn ui(url: Option<&str>, print: bool) -> anyhow::Result<()> {
         note("this link signs in once and expires in 60 seconds");
         return Ok(());
     }
-    if super::open_browser(&link).is_err() {
+    // Other users can read command lines, and the code signs in as the
+    // operator. So the browser gets a private file that leads to the link.
+    let opened = home().and_then(|home| {
+        let page = home.state().join("open-console.html");
+        let html = format!(
+            "<!doctype html><meta charset=utf-8><meta name=referrer content=no-referrer>\
+             <title>Keyden</title><script>location.replace({})</script>",
+            serde_json::to_string(&link)?
+        );
+        write_private_atomic(&page, html.as_bytes())?;
+        Ok(super::open_browser(&format!("file://{}", page.display()))?)
+    });
+    if opened.is_err() {
         println!("{link}");
         note("no browser opened here; open the link yourself within 60 seconds");
         return Ok(());

@@ -1,17 +1,21 @@
 //! The `/p/{service}` data path: authorize, inject, dispatch, stream.
 
+use crate::access::audit_decision;
 use crate::access::decision_with_grant;
-use crate::audit::audit_decision;
 use crate::error::{api_error, ApiError};
-use crate::services::approval::{consume_bound_approval, open_and_wait_bound_approval};
-use crate::services::mcp::handle_mcp;
-use crate::services::receipts::{
-    deny_receipt, quota_exceeded_error, record_proxy_audit_and_receipt,
+use crate::services::approval::{consume_bound_approval, request_approval};
+use crate::services::call::{Action, Approved, Call, Permit};
+use crate::services::credential::{
+    render_credential, try_inject_header, RenderedCredential, HOP_BY_HOP,
 };
+use crate::services::forward;
+use crate::services::mcp::handle_mcp;
+use crate::services::receipts::{quota_exceeded, record_call, refuse};
 use crate::services::registry::{
     Service, ServiceCredential, ServiceProtocol, APPROVAL_ID_HEADER, DEFAULT_BOUND_TTL_SECS,
     MAX_BOUND_TTL_SECS, MAX_REQ_BODY,
 };
+use crate::services::scrub;
 use crate::state::AppState;
 use axum::{
     body::{Body, Bytes},
@@ -21,8 +25,9 @@ use axum::{
     Extension, Json,
 };
 use keyden_connectors::ConnectorError;
+use keyden_core::payload::Payload;
 use keyden_core::{
-    policy::{self, Action, Delivery, EvalContext},
+    policy::{self, Delivery, EvalContext},
     token::GrantScope,
 };
 use keyden_types::{Operation, RequestContext};
@@ -39,63 +44,11 @@ pub(crate) struct ApprovalRuleMeta {
     pub(crate) ttl_secs: u64,
 }
 
-pub(crate) struct BoundApprovalRecord {
-    pub(crate) approval_id: String,
-    pub(crate) receipt_entry: serde_json::Value,
-}
-
-/// Resolved, canonicalized action envelope fed into the shared
-/// `authorize_action` kernel (used identically by `protocol: http` and
-/// `protocol: mcp`).
-pub(crate) struct ActionEnvelope<'a> {
-    pub(crate) service_name: &'a str,
-    pub(crate) service: &'a Service,
-    /// Policy capability action (`GET host/v1/customers` or `MCP host/tools/refund_charge`).
-    pub(crate) action: Action,
-    /// Concrete HTTP method dispatched upstream (`GET`, `POST`, etc.).
-    pub(crate) http_method: &'a str,
-    /// Concrete HTTP path dispatched upstream (e.g., `/v1/refunds` or `/mcp`).
-    pub(crate) http_path: &'a str,
-    /// Optional raw query string.
-    pub(crate) raw_query: Option<&'a str>,
-    /// Body exactly as received, for the approver to read.
-    pub(crate) raw_body: &'a [u8],
-    /// Label stored in `BoundRequest.method` and audit `method` (`POST` or `MCP`).
-    pub(crate) audit_method: &'a str,
-    /// Label stored in `BoundRequest.path` and audit `path` (`/v1/refunds` or `/tools/refund_charge`).
-    pub(crate) audit_path: &'a str,
-    /// Tamper-proof request digest bound into `exact_request` approvals & receipts.
-    pub(crate) request_hash: String,
-    /// SHA-256 hex of raw request bytes (never raw plaintext).
-    pub(crate) body_sha256: String,
-    /// Optional parsed JSON payload for `when.body` predicates.
-    pub(crate) predicate_body: Option<serde_json::Value>,
-}
-
-/// Type-state execution permit — **can only be constructed by
-/// [`authorize_action`]** after kill-switch, policy, rule upstreams, global
-/// egress allowlist, per-action quota, and (when required) single-use burned
-/// approval have ALL passed. `send_upstream` requires a permit so no code path
-/// can accidentally reach secret injection without full governance.
-pub(crate) struct ExecutionPermit {
-    pub(crate) decision: policy::Decision,
-    pub(crate) grant_used: bool,
-    pub(crate) bound_record: Option<BoundApprovalRecord>,
-}
-
-/// Type-state permit for safe MCP lifecycle / discovery calls (`initialize`,
-/// `ping`, `tools/list`, `resources/list`, `prompts/list`, session `DELETE`/`GET`)
-/// after kill-switch, inject rate limit, `has_mcp_service_access`, and global
-/// egress allowlist have ALL passed.
-pub(crate) struct McpLifecyclePermit {
-    pub(crate) _private: (),
-}
-
 pub(crate) struct UpstreamExchange {
     pub(crate) status: reqwest::StatusCode,
     pub(crate) headers: HeaderMap,
     pub(crate) raw_resp: reqwest::Response,
-    pub(crate) needle_set: Arc<crate::proxy::NeedleSet>,
+    pub(crate) needle_set: Arc<scrub::NeedleSet>,
     pub(crate) elapsed_ms: u64,
 }
 
@@ -220,7 +173,7 @@ pub async fn check(
             )
         })?;
     let method = body.method.trim().to_ascii_uppercase();
-    if !crate::proxy::ALLOWED_METHODS.contains(&method.as_str()) {
+    if !forward::ALLOWED_METHODS.contains(&method.as_str()) {
         return Err(api_error(
             &ctx.request_id,
             StatusCode::BAD_REQUEST,
@@ -247,13 +200,18 @@ pub async fn check(
         .as_ref()
         .map(|v| Bytes::from(v.to_string()))
         .unwrap_or_default();
-    let action = Action {
+    let action = policy::Action {
         method: method.clone(),
         host: service.host.clone(),
         path: graphql_policy_path(&full_path, &body_bytes),
     };
-    let mut eval = EvalContext::at(ctx.timestamp, ctx.source_ip).with_action(action.clone());
-    eval.body = body.body.clone();
+    let payload = match body.body {
+        Some(fields) => Payload::Fields(fields),
+        None => Payload::Empty,
+    };
+    let eval = EvalContext::at(ctx.timestamp, ctx.source_ip)
+        .with_action(action.clone())
+        .with_payload(payload);
     let decision = {
         let policies = state.policies.read().unwrap();
         policy::evaluate(
@@ -299,7 +257,7 @@ pub async fn handle(
 ) -> Result<Response, ApiError> {
     // ---- Validate method + body size ----
     let method_str = method.as_str().to_ascii_uppercase();
-    if !crate::proxy::ALLOWED_METHODS.contains(&method_str.as_str()) {
+    if !forward::ALLOWED_METHODS.contains(&method_str.as_str()) {
         return Err(api_error(
             &ctx.request_id,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -371,62 +329,52 @@ pub async fn handle(
     };
     let raw_query = uri.query().filter(|q| !q.is_empty());
 
+    forward::refuse_overrides(&headers, raw_query, &Payload::Empty)
+        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+
+    let call = Call {
+        state: &state,
+        ctx: &ctx,
+        grant: grant.as_ref(),
+        service_name,
+        service: &service,
+        method: &method_str,
+        path: &full_path,
+        query: raw_query,
+        headers: &headers,
+        body: &body,
+    };
     match service.protocol {
-        ServiceProtocol::Http => {
-            handle_http(
-                &state,
-                &ctx,
-                grant.as_ref(),
-                service_name,
-                &service,
-                &method_str,
-                &full_path,
-                raw_query,
-                &headers,
-                &body,
-            )
-            .await
-        }
-        ServiceProtocol::Mcp => Ok(handle_mcp(
-            &state,
-            &ctx,
-            grant.as_ref(),
-            service_name,
-            &service,
-            &method_str,
-            &full_path,
-            raw_query,
-            &headers,
-            &body,
-        )
-        .await),
+        ServiceProtocol::Http => handle_http(call).await,
+        ServiceProtocol::Mcp => Ok(handle_mcp(call).await),
     }
 }
 
-/// Shared authorization kernel: evaluates kill-switch, rate limits, policy
-/// (`access.actions` + `when.body`), rule upstreams, global egress, pre-approval
-/// & post-approval `action_quotas`, and live/replay `exact_request` approvals.
-pub(crate) async fn authorize_action(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    grant: Option<&GrantScope>,
-    headers: &HeaderMap,
-    env: &ActionEnvelope<'_>,
-) -> Result<ExecutionPermit, ApiError> {
-    // ---- Pre-policy kill switch + rate limit ----
-    crate::access::ensure_principal_active(state, ctx, Some(&env.service.secret_ref)).await?;
-    crate::data_plane::check_inject_limit(state, ctx).await?;
+/// Decide one call: kill switch, policy, allowed upstreams, quotas, and
+/// any approval of this exact request.
+pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit, ApiError> {
+    let Call {
+        state,
+        ctx,
+        grant,
+        service,
+        headers,
+        ..
+    } = call;
+
+    // ---- Kill switch ----
+    crate::access::ensure_principal_active(state, ctx, Some(&service.secret_ref)).await?;
 
     // ---- Policy evaluation (secrets + delivery + actions + when.body + upstreams) ----
     let (decision, grant_used, permitted, egress_permitted, approval_meta) = {
-        let mut eval =
-            EvalContext::at(ctx.timestamp, ctx.source_ip).with_action(env.action.clone());
-        eval.body = env.predicate_body.clone();
+        let eval = EvalContext::at(ctx.timestamp, ctx.source_ip)
+            .with_action(action.target.clone())
+            .with_payload(action.payload.clone());
         let policies = state.policies.read().unwrap();
         let (decision, grant_used) = decision_with_grant(
             &policies,
             &ctx.principal,
-            &env.service.secret_ref,
+            &service.secret_ref,
             Operation::Read,
             Some(Delivery::Proxy),
             &eval,
@@ -440,23 +388,22 @@ pub(crate) async fn authorize_action(
         let allowlist = policy::governing_upstreams(
             &policies,
             &ctx.principal,
-            &env.service.secret_ref,
+            &service.secret_ref,
             Operation::Read,
             Some(Delivery::Proxy),
             &eval,
             governing_effect,
         );
         let permitted = allowlist
-            .is_none_or(|list| policy::upstream_allowed(list, &env.service.host, env.service.port));
-        let egress_permitted = policy::global_egress_allowlist(&policies).is_none_or(|list| {
-            policy::upstream_allowed(&list, &env.service.host, env.service.port)
-        });
+            .is_none_or(|list| policy::upstream_allowed(list, &service.host, service.port));
+        let egress_permitted = policy::global_egress_allowlist(&policies)
+            .is_none_or(|list| policy::upstream_allowed(&list, &service.host, service.port));
 
         let approval_meta = if decision.kind == policy::DecisionKind::RequireApproval {
             policy::matching_rule(
                 &policies,
                 &ctx.principal,
-                &env.service.secret_ref,
+                &service.secret_ref,
                 Operation::Read,
                 Some(Delivery::Proxy),
                 &eval,
@@ -491,118 +438,22 @@ pub(crate) async fn authorize_action(
         .secret_request("proxy", crate::access::decision_label(&decision.kind));
 
     if decision.kind == policy::DecisionKind::Deny {
-        let sealed = audit_decision(
-            state,
-            ctx,
-            "secret.proxy.denied",
-            &env.service.secret_ref,
-            &decision,
-        )
-        .await;
-        let receipt = deny_receipt(
-            state,
-            env.service_name,
-            env.service,
-            env.audit_method,
-            env.audit_path,
-            env.raw_query,
-            &env.request_hash,
-            &env.body_sha256,
-            ctx,
-            &decision,
-            "deny",
-            sealed
-                .as_ref()
-                .and_then(|e| e.hash.as_deref())
-                .unwrap_or(""),
-        );
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            decision.reason,
-        )
-        .with_details(json!({ "receipt": receipt })));
+        return Err(refuse(call, action, &decision, "deny").await);
     }
-    if !permitted {
-        let mut d = decision.clone();
-        d.kind = policy::DecisionKind::Deny;
-        d.reason = format!(
-            "upstream '{}:{}' not permitted by policy upstreams",
-            env.service.host, env.service.port
-        );
-        let sealed = audit_decision(
-            state,
-            ctx,
-            "secret.proxy.denied",
-            &env.service.secret_ref,
-            &d,
-        )
-        .await;
-        let receipt = deny_receipt(
-            state,
-            env.service_name,
-            env.service,
-            env.audit_method,
-            env.audit_path,
-            env.raw_query,
-            &env.request_hash,
-            &env.body_sha256,
-            ctx,
-            &d,
-            "deny_upstream",
-            sealed
-                .as_ref()
-                .and_then(|e| e.hash.as_deref())
-                .unwrap_or(""),
-        );
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            d.reason,
-        )
-        .with_details(json!({ "receipt": receipt })));
-    }
-    if !egress_permitted {
-        let mut d = decision.clone();
-        d.kind = policy::DecisionKind::Deny;
-        d.reason = format!(
-            "upstream '{}:{}' blocked by global egress policy",
-            env.service.host, env.service.port
-        );
-        let sealed = audit_decision(
-            state,
-            ctx,
-            "secret.proxy.denied",
-            &env.service.secret_ref,
-            &d,
-        )
-        .await;
-        let receipt = deny_receipt(
-            state,
-            env.service_name,
-            env.service,
-            env.audit_method,
-            env.audit_path,
-            env.raw_query,
-            &env.request_hash,
-            &env.body_sha256,
-            ctx,
-            &d,
-            "deny_egress",
-            sealed
-                .as_ref()
-                .and_then(|e| e.hash.as_deref())
-                .unwrap_or(""),
-        );
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            d.reason,
-        )
-        .with_details(json!({ "receipt": receipt })));
+    let blocked = if !permitted {
+        Some(("not permitted by policy upstreams", "deny_upstream"))
+    } else if !egress_permitted {
+        Some(("blocked by global egress policy", "deny_egress"))
+    } else {
+        None
+    };
+    if let Some((why, label)) = blocked {
+        let decision = policy::Decision {
+            kind: policy::DecisionKind::Deny,
+            reason: format!("upstream '{}:{}' {why}", service.host, service.port),
+            ..decision
+        };
+        return Err(refuse(call, action, &decision, label).await);
     }
 
     // ---- Pre-check per-action quota before live approvals ----
@@ -610,34 +461,20 @@ pub(crate) async fn authorize_action(
         if let Some(q) = &decision.action_quota {
             let key = crate::limits::action_quota_key(&ctx.principal.id, &decision, q);
             if let Err(retry_after) = state.rate.lock().await.check(&key, q.max) {
-                return Err(quota_exceeded_error(
-                    state,
-                    env.service_name,
-                    env.service,
-                    env.audit_method,
-                    env.audit_path,
-                    env.raw_query,
-                    &env.request_hash,
-                    &env.body_sha256,
-                    ctx,
-                    &decision,
-                    q,
-                    retry_after,
-                )
-                .await);
+                return Err(quota_exceeded(call, action, &decision, q, retry_after).await);
             }
         }
     }
 
     // ---- Live approval-on-the-wire (`approval_binding: exact_request`) ----
-    let mut bound_record: Option<BoundApprovalRecord> = None;
+    let mut approval: Option<Approved> = None;
     if decision.kind == policy::DecisionKind::RequireApproval {
         let Some(meta) = approval_meta.filter(|m| m.exact_binding) else {
             audit_decision(
                 state,
                 ctx,
                 "secret.proxy.denied",
-                &env.service.secret_ref,
+                &service.secret_ref,
                 &decision,
             )
             .await;
@@ -658,39 +495,22 @@ pub(crate) async fn authorize_action(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            bound_record = Some(
+            approval = Some(
                 consume_bound_approval(
                     state,
                     ctx,
-                    &env.service.secret_ref,
-                    &env.request_hash,
+                    &service.secret_ref,
+                    &action.request_hash,
                     provided_id,
                 )
                 .await?,
             );
         } else {
-            bound_record = Some(
-                open_and_wait_bound_approval(
-                    state,
-                    ctx,
-                    env.service_name,
-                    env.service,
-                    env.audit_method,
-                    env.audit_path,
-                    &env.request_hash,
-                    &env.body_sha256,
-                    env.raw_query,
-                    env.raw_body,
-                    headers,
-                    meta,
-                    &decision,
-                )
-                .await?,
-            );
+            approval = Some(request_approval(call, action, meta, &decision).await?);
         }
 
         // Re-check kill switch + secret quarantine right before forwarding.
-        crate::access::ensure_principal_active(state, ctx, Some(&env.service.secret_ref)).await?;
+        crate::access::ensure_principal_active(state, ctx, Some(&service.secret_ref)).await?;
     }
 
     // ---- Per-action quota (access.action_quotas) ----
@@ -698,61 +518,39 @@ pub(crate) async fn authorize_action(
         let key = crate::limits::action_quota_key(&ctx.principal.id, &decision, q);
         let window = Duration::from_secs(q.window_secs);
         if let Err(retry_after) = state.rate.lock().await.hit(&key, q.max, window) {
-            return Err(quota_exceeded_error(
-                state,
-                env.service_name,
-                env.service,
-                env.audit_method,
-                env.audit_path,
-                env.raw_query,
-                &env.request_hash,
-                &env.body_sha256,
-                ctx,
-                &decision,
-                q,
-                retry_after,
-            )
-            .await);
+            return Err(quota_exceeded(call, action, &decision, q, retry_after).await);
         }
     }
 
-    Ok(ExecutionPermit {
+    Ok(Permit {
         decision,
         grant_used,
-        bound_record,
+        approval,
     })
 }
 
-/// Shared upstream injector & header scrubber.
-///
-/// Only callable with a valid permit (`ExecutionPermit` or `McpLifecyclePermit`)
-/// so no unapproved request can ever fetch secrets or reach the upstream pool.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn dispatch_service_upstream(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    service: &Service,
-    http_method: &str,
-    http_path: &str,
-    raw_query: Option<&str>,
-    headers: &HeaderMap,
-    body: &Bytes,
-    credential_headers: &crate::proxy::RenderedCredential,
+/// Build and send the request with the credential attached.
+async fn dispatch(
+    call: Call<'_>,
+    credential: &RenderedCredential,
 ) -> Result<reqwest::Response, ApiError> {
-    let url = build_service_url(
+    let Call {
+        state,
+        ctx,
         service,
-        http_path,
-        raw_query,
-        &credential_headers.query_param,
-    )
-    .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+        headers,
+        body,
+        ..
+    } = call;
+    let url = build_service_url(service, call.path, call.query, &credential.query_param)
+        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
 
     let client = service
         .custom_client
         .as_ref()
         .unwrap_or(&state.proxy_client);
     let mut req = client.request(
-        reqwest::Method::from_bytes(http_method.as_bytes()).map_err(|_| {
+        reqwest::Method::from_bytes(call.method.as_bytes()).map_err(|_| {
             api_error(
                 &ctx.request_id,
                 StatusCode::BAD_REQUEST,
@@ -767,38 +565,16 @@ pub(crate) async fn dispatch_service_upstream(
     for (name, value) in &service.extra_headers {
         injected.insert(name.clone(), (name.clone(), value.clone()));
     }
-    for (k, v) in &credential_headers.headers {
+    for (k, v) in &credential.headers {
         injected.insert(k.to_ascii_lowercase(), (k.clone(), v.clone()));
     }
-    let injected_headers: Vec<String> = injected.keys().cloned().collect();
-    for (k, v) in headers {
-        let name = k.as_str().to_ascii_lowercase();
-        if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
-            || matches!(
-                name.as_str(),
-                "host"
-                    | "content-length"
-                    | "accept-encoding"
-                    | "authorization"
-                    | "prefer"
-                    | "x-keyden-receipt"
-                    | "x-keyden-approval-id"
-                    | "x-admin-token"
-            )
-            || injected_headers.iter().any(|h| h == &name)
-        {
-            continue;
-        }
-        if let (Ok(n), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
-        ) {
-            req = req.header(n, val);
-        }
+    let injected_names: Vec<String> = injected.keys().cloned().collect();
+    for (name, value) in forward::forwarded(headers, &injected_names) {
+        req = req.header(name.clone(), value.clone());
     }
     req = req.header("accept-encoding", "identity");
     for (name, value) in injected.values() {
-        req = crate::proxy::try_inject_header(req, name, value)
+        req = try_inject_header(req, name, value)
             .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
     }
     if !body.is_empty() {
@@ -819,22 +595,21 @@ pub(crate) async fn dispatch_service_upstream(
             } else {
                 "BACKEND_ERROR"
             },
-            format!("upstream request failed: {e}"),
+            // The URL can hold a query credential, so it stays out.
+            format!("upstream request failed: {}", e.without_url()),
         )
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_upstream_permitted(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    service: &Service,
-    http_method: &str,
-    http_path: &str,
-    raw_query: Option<&str>,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> Result<UpstreamExchange, ApiError> {
+/// Fetch the credential and send the call. The permit is unused here on
+/// purpose: needing one is what stops an unauthorized call from compiling.
+pub(crate) async fn send(call: Call<'_>, _permit: &Permit) -> Result<UpstreamExchange, ApiError> {
+    let Call {
+        state,
+        ctx,
+        service,
+        ..
+    } = call;
     // ---- Fetch secret + render credential (never logged) ----
     let connector = state
         .connectors
@@ -877,8 +652,7 @@ pub(crate) async fn send_upstream_permitted(
                         other.to_string(),
                     ),
                 })?;
-            let static_cred = other.as_proxy().expect("non-oauth credential");
-            let rendered = crate::proxy::render_credential(&static_cred, &value).map_err(|e| {
+            let rendered = render_credential(other, &value).map_err(|e| {
                 api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e)
             })?;
             (value, rendered)
@@ -887,18 +661,7 @@ pub(crate) async fn send_upstream_permitted(
 
     // ---- Build + send upstream request ----
     let started = Instant::now();
-    let mut upstream_resp = dispatch_service_upstream(
-        state,
-        ctx,
-        service,
-        http_method,
-        http_path,
-        raw_query,
-        headers,
-        body,
-        &credential_headers,
-    )
-    .await?;
+    let mut upstream_resp = dispatch(call, &credential_headers).await?;
 
     // Provider refused the access token before local expiry (revocation,
     // Salesforce-style session timeout). Refresh once and retry, matching
@@ -918,18 +681,7 @@ pub(crate) async fn send_upstream_permitted(
             {
                 Ok(rendered) => {
                     credential_headers = rendered;
-                    upstream_resp = dispatch_service_upstream(
-                        state,
-                        ctx,
-                        service,
-                        http_method,
-                        http_path,
-                        raw_query,
-                        headers,
-                        body,
-                        &credential_headers,
-                    )
-                    .await?;
+                    upstream_resp = dispatch(call, &credential_headers).await?;
                 }
                 Err(e) if e.code == "OAUTH_RECONNECT" => return Err(e),
                 Err(_) => {}
@@ -938,14 +690,15 @@ pub(crate) async fn send_upstream_permitted(
     }
 
     // ---- Scrub response headers (zero-copy Arc<NeedleSet>) ----
-    let needle_set = Arc::new(crate::proxy::NeedleSet::from_strings(
-        &crate::proxy::scrub_needles(&value, &credential_headers),
-    ));
+    let needle_set = Arc::new(scrub::NeedleSet::from_strings(&scrub::scrub_needles(
+        &value,
+        &credential_headers,
+    )));
     let upstream_status = upstream_resp.status();
     let mut resp_headers = HeaderMap::new();
     for (k, v) in upstream_resp.headers() {
         let name = k.as_str().to_ascii_lowercase();
-        if crate::proxy::HOP_BY_HOP.contains(&name.as_str())
+        if HOP_BY_HOP.contains(&name.as_str())
             || name == crate::receipt::RECEIPT_HEADER
             || name == "content-length"
         {
@@ -971,29 +724,54 @@ pub(crate) async fn send_upstream_permitted(
     })
 }
 
-/// Optional JSON parse for REST `when.body` predicates: only parses when
-/// non-empty and either `Content-Type` contains `json` or the payload begins
-/// with `{`. Non-JSON bodies cleanly return `None` (failing `when.body` closed).
-pub(crate) fn parse_optional_json_body(
+impl UpstreamExchange {
+    /// Pass the API's answer on, with the credential removed.
+    pub(crate) fn stream(self, receipt: Option<String>) -> Response {
+        let body = Body::from_stream(scrub::scrub_response_stream(self.raw_resp, self.needle_set));
+        respond(self.status, self.headers, receipt, body)
+    }
+}
+
+pub(crate) fn respond(
+    status: reqwest::StatusCode,
+    headers: HeaderMap,
+    receipt: Option<String>,
+    body: Body,
+) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() =
+        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    *response.headers_mut() = headers;
+    if let Some(value) = receipt.and_then(|r| HeaderValue::from_str(&r).ok()) {
+        response
+            .headers_mut()
+            .insert(crate::receipt::RECEIPT_HEADER, value);
+    }
+    response
+}
+
+/// Read a body for policy, refusing anything the API might read
+/// differently.
+fn read_payload(
+    ctx: &RequestContext,
     headers: &HeaderMap,
-    body: &Bytes,
-) -> Option<serde_json::Value> {
-    if body.is_empty() {
-        return None;
-    }
-    let ct_is_json = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
-    let looks_like_object = body
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|&b| b == b'{');
-    if ct_is_json || looks_like_object {
-        serde_json::from_slice::<serde_json::Value>(body).ok()
-    } else {
-        None
-    }
+    raw_query: Option<&str>,
+    body: &[u8],
+) -> Result<Payload, ApiError> {
+    let bad = |message: String| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::BAD_REQUEST,
+            "VALIDATION",
+            message,
+        )
+    };
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let payload = Payload::parse(content_type, body).map_err(|e| bad(e.to_string()))?;
+    forward::refuse_overrides(headers, raw_query, &payload).map_err(bad)?;
+    Ok(payload)
 }
 
 /// Strip a trailing `:port` from a host. IPv6 literals are left intact.
@@ -1024,95 +802,41 @@ pub(crate) fn graphql_policy_path(full_path: &str, body: &[u8]) -> String {
         .unwrap_or_else(|| format!("{}/mutation", full_path.trim_end_matches('/')))
 }
 
-/// HTTP/REST `/p/{service}/*` data-plane handler (`protocol: http`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_http(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    grant: Option<&GrantScope>,
-    service_name: &str,
-    service: &Service,
-    method_str: &str,
-    full_path: &str,
-    raw_query: Option<&str>,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> Result<Response, ApiError> {
-    let env = ActionEnvelope {
-        service_name,
-        service,
-        action: Action {
-            method: method_str.to_string(),
-            host: service.host.clone(),
-            path: graphql_policy_path(full_path, body),
+/// A call to a REST or GraphQL service.
+async fn handle_http(call: Call<'_>) -> Result<Response, ApiError> {
+    let payload = read_payload(call.ctx, call.headers, call.query, call.body)?;
+    let headers = forward::bound_headers(call.headers);
+    let request_hash = crate::receipt::action_request_hash(
+        call.method,
+        &call.service.host,
+        call.path,
+        call.query,
+        call.body,
+    );
+    let action = Action {
+        target: policy::Action {
+            method: call.method.to_string(),
+            host: call.service.host.clone(),
+            path: graphql_policy_path(call.path, call.body),
         },
-        http_method: method_str,
-        http_path: full_path,
-        raw_query,
-        raw_body: body,
-        audit_method: method_str,
-        audit_path: full_path,
-        request_hash: crate::receipt::action_request_hash(
-            method_str,
-            &service.host,
-            full_path,
-            raw_query,
-            body,
-        ),
-        body_sha256: crate::receipt::sha256_hex(body),
-        predicate_body: parse_optional_json_body(headers, body),
+        method: call.method.to_string(),
+        path: call.path.to_string(),
+        request_hash: forward::bind_headers(request_hash, &headers),
+        body_sha256: crate::receipt::sha256_hex(call.body),
+        payload,
+        headers,
     };
 
-    let permit = authorize_action(state, ctx, grant, headers, &env).await?;
-    let mut exchange = send_upstream_permitted(
-        state,
-        ctx,
-        service,
-        env.http_method,
-        env.http_path,
-        env.raw_query,
-        headers,
-        body,
-    )
-    .await?;
-
-    let resp_stream = crate::proxy::scrub_response_stream(exchange.raw_resp, exchange.needle_set);
-    let receipt = record_proxy_audit_and_receipt(
-        state,
-        ctx,
-        grant,
-        &env,
-        &permit,
-        exchange.status,
-        exchange.elapsed_ms,
-        &[],
-    )
-    .await;
-    if let Some(r) = receipt {
-        if let Ok(v) = HeaderValue::from_str(&r) {
-            exchange.headers.insert(crate::receipt::RECEIPT_HEADER, v);
-        }
-    }
-
-    let mut builder = Response::builder()
-        .status(StatusCode::from_u16(exchange.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY));
-    if let Some(h) = builder.headers_mut() {
-        *h = exchange.headers;
-    }
-    builder.body(Body::from_stream(resp_stream)).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("response build failed: {e}"),
-        )
-    })
+    let permit = authorize(call, &action).await?;
+    let exchange = send(call, &permit).await?;
+    let receipt = record_call(call, &action, &permit, &exchange, &[]).await;
+    Ok(exchange.stream(receipt))
 }
 
 /// Read an upstream response body up to `max_bytes` (used only for MCP
 /// `*/list` responses that Keyden inspects and filters per item).
 pub(crate) async fn read_bounded_response(
-    mut resp: reqwest::Response,
+    resp: &mut reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -1150,7 +874,7 @@ pub(crate) fn build_service_url(
         // credential parameter name so the caller cannot smuggle one.
         let kept: Vec<(String, String)> = url
             .query_pairs()
-            .filter(|(k, _)| k != name)
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(name))
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         url.set_query(None);

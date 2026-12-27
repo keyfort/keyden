@@ -1,13 +1,14 @@
 //! `/v1/inject` and `/v1/list`.
 
+use crate::access::audit_decision;
 use crate::access::{
     connector_err, decision_gate, decision_label, decision_with_grant, ensure_principal_active,
 };
-use crate::audit::{audit_decision, record_audit};
+use crate::audit::record_audit;
 use crate::error::{api_error, ApiError};
 use crate::limits::{require_idempotency_key, StoredResponse, INJECTS_PER_HOUR};
+use crate::notify;
 use crate::state::AppState;
-use crate::webhooks;
 use axum::{
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -153,7 +154,7 @@ pub(crate) async fn inject(
         }
         record_audit(&state, ev).await;
         if kind == Some(GrantKind::Breakglass) {
-            webhooks::emit(
+            notify::emit(
                 &state,
                 "access.breakglass",
                 json!({

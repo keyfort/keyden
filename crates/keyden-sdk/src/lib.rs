@@ -98,18 +98,31 @@ impl Client {
         self.unwrap(resp).await
     }
 
-    /// POST /v1/proxy — broker attaches credential upstream.
-    pub async fn proxy(&self, body: serde_json::Value) -> Result<serde_json::Value, SdkError> {
-        let url = format!("{}/v1/proxy", self.base_url);
-        let resp = self
+    /// Call an API through the broker, which attaches the credential.
+    ///
+    /// Returns the API's own response, whatever its status. When a person
+    /// has to approve the call, this waits for them.
+    pub async fn call(
+        &self,
+        service: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response, SdkError> {
+        let url = format!(
+            "{}/p/{service}/{}",
+            self.base_url,
+            path.trim_start_matches('/')
+        );
+        let mut req = self
             .http
-            .post(&url)
+            .request(method, url)
             .bearer_auth(&self.token)
-            .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
-            .json(&body)
-            .send()
-            .await?;
-        self.unwrap(resp).await
+            .timeout(Duration::from_secs(150));
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        Ok(req.send().await?)
     }
 
     async fn unwrap(&self, resp: reqwest::Response) -> Result<serde_json::Value, SdkError> {

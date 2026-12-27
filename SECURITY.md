@@ -17,8 +17,9 @@ vulnerability publicly until it is fixed. Expect an acknowledgment within
 - Audit log tampering or chain verification bypass
 - An agent session acting outside its services, or approving its own request
 
-A local agent that runs as your own user can read `~/.keyden`. That is a
-known limit, described in [the threat model](docs/THREAT-MODEL.md).
+`keyden run` hides `~/.keyden` from the agent where the system supports it. It
+is a guard rail, not a sandbox: a process started any other way as your user can
+read that folder. The limits are in [the threat model](docs/THREAT-MODEL.md).
 
 ## Supported versions
 

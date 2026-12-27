@@ -1,11 +1,10 @@
 //! Live approvals bound to one exact request.
 
-use crate::audit::audit_decision;
+use crate::access::audit_decision;
 use crate::error::{api_error, ApiError};
-use crate::services::gateway::{ApprovalRuleMeta, BoundApprovalRecord};
-use crate::services::registry::{
-    Service, APPROVAL_ID_HEADER, DEFAULT_WAIT_SECS, MAX_WAIT_SECS, WAIT_POLL,
-};
+use crate::services::call::{Action, Approved, Call};
+use crate::services::gateway::ApprovalRuleMeta;
+use crate::services::registry::{APPROVAL_ID_HEADER, DEFAULT_WAIT_SECS, MAX_WAIT_SECS, WAIT_POLL};
 use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
 use keyden_core::{
@@ -15,6 +14,7 @@ use keyden_core::{
 };
 use keyden_types::{RequestContext, SecretRef};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ pub(crate) fn approval_receipt_entry(a: &Approval) -> serde_json::Value {
         "decisions": a.decisions.iter().map(|d| json!({
             "approver_id": d.approver_id,
             "decision": d.decision,
-            "at": crate::approvals_api::rfc3339(d.at),
+            "at": crate::clock::rfc3339(d.at),
             "break_glass": d.break_glass,
         })).collect::<Vec<_>>(),
     })
@@ -45,7 +45,7 @@ pub(crate) async fn consume_bound_approval(
     secret_ref: &SecretRef,
     request_hash: &str,
     approval_id: &str,
-) -> Result<BoundApprovalRecord, ApiError> {
+) -> Result<Approved, ApiError> {
     let mut store = state.approvals.lock().await;
     store.expire_if_needed(approval_id).map_err(|e| {
         api_error(
@@ -87,7 +87,7 @@ pub(crate) async fn consume_bound_approval(
             format!("failed to persist approval consumption: {e}"),
         )
     })?;
-    Ok(BoundApprovalRecord {
+    Ok(Approved {
         approval_id: approval_id.to_string(),
         receipt_entry,
     })
@@ -97,22 +97,21 @@ pub(crate) async fn consume_bound_approval(
 /// notify approvers via webhook, and hold the request open until either
 /// quorum is reached, an approver denies, the principal/secret is
 /// revoked, or the wait deadline elapses.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_and_wait_bound_approval(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    service_name: &str,
-    service: &Service,
-    method: &str,
-    full_path: &str,
-    request_hash: &str,
-    body_sha256: &str,
-    raw_query: Option<&str>,
-    body: &[u8],
-    headers: &HeaderMap,
+pub(crate) async fn request_approval(
+    call: Call<'_>,
+    action: &Action,
     meta: ApprovalRuleMeta,
     decision: &policy::Decision,
-) -> Result<BoundApprovalRecord, ApiError> {
+) -> Result<Approved, ApiError> {
+    let Call {
+        state,
+        ctx,
+        service_name,
+        service,
+        headers,
+        ..
+    } = call;
+    let request_hash = action.request_hash.as_str();
     if meta.approvers.is_empty() {
         return Err(api_error(
             &ctx.request_id,
@@ -122,24 +121,23 @@ pub(crate) async fn open_and_wait_bound_approval(
         ));
     }
 
-    crate::approvals_api::check_approval_limit(state, ctx).await?;
-
     let bound = BoundRequest {
-        method: method.to_string(),
+        method: action.method.clone(),
         host: service.host.clone(),
-        path: match raw_query {
-            Some(q) if !q.is_empty() => format!("{full_path}?{q}"),
-            _ => full_path.to_string(),
+        path: match call.query {
+            Some(q) if !q.is_empty() => format!("{}?{q}", action.path),
+            _ => action.path.clone(),
         },
-        body_sha256: body_sha256.to_string(),
+        body_sha256: action.body_sha256.clone(),
+        headers: action.headers.clone(),
         body: BodyPreview::new(
-            body,
+            call.body,
             headers
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
         ),
     };
-    let justification = format!("{method} /p/{service_name}{full_path}");
+    let justification = format!("{} /p/{service_name}{}", action.method, action.path);
 
     // Dedup: reuse an existing pending bound approval for the same
     // principal + secret + request hash instead of spamming approvers.
@@ -157,20 +155,21 @@ pub(crate) async fn open_and_wait_bound_approval(
             .map(|a| a.id.clone())
     };
     if let Some(id) = existing_id {
-        return wait_bound_approval(state, ctx, service, headers, &id, request_hash, decision)
-            .await;
+        return wait_for_decision(call, &id, request_hash, decision).await;
     }
+    // Only a new request counts: retrying one costs approvers nothing.
+    crate::approvals_api::check_approval_limit(state, ctx).await?;
 
-    let approval = Approval::new_bound(
+    let approval = Approval::new(
         ctx.principal.clone(),
         service.secret_ref.as_full(),
         justification.clone(),
+        Vec::new(),
         meta.approvers,
         meta.min_approvals,
         meta.ttl_secs,
-        request_hash.to_string(),
-        bound.clone(),
-    );
+    )
+    .bound_to(request_hash.to_string(), bound.clone());
     let approval_id = approval.id.clone();
     let expires_at = approval.expires_at;
 
@@ -197,7 +196,7 @@ pub(crate) async fn open_and_wait_bound_approval(
     ev.extra.insert("service".into(), service_name.to_string());
     crate::audit::record_audit(state, ev).await;
 
-    crate::webhooks::emit(
+    crate::notify::emit(
         state,
         "approval.requested",
         json!({
@@ -207,27 +206,18 @@ pub(crate) async fn open_and_wait_bound_approval(
             "service": service_name,
             "request_hash": request_hash,
             // Webhooks and chat leave this machine, so they get the hash only.
-            "bound_request": BoundRequest { body: None, ..bound },
+            "bound_request": BoundRequest { body: None, headers: BTreeMap::new(), ..bound },
             "justification": justification,
             "requester": {
                 "id": ctx.principal.id,
                 "type": format!("{:?}", ctx.principal.principal_type),
             },
-            "expires_at": crate::approvals_api::rfc3339(expires_at),
+            "expires_at": crate::clock::rfc3339(expires_at),
         }),
     )
     .await;
 
-    wait_bound_approval(
-        state,
-        ctx,
-        service,
-        headers,
-        &approval_id,
-        request_hash,
-        decision,
-    )
-    .await
+    wait_for_decision(call, &approval_id, request_hash, decision).await
 }
 
 /// Shared live-wait loop for bound approvals: holds the request until
@@ -235,16 +225,19 @@ pub(crate) async fn open_and_wait_bound_approval(
 /// the approval expires, the principal/secret is revoked, or the wait
 /// deadline / semaphore pool elapses — then returns the actionable
 /// `APPROVAL_REQUIRED` error carrying the approval id for replay.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn wait_bound_approval(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    service: &Service,
-    headers: &HeaderMap,
+async fn wait_for_decision(
+    call: Call<'_>,
     approval_id: &str,
     request_hash: &str,
     decision: &policy::Decision,
-) -> Result<BoundApprovalRecord, ApiError> {
+) -> Result<Approved, ApiError> {
+    let Call {
+        state,
+        ctx,
+        service,
+        headers,
+        ..
+    } = call;
     let wait_secs = parse_prefer_wait(headers)
         .unwrap_or_else(|| service.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS))
         .min(MAX_WAIT_SECS);
@@ -264,7 +257,7 @@ pub(crate) async fn wait_bound_approval(
                     .await?;
 
                 enum WaitOutcome {
-                    Consumed(BoundApprovalRecord),
+                    Consumed(Approved),
                     Denied,
                     Expired,
                     Pending,
@@ -305,7 +298,7 @@ pub(crate) async fn wait_bound_approval(
                                         format!("failed to persist approval consumption: {e}"),
                                     )
                                 })?;
-                                WaitOutcome::Consumed(BoundApprovalRecord {
+                                WaitOutcome::Consumed(Approved {
                                     approval_id: approval_id.to_string(),
                                     receipt_entry: entry,
                                 })

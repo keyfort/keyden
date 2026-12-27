@@ -401,7 +401,8 @@ services:
         .iter()
         .all(|h| h == "Bearer sk_mcp_secret_999"));
 
-    // Stringified number bypass (`amount: "5000"`) fails closed!
+    // The API might read `"5000"` as a number, and the rule cannot tell
+    // whether it is over the limit. A person decides.
     let coerce = client
             .post(format!("{base}/p/stripe-mcp"))
             .bearer_auth(&tok_a)
@@ -417,7 +418,7 @@ services:
     assert_eq!(coerce.status(), 403);
     assert_eq!(
         coerce.json::<serde_json::Value>().await.unwrap()["error"]["code"],
-        -32003
+        -32004
     );
 
     // 7. Large refund (`amount: 25000`) → `403` / `-32004` (`APPROVAL_REQUIRED`);

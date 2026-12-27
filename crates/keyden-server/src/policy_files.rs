@@ -4,8 +4,8 @@
 //! written, so an edit can never leave the broker with a policy it would
 //! refuse to start with.
 
-use crate::approvals_api::require_admin;
 use crate::authn::CallerAuth;
+use crate::authz::require_admin;
 use crate::error::{api_error, ApiError};
 use crate::services::CONFIG_WRITE_LOCK;
 use crate::state::AppState;

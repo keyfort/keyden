@@ -274,9 +274,7 @@ fn has_static_admin_token(state: &AppState, headers: &HeaderMap) -> bool {
         state.config.admin_token.as_deref(),
         headers.get("x-admin-token").and_then(|v| v.to_str().ok()),
     ) {
-        (Some(expected), Some(given)) => {
-            crate::approvals_api::ct_eq(expected.as_bytes(), given.as_bytes())
-        }
+        (Some(expected), Some(given)) => crate::authz::ct_eq(expected.as_bytes(), given.as_bytes()),
         _ => false,
     }
 }

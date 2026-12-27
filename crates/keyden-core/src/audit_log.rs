@@ -28,11 +28,14 @@ pub struct AuditLog {
 impl AuditLog {
     /// Open (or create) the log and resume the chain from the last event.
     pub fn open(path: &Path) -> Result<Self, AuditLogError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
             .open(path)
             .map_err(|e| AuditLogError::Io(path.to_path_buf(), e))?;
+        drop_torn_tail(path)?;
         let last_hash = last_hash_on_disk(path)?;
         Ok(Self {
             file,
@@ -50,16 +53,51 @@ impl AuditLog {
         event.hash = Some(hash.clone());
         let line =
             serde_json::to_string(&event).map_err(|e| AuditLogError::Corrupt(0, e.to_string()))?;
+        let before = self.file.metadata().map(|m| m.len());
         writeln!(self.file, "{}", line)
             .and_then(|()| self.file.sync_data())
-            .map_err(|e| AuditLogError::Io(self.path.clone(), e))?;
+            .map_err(|e| {
+                // Take back a partial line, as after a full disk, so the
+                // next event does not land on top of it.
+                if let Ok(len) = before {
+                    let _ = self.file.set_len(len);
+                }
+                AuditLogError::Io(self.path.clone(), e)
+            })?;
         self.last_hash = Some(hash);
         Ok(event)
+    }
+
+    /// Make every later append fail, to test what happens without a log.
+    #[doc(hidden)]
+    pub fn fail_writes(&mut self) {
+        if let Ok(read_only) = File::open(&self.path) {
+            self.file = read_only;
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Every event ends in a newline, so an unfinished last line means the
+/// process or machine stopped mid-write. That event was never
+/// acknowledged. Set it aside instead of refusing to start.
+fn drop_torn_tail(path: &Path) -> Result<(), AuditLogError> {
+    let io = |e| AuditLogError::Io(path.to_path_buf(), e);
+    let bytes = std::fs::read(path).map_err(io)?;
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let aside = path.with_extension("jsonl.torn");
+    crate::home::write_private_atomic(&aside, &bytes[keep..]).map_err(io)?;
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_len(keep as u64))
+        .map_err(io)
 }
 
 fn last_hash_on_disk(path: &Path) -> Result<Option<String>, AuditLogError> {
@@ -144,6 +182,26 @@ mod tests {
         writeln!(f, "{{\"event\":\"forged\"}}").unwrap();
         drop(f);
         assert!(verify_file(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_cut_off_by_a_crash_does_not_stop_the_broker() {
+        let dir = std::env::temp_dir().join(format!("keyden-torn-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        AuditLog::open(&path)
+            .unwrap()
+            .append(AuditEvent::new("one"))
+            .unwrap();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        write!(f, "{{\"ts\":\"20").unwrap();
+        AuditLog::open(&path)
+            .unwrap()
+            .append(AuditEvent::new("two"))
+            .unwrap();
+        assert_eq!(verify_file(&path).unwrap(), 2);
+        assert!(dir.join("audit.jsonl.torn").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

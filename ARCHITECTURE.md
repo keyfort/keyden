@@ -178,7 +178,7 @@ See `API.md` for the full spec. Three interfaces:
 Key endpoints (full spec in `API.md`):
 - `POST /v1/token` — exchange workload credentials for a short-lived access token
 - `POST /v1/inject` — fetch secret, return to caller
-- `POST /v1/proxy` — broker attaches credential, forwards upstream
+- `ANY /p/{service}/{path}` — broker attaches the credential and forwards to the registered API
 - `GET /v1/secrets/{ref}/metadata` — names/tags only, never values
 - `POST /v1/approvals`, `POST /v1/approvals/{id}/use` — JIT grants
 - `POST /admin/v1/revoke` — kill switch

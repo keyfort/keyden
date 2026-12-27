@@ -1,8 +1,8 @@
 //! `POST /admin/v1/explain`: dry-run policy evaluation.
 
-use crate::approvals_api;
 use crate::audit::record_audit;
 use crate::authn::CallerAuth;
+use crate::authz;
 use crate::error::{api_error, ApiError};
 use crate::state::AppState;
 use axum::{
@@ -57,7 +57,7 @@ pub(crate) async fn explain_access(
     headers: HeaderMap,
     Json(body): Json<ExplainRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    approvals_api::require_admin(
+    authz::require_admin(
         &state,
         &ctx,
         caller_auth,

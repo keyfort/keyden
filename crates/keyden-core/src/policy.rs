@@ -198,6 +198,9 @@ pub struct EvalContext {
     pub action: Option<Action>,
     /// Parsed JSON payload for `when.body` predicates.
     pub body: Option<serde_json::Value>,
+    /// There is a body, but the broker cannot tell what is in it. Rules
+    /// that restrict then apply, and rules that allow do not.
+    pub body_opaque: bool,
     /// Discovery-mode flag (`tools/list`, `resources/list`, `prompts/list`):
     /// when `true`, `allow`/`require_approval` rules ignore `when.body`
     /// (a tool conditionally allowed for some args stays discoverable),
@@ -216,6 +219,7 @@ impl EvalContext {
             timestamp: SystemTime::now(),
             action: None,
             body: None,
+            body_opaque: false,
             ignore_body_predicates: false,
         }
     }
@@ -228,6 +232,7 @@ impl EvalContext {
             timestamp,
             action: None,
             body: None,
+            body_opaque: false,
             ignore_body_predicates: false,
         }
     }
@@ -243,6 +248,18 @@ impl EvalContext {
     #[must_use]
     pub fn with_body(mut self, body: serde_json::Value) -> Self {
         self.body = Some(body);
+        self
+    }
+
+    /// Attach a request body as the broker understood it.
+    #[must_use]
+    pub fn with_payload(mut self, payload: crate::payload::Payload) -> Self {
+        use crate::payload::Payload;
+        (self.body, self.body_opaque) = match payload {
+            Payload::Empty => (None, false),
+            Payload::Fields(v) => (Some(v), false),
+            Payload::Opaque => (None, true),
+        };
         self
     }
 
@@ -724,6 +741,54 @@ pub fn action_allowed(patterns: &[String], action: &Action) -> bool {
     patterns.iter().any(|p| action_pattern_matches(p, action))
 }
 
+/// Does a rule that restricts cover `action`, however it is spelled?
+///
+/// APIs commonly ignore a trailing slash, path parameters after `;`, and
+/// letter case. A rule that denies or holds a request must not be avoided
+/// by using one of those spellings, so it matches them all. Rules that
+/// allow match the path exactly as sent.
+#[must_use]
+pub fn action_restricted(patterns: &[String], action: &Action) -> bool {
+    if action_allowed(patterns, action) {
+        return true;
+    }
+    if action.method == "MCP" {
+        return false;
+    }
+    let bare: Vec<&str> = action
+        .path
+        .split('/')
+        .map(|seg| seg.split(';').next().unwrap_or(seg))
+        .collect();
+    let mut path = bare.join("/").to_lowercase();
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    let plain = Action {
+        method: action.method.clone(),
+        host: action.host.to_lowercase(),
+        path,
+    };
+    patterns
+        .iter()
+        .any(|p| action_pattern_matches(&lower_target(p), &plain))
+}
+
+/// Lowercase the host and path of a pattern, and drop a trailing slash.
+fn lower_target(pattern: &str) -> String {
+    match pattern.split_once(' ') {
+        Some((method, target)) => {
+            let target = target.trim().to_lowercase();
+            let target = match target.strip_suffix('/') {
+                Some(t) if t.contains('/') => t.to_string(),
+                _ => target,
+            };
+            format!("{method} {target}")
+        }
+        None => pattern.to_string(),
+    }
+}
+
 /// A resolved per-action quota carried on `Decision` so the server can
 /// enforce it without re-matching rules.
 #[derive(Debug, Clone)]
@@ -784,7 +849,7 @@ fn action_quota_for(
     let action = action?;
     quotas
         .iter()
-        .filter(|(pattern, _)| action_pattern_matches(pattern, action))
+        .filter(|(pattern, _)| action_restricted(std::slice::from_ref(pattern), action))
         .filter_map(|(pattern, spec)| {
             parse_quota_spec(spec).map(|(max, window_secs)| (pattern, max, window_secs))
         })
@@ -808,6 +873,10 @@ fn action_quota_for(
 /// - percent-encoded path delimiters (`%2f`, `%5c`) or NUL (`%00`)
 /// - dot segments (`.`, `..`) in raw OR percent-encoded form
 ///   (`%2e`, `.%2e`, `%2e.`, `%2e%2e`)
+///
+/// Percent-encoded letters, digits, and `-._~` are decoded (RFC 3986
+/// section 6.2.2.2), so `/v1/%72efunds` is `/v1/refunds` to the rules and
+/// to the API alike.
 pub fn canonicalize_action_path(raw: &str) -> Result<String, &'static str> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("path contains control characters");
@@ -819,6 +888,7 @@ pub fn canonicalize_action_path(raw: &str) -> Result<String, &'static str> {
     if lower.contains("%00") || lower.contains("%2f") || lower.contains("%5c") {
         return Err("path contains encoded delimiter or NUL byte");
     }
+    let raw = decode_unreserved(raw)?;
     let trailing_slash = raw.len() > 1 && raw.ends_with('/');
     let mut out = Vec::new();
     for seg in raw.split('/') {
@@ -840,6 +910,29 @@ pub fn canonicalize_action_path(raw: &str) -> Result<String, &'static str> {
         joined.push('/');
     }
     Ok(joined)
+}
+
+/// Decode `%XX` for unreserved characters and uppercase the rest.
+fn decode_unreserved(raw: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let hex = rest
+            .get(i + 1..i + 3)
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("path contains an incomplete percent-encoding")?;
+        let byte = u8::from_str_radix(hex, 16).map_err(|_| "invalid percent-encoding")?;
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&hex.to_ascii_uppercase());
+        }
+        rest = &rest[i + 3..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Validate an MCP action path (e.g. `/tools/refund_charge` or
@@ -1069,10 +1162,10 @@ fn rule_match_reason(
     // Capability actions: non-empty `access.actions` only matches
     // proxied requests whose method+host+path satisfy a pattern.
     if !rule.access.actions.is_empty() {
-        let ok = eval
-            .action
-            .as_ref()
-            .is_some_and(|a| action_allowed(&rule.access.actions, a));
+        let ok = eval.action.as_ref().is_some_and(|a| match rule.effect {
+            Effect::Allow => action_allowed(&rule.access.actions, a),
+            Effect::Deny | Effect::RequireApproval => action_restricted(&rule.access.actions, a),
+        });
         if !ok {
             return Some(match &eval.action {
                 Some(a) => format!(
@@ -1175,8 +1268,20 @@ fn when_match_reason(
                     "conditional deny with when.body skipped during discovery".to_string(),
                 );
             }
-        } else if let Some(reason) = crate::predicate::evaluate_map(&w.body, eval.body.as_ref()) {
-            return Some(reason);
+        } else {
+            use crate::predicate::{judge_map, Verdict};
+            let verdict = if eval.body_opaque {
+                Verdict::Unknown("the body could not be read".to_string())
+            } else {
+                judge_map(&w.body, eval.body.as_ref())
+            };
+            match verdict {
+                Verdict::Match => {}
+                Verdict::NoMatch(reason) => return Some(reason),
+                // Not knowing is a reason to restrict, never to allow.
+                Verdict::Unknown(reason) if effect == Effect::Allow => return Some(reason),
+                Verdict::Unknown(_) => {}
+            }
         }
     }
     None
@@ -1229,6 +1334,7 @@ pub fn has_mcp_service_access(
         timestamp: base_eval.timestamp,
         action: None,
         body: None,
+        body_opaque: false,
         ignore_body_predicates: true,
     };
     let full = secret_ref.as_full();
