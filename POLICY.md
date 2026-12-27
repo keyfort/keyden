@@ -4,7 +4,9 @@ A policy is a YAML file with rules. Anything that no rule allows is refused.
 
 A local install keeps its policies in `~/.keyden/policies`. On a server, set
 `KEYDEN_POLICY_DIR` and keep the files in git. Every `*.yaml` and `*.yml` file
-below that directory is loaded, so do not keep other YAML files there.
+below that directory is loaded, so do not keep other YAML files there. Links to
+other directories are not followed. If a file or directory cannot be read, no
+policy is loaded.
 
 ## Order
 

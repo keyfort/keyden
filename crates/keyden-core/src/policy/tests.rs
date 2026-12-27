@@ -1084,3 +1084,32 @@ fn documented_policies_are_valid() {
         assert_eq!(lint(&files), Vec::<String>::new(), "{dir}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_policies_are_an_error() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("keyden-unreadable-{}", uuid::Uuid::now_v7()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let policy = "policyVersion: 1\nname: p\nrules: []\n";
+    std::fs::write(dir.join("a.yaml"), policy).unwrap();
+    std::fs::write(sub.join("deny.yaml"), policy).unwrap();
+    assert_eq!(load_policies(&dir).unwrap().len(), 2);
+
+    let mode = |m| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // Root can read it anyway, so there is nothing to test then.
+    if std::fs::read_dir(&sub).is_err() {
+        let e = load_policies(&dir).unwrap_err().to_string();
+        assert!(e.contains("sub"), "{e}");
+    }
+    mode(0o700);
+
+    symlink(dir.join("gone.yaml"), dir.join("link.yaml")).unwrap();
+    let e = load_policies(&dir).unwrap_err().to_string();
+    assert!(e.contains("link.yaml"), "{e}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(load_policies(&dir).is_err());
+}

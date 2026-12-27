@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are refused, and so are two rules with the same name in one file. A misspelled
   restriction used to be ignored, which made the rule wider. The broker does
   not start with such a file. Run `keyden policy lint` before you upgrade
+- A policy file or directory that cannot be read is an error. It used to be
+  skipped, along with any `deny` rules in it
 - `principals` at the top of a policy is refused. It was never enforced. Use
   `when.principal` in each rule
 - Break-glass needs two operators who are each signed in. One runs `keyden
