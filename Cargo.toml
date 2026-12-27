@@ -26,24 +26,24 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 async-trait = "0.1"
-sha2 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
-walkdir = "2"
+walkdir = "3"
 futures-util = "0.3"
-rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
-x509-parser = "0.16"
-jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
+x509-parser = "0.18"
+jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "alloc", "rand_core"] }
-base64 = "0.22"
-rand = "0.8"
+base64 = "0.23"
+rand = "0.10"
 rustls-pki-types = "1"
 ipnet = "2"
 keyring = { version = "3", default-features = false, features = ["apple-native", "async-secret-service", "tokio", "crypto-rust"] }
-nix = { version = "0.30", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 aws-config = "1"
 aws-sdk-secretsmanager = "1"
 aws-smithy-runtime-api = "1"
