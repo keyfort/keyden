@@ -30,7 +30,7 @@ pub async fn admin_service_catalog(
     Extension(caller_auth): Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -60,7 +60,7 @@ pub async fn admin_list_services(
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<ListServicesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -94,7 +94,7 @@ pub async fn admin_reload_services(
     Extension(caller_auth): Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::approvals_api::require_admin(
+    let admin_grant = crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -588,7 +588,7 @@ pub async fn admin_create_service(
     headers: HeaderMap,
     Json(req): Json<CreateServiceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::approvals_api::require_admin(
+    let admin_grant = crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -597,7 +597,7 @@ pub async fn admin_create_service(
     )
     .await?;
     if req.starter_policy {
-        crate::approvals_api::require_admin(
+        crate::authz::require_admin(
             &state,
             &ctx,
             caller_auth,
@@ -724,7 +724,7 @@ pub async fn admin_remove_service(
     axum::extract::Path(name): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<RemoveServiceQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::approvals_api::require_admin(
+    let admin_grant = crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -813,7 +813,7 @@ pub async fn admin_set_secret(
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(req): Json<SetSecretRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::approvals_api::require_admin(
+    let admin_grant = crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,

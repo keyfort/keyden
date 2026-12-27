@@ -7,7 +7,7 @@ use crate::request_context::request_id_middleware;
 use crate::state::AppState;
 use crate::tokens_api::{issue_github_token, issue_oidc_token, issue_token, jwks};
 use crate::{
-    admin_api, approvals_api, oauth, policy_files, proxy, services, sessions_api, slack, stats, ui,
+    admin_api, approvals_api, oauth, policy_files, services, sessions_api, slack, stats, ui,
     webhooks,
 };
 use axum::{
@@ -38,6 +38,10 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/inject", axum::routing::post(inject))
         .route(
+            "/v1/broker/proof",
+            axum::routing::post(crate::local_auth::prove),
+        )
+        .route(
             "/v1/console/code",
             axum::routing::post(crate::local_auth::create_code),
         )
@@ -50,7 +54,6 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(crate::local_auth::logout),
         )
         .route("/v1/list", axum::routing::post(list_secrets))
-        .route("/v1/proxy", axum::routing::post(proxy::proxy))
         .route("/v1/check", axum::routing::post(services::check))
         .route(
             "/v1/sessions",
@@ -84,13 +87,15 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/p/{*rest}",
-            axum::routing::any(services::handle)
-                .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_BODY_BYTES)),
+            axum::routing::any(services::handle).layer(axum::extract::DefaultBodyLimit::max(
+                services::forward::MAX_BODY_BYTES,
+            )),
         )
         .route(
             "/r/{*rest}",
-            axum::routing::any(services::handle_address)
-                .layer(axum::extract::DefaultBodyLimit::max(proxy::MAX_BODY_BYTES)),
+            axum::routing::any(services::handle_address).layer(
+                axum::extract::DefaultBodyLimit::max(services::forward::MAX_BODY_BYTES),
+            ),
         )
         .route(
             "/v1/approvals",

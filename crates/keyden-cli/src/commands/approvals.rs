@@ -5,23 +5,21 @@ use crate::client::{urlencode, BrokerClient};
 use crate::output::{self, bold, dim, done, error, exit, next_steps, red, yellow};
 use keyden_types::SecretRef;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::time::Duration;
 
 /// The end of an id is random; the start is a timestamp that requests
 /// made together share.
 const SHORT_ID: usize = 8;
 
-fn text<'a>(v: &'a Value, pointer: &str) -> &'a str {
+pub(super) fn text<'a>(v: &'a Value, pointer: &str) -> &'a str {
     v.pointer(pointer).and_then(Value::as_str).unwrap_or("?")
 }
 
-fn short_id(a: &Value) -> &str {
+pub(super) fn short_id(a: &Value) -> &str {
     let id = text(a, "/id");
     &id[id.len().saturating_sub(SHORT_ID)..]
 }
 
-fn data(resp: &Value) -> Vec<Value> {
+pub(super) fn data(resp: &Value) -> Vec<Value> {
     resp["data"].as_array().cloned().unwrap_or_default()
 }
 
@@ -100,6 +98,12 @@ fn print_request(a: &Value) {
         )))
     );
     if bound.is_object() {
+        for (name, value) in bound["headers"].as_object().into_iter().flatten() {
+            println!(
+                "    {}",
+                output::clean(&format!("{name}: {}", value.as_str().unwrap_or("?")))
+            );
+        }
         print_body(&bound["body"]);
     } else {
         println!("  reason: {}", output::clean(text(a, "/justification")));
@@ -197,7 +201,7 @@ pub(crate) async fn decide(
     Ok(())
 }
 
-async fn send_decision(
+pub(super) async fn send_decision(
     client: &BrokerClient,
     request: &Value,
     approve: bool,
@@ -226,42 +230,6 @@ fn print_outcome(resp: &Value, approve: bool) {
         done("Approved. This exact request runs once");
     } else {
         done("Approved. The requester can collect the grant");
-    }
-}
-
-/// Stay open and decide requests as they arrive.
-pub(crate) async fn watch(url: Option<&str>) -> anyhow::Result<()> {
-    let client = BrokerClient::operator(url)?;
-    if !output::interactive() {
-        anyhow::bail!("--watch needs a terminal");
-    }
-    let mut seen = HashSet::new();
-    output::note("waiting for requests; press Ctrl-C to stop");
-    loop {
-        for a in data(&client.get("/admin/v1/approvals?status=pending").await?) {
-            if !seen.insert(text(&a, "/id").to_string()) {
-                continue;
-            }
-            println!();
-            print_request(&a);
-            let answer = output::prompt("  [a]pprove, [d]eny, or Enter to skip: ")?;
-            let approve = match answer.to_ascii_lowercase().as_str() {
-                "a" | "approve" => true,
-                "d" | "deny" => false,
-                _ => {
-                    println!("Skipped. It stays in `keyden approvals`.");
-                    continue;
-                }
-            };
-            // It may have expired while the prompt was open.
-            match send_decision(&client, &a, approve, None).await {
-                Ok(resp) => print_outcome(&resp, approve),
-                Err(e) => {
-                    output::report(&e);
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

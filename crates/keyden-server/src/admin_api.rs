@@ -20,8 +20,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::approvals_api::{require_admin, AdminGrant};
 use crate::authn::CallerAuth;
+use crate::authz::{require_admin, AdminGrant};
 use crate::error::{api_error, ApiError};
 use crate::state::AppState;
 
@@ -203,7 +203,8 @@ pub struct AuditQuery {
     starting_after: Option<String>,
 }
 
-/// GET /admin/v1/audit — filterable, cursor-paginated audit query.
+/// GET /admin/v1/audit — filterable audit query, newest first. The cursor
+/// leads to older events.
 /// The log is re-read per request; fine at broker scale, and always
 /// consistent with the on-disk chain.
 pub async fn list_audit(
@@ -236,8 +237,11 @@ pub async fn list_audit(
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
 
     let text = std::fs::read_to_string(&state.config.audit_log).unwrap_or_default();
+    // Newest first: the file is in order of time, and people look for what
+    // just happened.
     let events: Vec<AuditEvent> = text
         .lines()
+        .rev()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str(l).ok())
         .filter(|ev: &AuditEvent| {
@@ -257,8 +261,6 @@ pub async fn list_audit(
                 && since_unix.is_none_or(|since| event_unix(ev).is_some_and(|t| t >= since))
         })
         .collect();
-    // File order is already chronological (oldest → newest).
-
     // Cursor: position of `starting_after` hash in the filtered list.
     let start = match &q.starting_after {
         Some(cursor) => {
@@ -885,7 +887,7 @@ pub async fn breakglass(
         .insert("justification".into(), body.justification.clone());
     crate::audit::record_audit(&state, ev).await;
 
-    crate::webhooks::emit(
+    crate::notify::emit(
         &state,
         "access.breakglass",
         json!({
@@ -1146,7 +1148,7 @@ pub async fn revoke(
 
     state.approval_notify.notify_waiters();
     crate::audit::record_audit(&state, ev).await;
-    crate::webhooks::emit(
+    crate::notify::emit(
         &state,
         "access.denied",
         json!({

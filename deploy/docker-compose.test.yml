@@ -9,8 +9,8 @@
 #   vault-init     — one-shot: enables KV v2, creates AppRole, seeds secrets
 #   keyden         — the broker under test, plain HTTP on :18400. Tests
 #                    use the operator and agent tokens below
-#   fake-upstream  — echo server proving /v1/proxy credential injection
-#                    and acting as an SSRF target that must be denied
+#   fake-upstream  — echo server proving that the gateway attaches the
+#                    credential and removes it from the reply
 
 # Its own project, so it never touches other containers from this folder.
 name: keyden-test
@@ -74,6 +74,7 @@ services:
       KEYDEN_ALLOW_PRIVATE_EGRESS: "1"
       KEYDEN_ADMIN_TOKEN: test-admin-token
       KEYDEN_POLICY_DIR: /policies
+      KEYDEN_SERVICES_FILE: /services.yaml
       KEYDEN_VAULT_ADDR: http://vault:8200
       KEYDEN_STATIC_API_KEY: static-dev-value
       KEYDEN_AUDIT_EXPORT: "stdout,file:/var/lib/keyden/audit-export.jsonl"
@@ -85,6 +86,7 @@ services:
     ports: ["18400:8400"]
     volumes:
       - ../deploy/test-policies:/policies:ro
+      - ./test-services.yaml:/services.yaml:ro
       - keyden-data:/var/lib/keyden
       - ./.test-state:/shared:ro
 

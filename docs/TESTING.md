@@ -40,8 +40,8 @@ docker compose -f deploy/docker-compose.test.yml down -v
 
 Covered: availability endpoints, static + real-Vault inject, policy
 isolation (human/agent/default-deny via `/admin/v1/explain`), proxy
-credential injection verified by the echo upstream, SSRF denial
-(metadata IP + Vault admin port), dead-upstream failure injection,
+credential injection verified by the echo upstream, denial of
+an upstream the policy does not list, refused request tricks, dead-upstream failure injection,
 audit hash-chain verify.
 
 The compose file requires Docker. CI builds the broker image with

@@ -296,12 +296,15 @@ pub fn validate_session_id(session_id: &str) -> Result<(), &'static str> {
 /// Rejects JSON-RPC batch arrays (`[...]`) to prevent smuggling denied
 /// tool invocations alongside benign lifecycle messages.
 pub fn parse_request(body: &[u8]) -> Result<McpRequest, McpError> {
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
-        McpError::new(
-            McpErrorCode::InvalidRequest,
-            "request body must be valid JSON-RPC 2.0",
-            None,
-        )
+    // A repeated key could name one tool to us and another to the server.
+    let parsed: Value = crate::payload::parse_json(body).map_err(|e| {
+        let reason = match e {
+            crate::payload::JsonError::Duplicate(d) => d.to_string(),
+            crate::payload::JsonError::Invalid(_) => {
+                "request body must be valid JSON-RPC 2.0".to_string()
+            }
+        };
+        McpError::new(McpErrorCode::InvalidRequest, reason, None)
     })?;
 
     if parsed.is_array() {

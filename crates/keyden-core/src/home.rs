@@ -197,6 +197,20 @@ impl LocalCredentials {
     }
 }
 
+/// Proof that a broker holds `token`, without revealing it.
+///
+/// Any program can listen on the port a broker uses, so the CLI asks for
+/// this before it sends a credential. The port is included because
+/// otherwise an impostor could pass the question on to the real broker.
+#[must_use]
+pub fn broker_proof(token_digest: &[u8; 32], port: u16, nonce: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(token_digest)
+        .expect("HMAC accepts any key length");
+    mac.update(format!("keyden-broker-proof:{port}:{nonce}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 /// A random 256-bit token with a recognizable prefix.
 #[must_use]
 pub fn random_token(prefix: &str) -> String {

@@ -12,7 +12,7 @@ use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
 use commands::{
     approvals, audit, auth, ca, doctor, guide, incident, inject, oauth, policy, receipt, run,
-    server, service, sessions, webhook,
+    server, service, sessions, watch, webhook,
 };
 
 /// `keyden … | head` closes the pipe early. That is the reader's choice,
@@ -68,11 +68,23 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             ttl,
             label,
             workdir,
+            keep_env,
+            no_isolation,
             secrets,
             command,
         } => {
             return if secrets.is_empty() {
-                run::run(url, services, ttl, label, workdir, command).await
+                {
+                    let options = run::Options {
+                        services,
+                        ttl,
+                        label,
+                        workdir,
+                        keep_env,
+                        isolate: !no_isolation,
+                    };
+                    run::run(url, options, command).await
+                }
             } else {
                 inject::run(url, secrets, workdir, command).await
             };
@@ -85,8 +97,8 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         } => return sessions::check(url, &service, &method, &path, body.as_deref()).await,
         Command::Sessions(cmd) => sessions::run(url, cmd).await?,
         Command::Guide => guide::run()?,
-        Command::Approvals { watch: true, .. } => approvals::watch(url).await?,
-        Command::Approvals { status, mine, .. } => approvals::list(url, &status, mine).await?,
+        Command::Watch => watch::run(url).await?,
+        Command::Approvals { status, mine } => approvals::list(url, &status, mine).await?,
         Command::Approve(args) => approvals::decide(url, args, true).await?,
         Command::Deny(args) => approvals::decide(url, args, false).await?,
         Command::Audit(cmd) => audit::audit(url, cmd).await?,

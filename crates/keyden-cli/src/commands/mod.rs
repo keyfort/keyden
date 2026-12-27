@@ -8,6 +8,7 @@ pub(crate) mod doctor;
 pub(crate) mod guide;
 pub(crate) mod incident;
 pub(crate) mod inject;
+pub(crate) mod isolate;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod receipt;
@@ -15,6 +16,7 @@ pub(crate) mod run;
 pub(crate) mod server;
 pub(crate) mod service;
 pub(crate) mod sessions;
+pub(crate) mod watch;
 pub(crate) mod webhook;
 
 use keyden_core::home::KeydenHome;

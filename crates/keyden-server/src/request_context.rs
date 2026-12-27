@@ -43,6 +43,48 @@ pub(crate) async fn request_id_middleware(
     resp
 }
 
+/// Failed sign-ins answered and audited per address each minute.
+const AUTH_FAILURES_PER_MINUTE: u32 = 60;
+
+type Peer = Option<(SocketAddr, Option<keyden_types::Principal>, Option<String>)>;
+
+fn source_ip(peer: &Peer, req: &Request) -> String {
+    peer.as_ref()
+        .map(|(a, _, _)| a.ip())
+        .or_else(|| {
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip())
+        })
+        .map_or_else(|| "unknown".into(), |ip| ip.to_string())
+}
+
+/// A web page can point its own domain at 127.0.0.1 and then read a local
+/// server's answers. Its requests still carry that domain in `Host`.
+fn host_is_expected(state: &AppState, req: &Request) -> bool {
+    if !state.config.bind.ip().is_loopback() {
+        return true;
+    }
+    let Some(host) = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().host())
+    else {
+        return false;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    }
+    .to_ascii_lowercase();
+    name == "localhost"
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || state.config.allowed_hosts.contains(&name)
+}
+
 /// Paths that need no credential: probes, the public key set used to
 /// verify receipts, and the console's static files. Every API call the
 /// console makes is still authenticated. Metrics name services, so they
@@ -50,7 +92,7 @@ pub(crate) async fn request_id_middleware(
 fn is_public(path: &str, loopback: bool) -> bool {
     matches!(
         path,
-        "/healthz" | "/readyz" | "/.well-known/jwks.json" | "/ui"
+        "/healthz" | "/readyz" | "/v1/broker/proof" | "/.well-known/jwks.json" | "/ui"
     ) || path.starts_with("/ui/")
         || (loopback && path == "/metrics")
 }
@@ -83,9 +125,25 @@ pub(crate) async fn request_id_middleware_inner(
         .headers()
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
+        // It goes into the audit log, so keep it short and plain.
+        .filter(|v| {
+            (1..=64).contains(&v.len())
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     req.extensions_mut().insert(request_id.clone());
+
+    if !host_is_expected(&state, &req) {
+        return api_error(
+            &request_id,
+            StatusCode::FORBIDDEN,
+            "PERMISSION_DENIED",
+            "unexpected Host header; add it to KEYDEN_ALLOWED_HOSTS if a proxy sends it",
+        )
+        .into_response();
+    }
 
     // Identity inputs: mTLS connect info (TLS mode) or plaintext
     // ConnectInfo<SocketAddr> (dev mode).
@@ -122,16 +180,7 @@ pub(crate) async fn request_id_middleware_inner(
         || req.uri().path() == "/oauth/start"
         || req.uri().path() == "/oauth/callback"
     {
-        let ip = peer
-            .as_ref()
-            .map(|(a, _, _)| a.ip())
-            .or_else(|| {
-                req.extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|c| c.0.ip())
-            })
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "unknown".into());
+        let ip = source_ip(&peer, &req);
         let rate_key = format!("ip:{ip}");
         let hit =
             state
@@ -199,7 +248,43 @@ pub(crate) async fn request_id_middleware_inner(
     ) {
         Ok(v) => v,
         Err(e) => {
-            let mut resp = e.into_response();
+            let ip = source_ip(&peer, &req);
+            // Guessing is hopeless, but someone trying should be visible,
+            // and must not be able to fill the disk with audit events.
+            let within_limit = state
+                .rate
+                .lock()
+                .await
+                .hit(
+                    &format!("auth-failed:{ip}"),
+                    AUTH_FAILURES_PER_MINUTE,
+                    Duration::from_secs(60),
+                )
+                .is_ok();
+            // A request with no credential at all is not an attempt.
+            let attempted = ["authorization", "x-keyden-token"]
+                .iter()
+                .any(|h| req.headers().contains_key(*h));
+            let mut resp = if within_limit && !attempted {
+                e.into_response()
+            } else if within_limit {
+                let mut event = AuditEvent::new("auth.failed");
+                event.request_id = Some(request_id.clone());
+                event.extra.insert("remote".into(), ip);
+                event.extra.insert("path".into(), metric_path.clone());
+                event.extra.insert("code".into(), e.code.to_string());
+                record_audit(&state, event).await;
+                e.into_response()
+            } else {
+                api_error(
+                    &request_id,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "RATE_LIMITED",
+                    "too many failed sign-ins from this address",
+                )
+                .retry_after(60)
+                .into_response()
+            };
             if let Ok(v) = HeaderValue::from_str(&request_id) {
                 resp.headers_mut().insert("x-request-id", v);
             }
@@ -282,7 +367,23 @@ pub(crate) async fn request_id_middleware_inner(
     if let Some((addr, _, _)) = peer {
         event.extra.insert("remote".into(), addr.to_string());
     }
-    record_audit(&state, event).await;
+    // No record, no access. Otherwise filling the disk would be a way to
+    // act without a trace.
+    //
+    // The console and `keyden watch` poll. Recording the operator reading
+    // their own broker every second would bury everything else.
+    let operator_read = auth_method == crate::authn::AuthMethod::LocalOperator
+        && req.method() == axum::http::Method::GET
+        && req.uri().path().starts_with("/admin/v1/");
+    if !operator_read && record_audit(&state, event).await.is_none() {
+        return api_error(
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AUDIT_UNAVAILABLE",
+            "the audit log cannot be written, so nothing is allowed until it can",
+        )
+        .into_response();
+    }
 
     let mut resp = next.run(req).await;
     state.metrics.http_request(&metric_path, resp.status());

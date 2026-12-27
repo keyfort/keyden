@@ -13,7 +13,9 @@
 //! Endpoint URLs are admin-registered; HTTPS is required except for
 //! loopback hosts (local dev receivers).
 
+use crate::clock::{rfc3339, unix_now};
 use crate::error::{api_error, ApiError};
+use crate::notify::emit;
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
@@ -27,29 +29,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ATTEMPTS: u32 = 5;
 const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Backoff schedule between attempts (seconds): 1, 2, 4, 8.
 const BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn rfc3339(unix_secs: u64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(unix_secs as i64)
-        .ok()
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_default()
-}
 
 /// HMAC-SHA256 hex of `{timestamp}.{body}` under `secret` — Stripe-style
 /// `t=...,v1=...` signature receivers can verify.
@@ -90,37 +74,9 @@ pub(crate) fn validate_url(
     Ok(url)
 }
 
-/// Fire `event_type` with `data` to every subscribed endpoint.
-/// Cheap and non-blocking — safe to call on hot request paths.
-pub async fn emit(state: &Arc<AppState>, event_type: &str, data: Value) {
-    // Slack approvals are independent of webhook subscribers — fire
-    // before the early return so they work with zero webhooks configured.
-    if event_type == "approval.requested" {
-        crate::slack::notify_approval(state, &data);
-    }
-    let subscribers = state.webhooks.lock().await.subscribers(event_type);
-    if subscribers.is_empty() {
-        return;
-    }
-    let event_id = uuid::Uuid::now_v7().to_string();
-    let created_at = rfc3339(unix_now());
-    for endpoint in subscribers {
-        let state = Arc::clone(state);
-        let body = json!({
-            "id": event_id,
-            "type": event_type,
-            "created_at": created_at,
-            "data": data,
-        });
-        tokio::spawn(async move {
-            deliver(&state, endpoint, body).await;
-        });
-    }
-}
-
 /// POST one event to one endpoint with retries. Never panics, never
 /// logs the body (event data may carry a grant token).
-async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) {
+pub(crate) async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) {
     let payload = match serde_json::to_vec(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -161,7 +117,7 @@ async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, body: Value) 
                 last_err = format!("HTTP {}", resp.status());
             }
             Err(e) => {
-                last_err = e.to_string();
+                last_err = e.without_url().to_string();
             }
         }
     }
@@ -209,7 +165,7 @@ pub async fn list_webhooks(
     axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -245,7 +201,7 @@ pub async fn create_webhook(
     headers: HeaderMap,
     Json(body): Json<CreateWebhook>,
 ) -> Result<axum::response::Response, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -336,7 +292,7 @@ pub async fn delete_webhook(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -373,7 +329,7 @@ pub async fn test_webhook(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,

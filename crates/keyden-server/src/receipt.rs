@@ -1,6 +1,6 @@
 //! `X-Keyden-Receipt` — Ed25519-signed action receipts (compact JWS).
 //!
-//! Every authorized proxied action (`/v1/proxy`, `/p/{service}/*`)
+//! Every authorized action (`/p/{service}/*`)
 //! gets a receipt binding together: the authenticated principal, the
 //! governing policy rule, the exact upstream request (method + URL +
 //! body hash), any approval quorum that authorized it, the audit

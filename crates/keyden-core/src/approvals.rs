@@ -9,6 +9,7 @@
 
 use keyden_types::Principal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -115,6 +116,9 @@ pub struct BoundRequest {
     pub path: String,
     /// sha256 hex of the request body.
     pub body_sha256: String,
+    /// Headers the agent chose that can change what the request does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// The body itself, until the approval is decided or expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<BodyPreview>,
@@ -178,7 +182,7 @@ fn default_max_uses() -> u32 {
 }
 
 impl Approval {
-    #[allow(clippy::too_many_arguments)]
+    /// A request to use a secret for a while. Quorum mints a grant token.
     pub fn new(
         requester: Principal,
         secret_ref: String,
@@ -187,62 +191,6 @@ impl Approval {
         approvers: Vec<String>,
         min_approvals: u32,
         grant_ttl_secs: u64,
-    ) -> Self {
-        let mut a = Self::new_bound_inner(
-            requester,
-            secret_ref,
-            justification,
-            delivery_modes,
-            approvers,
-            min_approvals,
-            grant_ttl_secs,
-            None,
-            None,
-        );
-        a.max_uses = 0; // secret-scoped approvals are consumed via grant tokens
-        a
-    }
-
-    /// An `exact_request` approval: quorum authorizes exactly one
-    /// in-flight proxied request identified by `request_hash`
-    /// (`method\nhost\npath\nquery\nbody_sha256`, hex sha256). No grant
-    /// token is minted — the waiting request consumes the approval
-    /// directly, single-use by default.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_bound(
-        requester: Principal,
-        secret_ref: String,
-        justification: String,
-        approvers: Vec<String>,
-        min_approvals: u32,
-        grant_ttl_secs: u64,
-        request_hash: String,
-        bound_request: BoundRequest,
-    ) -> Self {
-        Self::new_bound_inner(
-            requester,
-            secret_ref,
-            justification,
-            vec!["proxy".to_string()],
-            approvers,
-            min_approvals,
-            grant_ttl_secs,
-            Some(request_hash),
-            Some(bound_request),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_bound_inner(
-        requester: Principal,
-        secret_ref: String,
-        justification: String,
-        delivery_modes: Vec<String>,
-        approvers: Vec<String>,
-        min_approvals: u32,
-        grant_ttl_secs: u64,
-        request_hash: Option<String>,
-        bound_request: Option<BoundRequest>,
     ) -> Self {
         let now = unix_now();
         Self {
@@ -255,9 +203,9 @@ impl Approval {
             approvers,
             min_approvals,
             grant_ttl_secs,
-            request_hash,
-            bound_request,
-            max_uses: 1,
+            request_hash: None,
+            bound_request: None,
+            max_uses: 0, // used through grant tokens
             uses: 0,
             status: ApprovalStatus::Pending,
             decisions: Vec::new(),
@@ -266,6 +214,17 @@ impl Approval {
             expires_at: now + PENDING_TTL.as_secs(),
             decided_at: None,
         }
+    }
+
+    /// Bind to one exact request. Quorum then authorizes that request
+    /// once, and no grant token is minted.
+    #[must_use]
+    pub fn bound_to(mut self, request_hash: String, request: BoundRequest) -> Self {
+        self.delivery_modes = vec!["proxy".to_string()];
+        self.request_hash = Some(request_hash);
+        self.bound_request = Some(request);
+        self.max_uses = 1;
+        self
     }
 
     /// True when this approval is bound to an exact upstream request
@@ -489,6 +448,7 @@ impl ApprovalStore {
             if a.effective_status(now) != ApprovalStatus::Pending {
                 if let Some(bound) = &mut a.bound_request {
                     bound.body = None;
+                    bound.headers.clear();
                 }
             }
         }
@@ -655,19 +615,23 @@ mod tests {
 
     #[test]
     fn bound_approval_is_single_use() {
-        let mut a = Approval::new_bound(
+        let mut a = Approval::new(
             principal("agent:x", &[]),
             "aws-sm/prod/key".into(),
             "live".into(),
+            Vec::new(),
             vec!["role:lead".into()],
             1,
             300,
+        )
+        .bound_to(
             "deadbeef".into(),
             BoundRequest {
                 method: "POST".into(),
                 host: "api.stripe.com".into(),
                 path: "/v1/refunds".into(),
                 body_sha256: "cafe".into(),
+                headers: BTreeMap::new(),
                 body: None,
             },
         );
@@ -728,6 +692,7 @@ mod tests {
             host: "api.stripe.com".into(),
             path: "/v1/refunds".into(),
             body_sha256: "x".into(),
+            headers: BTreeMap::new(),
             body: BodyPreview::new(br#"{"amount":4200}"#, Some("application/json")),
         });
         let id = a.id.clone();

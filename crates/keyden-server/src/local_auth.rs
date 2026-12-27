@@ -191,6 +191,41 @@ pub(crate) async fn login(
     })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ProofRequest {
+    role: String,
+    nonce: String,
+}
+
+/// `POST /v1/broker/proof`: public. Lets the CLI check that this is its
+/// own broker before it sends a credential (see `home::broker_proof`).
+pub(crate) async fn prove(
+    State(state): State<Arc<AppState>>,
+    Extension(request_id): Extension<String>,
+    Json(body): Json<ProofRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let digest = state
+        .local_auth
+        .credentials
+        .as_ref()
+        .and_then(|(operator, agent)| match body.role.as_str() {
+            "operator" => Some(operator),
+            "agent" => Some(agent),
+            _ => None,
+        })
+        .filter(|_| (16..=128).contains(&body.nonce.len()))
+        .ok_or_else(|| {
+            api_error(
+                &request_id,
+                StatusCode::BAD_REQUEST,
+                "VALIDATION",
+                "this broker has no such local credential, or the nonce is not 16 to 128 bytes",
+            )
+        })?;
+    let proof = keyden_core::home::broker_proof(digest, state.config.bind.port(), &body.nonce);
+    Ok(Json(json!({ "object": "broker_proof", "proof": proof })))
+}
+
 /// `DELETE /v1/console/session`: sign out.
 pub(crate) async fn logout(
     State(state): State<Arc<AppState>>,

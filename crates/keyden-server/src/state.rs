@@ -24,7 +24,7 @@ pub(crate) struct AppState {
     pub(crate) rate: Mutex<RateLimiter>,
     pub(crate) idempotency: Mutex<IdempotencyStore>,
     pub(crate) approvals: Mutex<ApprovalStore>,
-    /// Shared upstream client for `/v1/proxy` (and the GitHub JWKS
+    /// Shared client for services without their own (and the GitHub JWKS
     /// fetch). Redirects are disabled — following one could leak the
     /// injected credential.
     pub(crate) proxy_client: reqwest::Client,

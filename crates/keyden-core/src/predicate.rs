@@ -5,10 +5,9 @@
 //! parameters (`args.<path>` → `params.arguments.<path>`).
 //!
 //! Security invariants:
-//! - **Fail closed**: missing or non-JSON bodies never satisfy a `when.body`
-//!   clause (unless every field predicate is exclusively `{ exists: false }`,
-//!   Wait: even then, non-JSON bodies fail closed so malformed payloads never
-//!   accidentally match an `allow` rule!).
+//! - **Fail closed in both directions**: a body that cannot be read, or a
+//!   field of the wrong type, never satisfies an `allow` rule and always
+//!   satisfies a `deny` or `require_approval` rule (see [`Verdict`]).
 //! - **Strict typing**: no implicit string↔number or bool↔number coercion
 //!   (`"100"` never satisfies `{ lte: 10000 }`).
 //! - **Bounded**: max path depth (16), max `in`/`not_in` list size (256),
@@ -74,6 +73,24 @@ impl Predicate {
             && self.matches.is_none()
             && self.exists.is_none()
             && self.max_len.is_none()
+    }
+
+    /// A present value whose type an operator here cannot compare.
+    fn type_is_unexpected(&self, v: &Value) -> bool {
+        if v.is_null() {
+            return false;
+        }
+        let numeric =
+            self.lt.is_some() || self.lte.is_some() || self.gt.is_some() || self.gte.is_some();
+        let kind = std::mem::discriminant::<Value>;
+        let listed = self
+            .eq
+            .iter()
+            .chain(self.in_set.iter().flatten())
+            .collect::<Vec<_>>();
+        (numeric && !v.is_number())
+            || (self.matches.is_some() && !v.is_string())
+            || (!listed.is_empty() && listed.iter().all(|e| kind(e) != kind(v)))
     }
 
     /// Static validation run by `policy::lint` at load time.
@@ -264,6 +281,43 @@ impl Predicate {
         }
 
         None
+    }
+}
+
+/// The result of testing a body against a rule's predicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Match,
+    NoMatch(String),
+    /// The question could not be answered, for example because a field
+    /// that should be a number is text. The API might convert it.
+    Unknown(String),
+}
+
+/// Like [`evaluate_map`], separating "no" from "cannot tell".
+#[must_use]
+pub fn judge_map(predicates: &BTreeMap<String, Predicate>, body: Option<&Value>) -> Verdict {
+    let Some(reason) = evaluate_map(predicates, body) else {
+        return Verdict::Match;
+    };
+    let Some(root) = body else {
+        return Verdict::NoMatch(reason);
+    };
+    // One field that plainly fails settles it. Otherwise a field of an
+    // unexpected type leaves the answer open.
+    let mut unclear = false;
+    for (path, pred) in predicates {
+        let value = lookup_path(root, path);
+        if value.is_some_and(|v| pred.type_is_unexpected(v)) {
+            unclear = true;
+        } else if let Some(reason) = pred.evaluate_value(path, value) {
+            return Verdict::NoMatch(reason);
+        }
+    }
+    if unclear {
+        Verdict::Unknown(reason)
+    } else {
+        Verdict::NoMatch(reason)
     }
 }
 

@@ -1,0 +1,17 @@
+# Services for the integration stack. See docker-compose.test.yml.
+services:
+  - name: echo
+    upstream: "http://fake-upstream:9000"
+    secret_ref: static/api-key
+    allow_private_ip: true
+    credential: { type: header, name: Authorization, template: "Bearer {secret}" }
+  - name: vault-admin
+    upstream: "http://vault:8200"
+    secret_ref: static/api-key
+    allow_private_ip: true
+    credential: { type: header, name: Authorization, template: "Bearer {secret}" }
+  - name: dead
+    upstream: "http://fake-upstream:1"
+    secret_ref: static/api-key
+    allow_private_ip: true
+    credential: { type: header, name: Authorization, template: "Bearer {secret}" }

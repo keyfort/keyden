@@ -791,7 +791,7 @@ pub async fn admin_list_sessions(
     headers: HeaderMap,
     Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -815,7 +815,7 @@ pub async fn admin_get_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::approvals_api::require_admin(
+    crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -842,7 +842,7 @@ pub async fn admin_end_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let grant = crate::approvals_api::require_admin(
+    let grant = crate::authz::require_admin(
         &state,
         &ctx,
         caller_auth,
@@ -875,8 +875,8 @@ async fn require_sessions_write(
     ctx: &RequestContext,
     caller_auth: CallerAuth,
     headers: &HeaderMap,
-) -> Result<crate::approvals_api::AdminGrant, ApiError> {
-    crate::approvals_api::require_admin(
+) -> Result<crate::authz::AdminGrant, ApiError> {
+    crate::authz::require_admin(
         state,
         ctx,
         caller_auth,

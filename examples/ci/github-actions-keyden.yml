@@ -5,6 +5,7 @@
 # The repo never stores the real secret values — only the broker does.
 #
 # Broker side requirements:
+#   KEYDEN_GITHUB_OWNERS=myorg           # accounts that may sign in
 #   KEYDEN_GITHUB_AUDIENCE=keyden        # must match `audience:` below
 #   policies allow github:myorg/myrepo with when.principal.match.attributes
 #     (repository, environment, workflow_ref, event_name, ...)

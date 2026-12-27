@@ -13,8 +13,8 @@ use std::time::Duration;
 /// after `Prefer: wait=0` or a live-wait timeout.
 pub const APPROVAL_ID_HEADER: &str = "x-keyden-approval-id";
 
-/// Caller request body cap — same as `/v1/proxy`.
-pub(crate) const MAX_REQ_BODY: usize = crate::proxy::MAX_BODY_BYTES;
+/// Caller request body cap.
+pub(crate) const MAX_REQ_BODY: usize = crate::services::forward::MAX_BODY_BYTES;
 /// Default live-approval hold when neither `Prefer: wait=` nor the
 /// service config sets one. A person has to notice, read, and decide, so
 /// this is as long as the cap allows.
@@ -41,9 +41,6 @@ pub struct ServicesFile {
 }
 
 /// Credential attached to upstream calls for a `/p/{service}` alias.
-/// Superset of `/v1/proxy`'s `Credential`: adds `cookie`, `headers`
-/// (RFC-0004), and `oauth` (RFC-0005), which only resolves inside the
-/// service registry — the JSON proxy envelope rejects it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceCredential {
@@ -70,25 +67,6 @@ pub enum ServiceCredential {
 }
 
 impl ServiceCredential {
-    /// Static (non-OAuth) view for `proxy::render_credential`.
-    /// `None` for `oauth`, which resolves through the OAuth broker.
-    pub(crate) fn as_proxy(&self) -> Option<crate::proxy::Credential> {
-        match self {
-            Self::Header { name, template } => Some(crate::proxy::Credential::Header {
-                name: name.clone(),
-                template: template.clone(),
-            }),
-            Self::Query { name, template } => Some(crate::proxy::Credential::Query {
-                name: name.clone(),
-                template: template.clone(),
-            }),
-            Self::Basic => Some(crate::proxy::Credential::Basic),
-            Self::Cookie => Some(crate::proxy::Credential::Cookie),
-            Self::Headers => Some(crate::proxy::Credential::Headers),
-            Self::OAuth { .. } => None,
-        }
-    }
-
     /// Stable type label for admin metadata.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -148,8 +126,7 @@ pub struct ServiceConfig {
     pub upstream: String,
     /// Backend secret ref injected into upstream calls.
     pub secret_ref: String,
-    /// Credential template — same shape as `/v1/proxy` `upstream.credential`,
-    /// plus `cookie`, `headers`, and `oauth` (RFC-0004/0005).
+    /// How the key is attached.
     pub credential: ServiceCredential,
     /// Default live-approval hold in seconds (overridable per request
     /// via `Prefer: wait=N`). Defaults to 120, which is also the cap.
@@ -476,12 +453,12 @@ impl ServiceRegistry {
             // credential's statically known header name.
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             for (hname, hval) in &cfg.extra_headers {
-                if !crate::proxy::valid_inject_header_name(hname) {
+                if !crate::services::credential::valid_inject_header_name(hname) {
                     return Err(format!(
                         "service '{name}': invalid extra_headers name '{hname}'"
                     ));
                 }
-                if !crate::proxy::valid_inject_header_value(hval) {
+                if !crate::services::credential::valid_inject_header_value(hval) {
                     return Err(format!(
                         "service '{name}': invalid extra_headers value for '{hname}'"
                     ));

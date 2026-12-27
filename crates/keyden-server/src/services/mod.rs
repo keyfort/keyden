@@ -10,15 +10,14 @@
 //! GITHUB_API_URL=https://keyden.internal/p/github
 //! ```
 //!
-//! Security properties (same posture as `/v1/proxy`, plus live
-//! request-bound approvals):
+//! Security properties:
 //! - Policy-gated per request: `access.secrets` + `access.delivery:
 //!   proxy` + `access.actions` capability patterns
 //!   (`"METHOD host/path-glob"`) + `access.upstreams` egress rules.
 //! - `approval_binding: exact_request` rules pause the HTTP call,
 //!   open a single-use approval bound to `sha256(method\nhost\npath\n
-//!   query\nsha256(body))`, and resume it immediately when quorum is
-//!   met — tampering with any byte changes the hash and fails closed.
+//!   query\nsha256(body))` and the caller's headers, and resume it immediately when quorum is
+//!   met — changing any of it changes the hash and fails closed.
 //! - The caller's `Authorization` header (keyden token) and any header
 //!   or query parameter colliding with the injected credential are
 //!   stripped; the backend credential is injected broker-side and
@@ -31,10 +30,14 @@
 
 mod admin;
 mod approval;
+pub(crate) mod call;
+pub(crate) mod credential;
+pub(crate) mod forward;
 mod gateway;
 mod mcp;
 mod receipts;
 mod registry;
+pub(crate) mod scrub;
 
 #[cfg(test)]
 mod tests;

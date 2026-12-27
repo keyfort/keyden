@@ -334,7 +334,7 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
                       </tr>
                     </thead>
                     <tbody>
-                      {[...events].reverse().map((ev, idx) => {
+                      {events.map((ev, idx) => {
                         const effectiveDecision = ev.decision ?? ev.extra?.decision ?? null;
                         const effectiveTarget = ev.extra?.mcp_target
                           ? `${ev.extra.mcp_method ?? "MCP"} ${ev.extra.mcp_target}`

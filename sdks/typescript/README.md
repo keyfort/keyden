@@ -28,12 +28,8 @@ for await (const meta of keyden.listAll("aws-sm/prod/")) {
   console.log(meta.name);
 }
 
-// Proxy: broker injects the credential upstream — you never see it
-const out = await keyden.proxy({
-  secret_ref: "aws-sm/prod/api/key",
-  url: "https://api.example.com/v1/data",
-  credential: { mode: "header", template: "Authorization: Bearer {{ . }}" },
-});
+// Call a registered service. The broker attaches the key, so you never see it
+const out = await keyden.call("stripe", "/v1/customers");
 
 // Who am I?
 const { principal } = await keyden.whoami();

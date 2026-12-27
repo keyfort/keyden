@@ -31,6 +31,7 @@ Run agents
   guide        Print instructions an agent can follow
 
 Approve and verify
+  watch        Follow agents live and decide requests, full screen
   approvals    See requests waiting for a decision
   approve      Approve a request
   deny         Deny a request
@@ -141,9 +142,17 @@ pub(crate) enum Command {
         /// Directory to run in
         #[arg(long, value_hint = ValueHint::DirPath)]
         workdir: Option<PathBuf>,
+        /// Let the command see this variable even though it looks like a
+        /// credential (repeatable)
+        #[arg(long, value_name = "NAME")]
+        keep_env: Vec<String>,
+        /// Let the command read ~/.keyden. Needed for tools that start
+        /// their own macOS sandbox
+        #[arg(long)]
+        no_isolation: bool,
         /// Legacy: put a secret in the command's environment. The command
         /// can read it
-        #[arg(long = "secret", value_name = "REF=ENV[:FIELD]", conflicts_with_all = ["services", "ttl", "label"])]
+        #[arg(long = "secret", value_name = "REF=ENV[:FIELD]", conflicts_with_all = ["services", "ttl", "label", "keep_env", "no_isolation"])]
         secrets: Vec<String>,
         /// Command and arguments, after --
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_hint = ValueHint::CommandWithArguments)]
@@ -170,6 +179,9 @@ pub(crate) enum Command {
     /// Print instructions an agent can follow
     Guide,
 
+    /// Follow agents live and decide requests, full screen
+    #[command(visible_alias = "top")]
+    Watch,
     /// See requests waiting for a decision
     Approvals {
         /// pending, approved, denied, expired, or all
@@ -178,9 +190,6 @@ pub(crate) enum Command {
         /// Only requests this identity made
         #[arg(long)]
         mine: bool,
-        /// Wait for requests and decide each one here
-        #[arg(long, conflicts_with_all = ["mine", "status"])]
-        watch: bool,
     },
     /// Approve a request
     Approve(DecisionArgs),

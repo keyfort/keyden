@@ -56,28 +56,14 @@ export interface ListPage {
   next_cursor?: string | null;
 }
 
-export interface ProxyRequest {
-  secret_ref: string;
-  url: string;
+export interface CallOptions {
+  /** Default: GET. */
   method?: string;
   headers?: Record<string, string>;
+  /** Sent as JSON unless it is already a string. */
   body?: unknown;
-  credential?: {
-    mode: "header" | "query" | "basic";
-    template: string;
-    /** Secret ref version pin, e.g. "v3". */
-    version?: string;
-  };
-  /** Seconds; broker enforces a 30s hard cap. */
-  timeout_secs?: number;
-}
-
-export interface ProxyResponse {
-  object: string;
-  status: number;
-  headers: Record<string, string>;
-  body: string;
-  truncated?: boolean;
+  /** Default: 150 seconds, so a person has time to approve the call. */
+  timeoutMs?: number;
 }
 
 export interface ClientOptions {
@@ -153,10 +139,29 @@ export class KeydenClient {
     return this.get("/v1/whoami");
   }
 
-  /** POST /v1/proxy — broker injects the credential upstream; the
-   *  secret value never enters this process. */
-  async proxy(req: ProxyRequest): Promise<ProxyResponse> {
-    return this.post("/v1/proxy", req as unknown as Record<string, unknown>) as Promise<ProxyResponse>;
+  /**
+   * Call an API through the broker, which attaches the credential.
+   * Resolves to the API's own response, whatever its status.
+   */
+  async call(service: string, path: string, opts: CallOptions = {}): Promise<Response> {
+    const headers: Record<string, string> = {
+      ...opts.headers,
+      authorization: `Bearer ${this.token}`,
+    };
+    let body: string | undefined;
+    if (typeof opts.body === "string") {
+      body = opts.body;
+    } else if (opts.body !== undefined) {
+      body = JSON.stringify(opts.body);
+      headers["content-type"] ??= "application/json";
+    }
+    const url = `${this.baseUrl}/p/${encodeURIComponent(service)}/${path.replace(/^\/+/, "")}`;
+    return this.fetchImpl(url, {
+      method: opts.method ?? "GET",
+      headers,
+      body,
+      signal: AbortSignal.timeout(opts.timeoutMs ?? 150_000),
+    });
   }
 
   /** POST /v1/approvals — request approval-gated access. */

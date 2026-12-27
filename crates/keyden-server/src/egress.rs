@@ -27,7 +27,7 @@ use std::time::Duration;
 /// TCP + TLS connect timeout for outbound upstream calls.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default per-read idle timeout for streaming upstream responses (and
-/// total timeout for buffered `/v1/proxy` requests).
+/// total timeout for buffered requests).
 pub const DEFAULT_PROXY_TIMEOUT_SECS: u64 = 30;
 /// Idle connection keepalive in upstream pools.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

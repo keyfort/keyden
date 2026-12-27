@@ -8,6 +8,7 @@ import { EmptyState } from "../components/ui/empty-state";
 import { ErrorState, TableSkeleton } from "../components/ui/list-state";
 import { Sheet } from "../components/ui/sheet";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { prettyBody, revealHidden } from "../lib/display";
 import { Tooltip } from "../components/ui/tooltip";
 
 interface ApprovalsPageProps {
@@ -18,21 +19,15 @@ interface ApprovalsPageProps {
 
 type StatusFilter = "pending" | "approved" | "denied" | "expired" | "all";
 
-function prettyBody(text: string): string {
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
-}
-
 /** What the agent wants to send, in full, before anyone approves it. */
 function RequestPreview({ request }: { request: BoundRequest }) {
   const body = request.body;
+  const headers = Object.entries(request.headers ?? {});
   return (
     <section aria-label="Request to approve" className="stack-sm">
       <pre className="code-block code-block-wrap">
-        {`${request.method} ${request.host}${request.path}`}
+        {revealHidden(`${request.method} ${request.host}${request.path}`)}
+        {headers.map(([name, value]) => `\n${revealHidden(`${name}: ${value}`)}`)}
         {body?.text != null ? `\n\n${prettyBody(body.text)}` : ""}
       </pre>
       {body && body.text === null && (
@@ -202,7 +197,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
               <tbody>
                 {items.map((item) => {
                   const target = item.bound_request
-                    ? `${item.bound_request.method} ${item.bound_request.host}${item.bound_request.path}`
+                    ? revealHidden(`${item.bound_request.method} ${item.bound_request.host}${item.bound_request.path}`)
                     : item.secret_ref;
                   return (
                     <tr
@@ -248,7 +243,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
         }}
         title={
           selected?.bound_request
-            ? `${selected.bound_request.method} ${selected.bound_request.path}`
+            ? revealHidden(`${selected.bound_request.method} ${selected.bound_request.path}`)
             : "Approval"
         }
         description={selected ? `Asked for by ${selected.requester.id}` : undefined}

@@ -88,7 +88,7 @@ pub(crate) enum Stream {
     Err,
 }
 
-fn use_color(stream: Stream) -> bool {
+pub(crate) fn use_color(stream: Stream) -> bool {
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
         || std::env::var_os("TERM").is_some_and(|v| v == "dumb")
     {
@@ -187,11 +187,9 @@ pub(crate) fn table(headers: &[&str], rows: &[Vec<String>]) {
     }
 }
 
-/// Drop control characters, keeping newlines and tabs.
+/// Show control codes and invisible characters instead of obeying them.
 pub(crate) fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
+    keyden_core::payload::reveal_hidden(text)
 }
 
 /// True when a person can answer a prompt.
@@ -243,7 +241,10 @@ mod tests {
 
     #[test]
     fn terminal_control_codes_are_removed() {
-        assert_eq!(clean("/v1/\x1b[2J\x07refunds\n"), "/v1/[2Jrefunds\n");
+        assert_eq!(
+            clean("/v1/\x1b[2J\x07refunds\n"),
+            "/v1/\\u{1B}[2J\\u{7}refunds\n"
+        );
     }
 
     #[test]

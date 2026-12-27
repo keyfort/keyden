@@ -31,9 +31,12 @@ pub(crate) struct Config {
     /// (`KEYDEN_ADMIN_RBAC_FILE`). Authorizes verified mTLS or OIDC
     /// Bearer principals with least-privilege roles/permissions.
     pub(crate) admin_rbac_file: Option<PathBuf>,
-    /// Expected `aud` on GitHub Actions OIDC tokens (the workflow's
-    /// `audience:` input). Unset = accept any audience (dev only).
-    pub(crate) github_audience: Option<String>,
+    /// GitHub accounts whose workflows may exchange a token
+    /// (`KEYDEN_GITHUB_OWNERS`). Empty turns the exchange off: GitHub signs
+    /// tokens for everyone, and the caller picks the audience.
+    pub(crate) github_owners: Vec<String>,
+    /// Expected `aud` on GitHub Actions OIDC tokens.
+    pub(crate) github_audience: String,
     /// JWKS endpoint for verifying GitHub OIDC tokens.
     pub(crate) github_jwks_url: String,
     /// Trusted generic OIDC issuers for `/v1/token/oidc` (K8s SA
@@ -52,6 +55,9 @@ pub(crate) struct Config {
     /// Cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`, etc.) remains
     /// unconditionally blocked regardless of this flag.
     pub(crate) allow_private_egress: bool,
+    /// Names besides loopback that may appear in `Host` when bound to
+    /// loopback, for a tunnel or reverse proxy (`KEYDEN_ALLOWED_HOSTS`).
+    pub(crate) allowed_hosts: Vec<String>,
     /// Slack chatops approval configuration (parsed once at startup).
     pub(crate) slack: slack::SlackConfig,
 }
@@ -114,9 +120,12 @@ impl Config {
                 .ok()
                 .filter(|t| !t.is_empty()),
             admin_rbac_file: path("KEYDEN_ADMIN_RBAC_FILE"),
+            github_owners: env_list("KEYDEN_GITHUB_OWNERS"),
             github_audience: std::env::var("KEYDEN_GITHUB_AUDIENCE")
                 .ok()
-                .filter(|t| !t.is_empty()),
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "keyden".into()),
+            allowed_hosts: env_list("KEYDEN_ALLOWED_HOSTS"),
             github_jwks_url: std::env::var("KEYDEN_GITHUB_JWKS_URL")
                 .ok()
                 .filter(|t| !t.is_empty())
@@ -140,6 +149,13 @@ impl Config {
             slack: slack::SlackConfig::from_env(),
             home,
         };
+        if let Some(open) = config.oidc_issuers.iter().find(|i| i.audiences.is_empty()) {
+            anyhow::bail!(
+                "OIDC issuer {} has no audiences, so a token it issued for any other application \
+                 would work here. Set \"audiences\" in KEYDEN_OIDC_ISSUERS",
+                open.issuer
+            );
+        }
         config.check_exposure(env_flag("KEYDEN_ALLOW_PLAINTEXT"))?;
         Ok(config)
     }
@@ -178,6 +194,16 @@ impl Config {
     pub(crate) fn egress_policy(&self) -> egress::EgressPolicy {
         egress::EgressPolicy::from_allow_private(self.allow_private_egress)
     }
+}
+
+/// A comma-separated setting, lowercased.
+fn env_list(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn env_flag(name: &str) -> bool {
@@ -239,7 +265,9 @@ impl Config {
             approvals_file: dir.join("approvals.json"),
             admin_token: None,
             admin_rbac_file: None,
-            github_audience: None,
+            github_owners: Vec::new(),
+            github_audience: "keyden".into(),
+            allowed_hosts: Vec::new(),
             github_jwks_url: "https://invalid.local".into(),
             oidc_issuers: Vec::new(),
             webhooks_file: dir.join("webhooks.json"),

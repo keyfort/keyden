@@ -153,7 +153,7 @@ export function SessionsPage({ client, rbac, onStatsChanged }: SessionsPageProps
       .listAudit({ session_id: selected.id, limit: 50 })
       .then((res) => {
         if (cancelled) return;
-        setActivity([...res.data].reverse());
+        setActivity(res.data);
       })
       .catch(() => {
         if (!cancelled) setActivity([]);

@@ -8,6 +8,7 @@ pub mod home;
 pub mod identity;
 pub mod mcp;
 pub mod oidc;
+pub mod payload;
 pub mod policy;
 pub mod predicate;
 pub mod rbac;

@@ -41,14 +41,24 @@ import { IntegrationsPage, type IntegrationsTab } from "./pages/IntegrationsPage
 
 type RouteId = "overview" | "approvals" | "sessions" | "audit" | "policies" | "agents" | "integrations";
 
+const ROUTES: RouteId[] = ["overview", "approvals", "sessions", "audit", "policies", "agents", "integrations"];
+
+/** `/ui/#/approvals` opens that page, so links and the back button work. */
+function routeFromHash(): RouteId {
+  const id = window.location.hash.replace(/^#\//, "");
+  return ROUTES.find((r) => r === id) ?? "overview";
+}
+
 const THEME_KEY = "keyden-theme";
 
 function loadInitialTheme(): "light" | "dark" {
   try {
-    return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "dark" || saved === "light") return saved;
   } catch {
-    return "light";
+    // Storage may be blocked; follow the system.
   }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 interface NavGroup {
@@ -84,7 +94,7 @@ const NAV_GROUPS: NavGroup[] = [
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(loadInitialTheme);
   const [session, setSession] = useState<AdminSession | null>(loadSession);
-  const [route, setRoute] = useState<RouteId>("overview");
+  const [route, setRoute] = useState<RouteId>(routeFromHash);
   const [auditDsl, setAuditDsl] = useState("");
   const [accessTab, setAccessTab] = useState<AccessTab>("agents");
   const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>("apps");
@@ -133,16 +143,31 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
     try {
-      localStorage.setItem(THEME_KEY, theme);
+      localStorage.setItem(THEME_KEY, next);
     } catch {
-      // ignore storage errors
+      // The choice then lasts until the page closes.
     }
   }, [theme]);
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "instant" });
+    if (window.location.hash.startsWith("#code=")) return;
+    if (routeFromHash() !== route) window.location.hash = `/${route}`;
   }, [route]);
+
+  useEffect(() => {
+    const onHash = () => {
+      if (!window.location.hash.startsWith("#code=")) setRoute(routeFromHash());
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -188,7 +213,7 @@ export function App() {
     setServices(svc.data);
     setConnectors(conn.data);
     setRbac(rb);
-    setRecentEvents([...aud.data].reverse().slice(0, 6));
+    setRecentEvents(aud.data);
     setLastSynced(
       new Date().toLocaleTimeString(undefined, {
         hour: "2-digit",
@@ -232,14 +257,14 @@ export function App() {
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
-      { id: "go-overview", group: "View", label: "Overview", shortcut: "1", run: () => setRoute("overview") },
-      { id: "go-approvals", group: "View", label: "Approvals", shortcut: "2", run: () => setRoute("approvals") },
+      { id: "go-overview", group: "View", label: "Overview", run: () => setRoute("overview") },
+      { id: "go-approvals", group: "View", label: "Approvals", run: () => setRoute("approvals") },
       { id: "go-sessions", group: "View", label: "Agent sessions", run: () => setRoute("sessions") },
-      { id: "go-policies", group: "View", label: "Policies", shortcut: "3", run: () => setRoute("policies") },
-      { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", shortcut: "4", run: () => navigateAudit("") },
-      { id: "go-agents", group: "View", label: "Agents & Admin RBAC", shortcut: "5", run: () => navigateAgents("agents") },
+      { id: "go-policies", group: "View", label: "Policies", run: () => setRoute("policies") },
+      { id: "go-audit", group: "View", label: "Audit Log & Receipt Verifier", run: () => navigateAudit("") },
+      { id: "go-agents", group: "View", label: "Agents & Admin RBAC", run: () => navigateAgents("agents") },
       { id: "go-response", group: "View", label: "Revocations & Break-Glass", run: () => navigateAgents("response") },
-      { id: "go-apps", group: "View", label: "Services", shortcut: "6", run: () => navigateIntegrations("apps") },
+      { id: "go-apps", group: "View", label: "Services", run: () => navigateIntegrations("apps") },
       { id: "go-webhooks", group: "View", label: "Webhooks", run: () => navigateIntegrations("webhooks") },
       { id: "go-connectors", group: "View", label: "Secret stores", run: () => navigateIntegrations("connectors") },
     ];
@@ -248,7 +273,7 @@ export function App() {
         id: "act-theme",
         group: "Theme",
         label: theme === "light" ? "Switch to Dark Mode" : "Switch to Light Mode",
-        run: () => setTheme((t) => (t === "light" ? "dark" : "light")),
+        run: toggleTheme,
       },
       {
         id: "act-signout",
@@ -258,7 +283,7 @@ export function App() {
       },
     );
     return items;
-  }, [handleSignOut, navigateAgents, navigateAudit, navigateIntegrations, refreshGlobal, theme]);
+  }, [handleSignOut, navigateAgents, navigateAudit, navigateIntegrations, theme, toggleTheme]);
 
   if (!session || !client) {
     return (
@@ -388,7 +413,7 @@ export function App() {
                 <button
                   type="button"
                   className="btn-icon"
-                  onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+                  onClick={toggleTheme}
                   aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
                 >
                   {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
