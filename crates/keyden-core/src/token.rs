@@ -127,17 +127,44 @@ impl std::fmt::Debug for TokenIssuer {
     }
 }
 
+/// A new Ed25519 signing key as PKCS8 PEM, for `keyden init`.
+pub fn generate_signing_key_pem() -> Result<String, String> {
+    use base64::Engine as _;
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let der = ed25519_dalek::pkcs8::EncodePrivateKey::to_pkcs8_der(&signing)
+        .map_err(|e| e.to_string())?;
+    let body = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .filter_map(|c| std::str::from_utf8(c).ok())
+        .collect();
+    Ok(format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    ))
+}
+
 impl TokenIssuer {
     /// Load signing key from `KEYDEN_SIGNING_KEY` (PKCS8 PEM path) or
     /// generate an ephemeral Ed25519 keypair (dev only).
     pub fn from_env() -> Result<Self, TokenError> {
-        match std::env::var("KEYDEN_SIGNING_KEY") {
-            Ok(path) if !path.is_empty() => {
-                let pem = std::fs::read_to_string(&path)
-                    .map_err(|e| TokenError::Key(format!("read {path}: {e}")))?;
+        let path = std::env::var_os("KEYDEN_SIGNING_KEY").filter(|p| !p.is_empty());
+        Self::from_key_file(path.as_ref().map(std::path::Path::new))
+    }
+
+    /// Load the signing key from a PKCS8 PEM file, or generate an
+    /// ephemeral key when no path is given.
+    pub fn from_key_file(path: Option<&std::path::Path>) -> Result<Self, TokenError> {
+        match path {
+            Some(path) => {
+                let pem = std::fs::read_to_string(path)
+                    .map_err(|e| TokenError::Key(format!("read {}: {e}", path.display())))?;
                 Self::from_pkcs8_pem(&pem, false)
             }
-            _ => {
+            None => {
                 let mut seed = [0u8; 32];
                 rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
                 let signing = ed25519_dalek::SigningKey::from_bytes(&seed);

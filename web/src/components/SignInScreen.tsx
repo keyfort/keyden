@@ -1,19 +1,31 @@
-import { useState, type FormEvent } from "react";
-import { ShieldCheck, KeyRound, AlertCircle, Lock, FileCheck2, Cpu } from "lucide-react";
-import { KeydenClient, type AdminSession } from "../api/client";
+import { useEffect, useState, type FormEvent } from "react";
+import { AlertCircle, Cpu, FileCheck2, Lock } from "lucide-react";
+import { KeydenClient, sessionFor, type AdminSession } from "../api/client";
 import { BrandLockup } from "./BrandLockup";
+import { CopyButton } from "./CopyButton";
 import { KeydenMark } from "./KeydenMark";
-import { Tabs, TabsList, TabsTrigger } from "./ui/tabs";
 
 interface SignInScreenProps {
+  /** A `keyden ui` link is being redeemed. */
+  busy: boolean;
+  /** Why the person is seeing this screen, when it is not their first visit. */
+  notice: string | null;
   onAuthenticated: (session: AdminSession) => void;
 }
 
-export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
-  const [mode, setMode] = useState<"admin_token" | "bearer_jwt">("admin_token");
+export function SignInScreen({ busy: redeeming, notice, onAuthenticated }: SignInScreenProps) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [local, setLocal] = useState<boolean | null>(null);
+  const [useToken, setUseToken] = useState(false);
+
+  useEffect(() => {
+    fetch("/readyz")
+      .then((res) => res.json())
+      .then((ready: { local?: boolean }) => setLocal(Boolean(ready.local)))
+      .catch(() => setLocal(false));
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -24,17 +36,19 @@ export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
     }
     setBusy(true);
     setError(null);
-    const session: AdminSession = { mode, secret: trimmed };
+    const session = sessionFor(trimmed);
     try {
-      const client = new KeydenClient(session);
-      await client.getStats();
+      await new KeydenClient(session).getStats();
       onAuthenticated(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Authentication failed");
+      setError(err instanceof Error ? err.message : "Sign-in failed");
     } finally {
       setBusy(false);
     }
   }
+
+  const showToken = local === false || useToken;
+  const message = error ?? notice;
 
   return (
     <div className="signin-split">
@@ -85,59 +99,57 @@ export function SignInScreen({ onAuthenticated }: SignInScreenProps) {
             </span>
             <div>
               <h1 className="signin-card-title">Sign in to Keyden</h1>
-              <p className="card-desc">Authenticate with an operator JWT or admin token.</p>
+              <p className="card-desc">
+                {redeeming
+                  ? "Signing you in…"
+                  : showToken
+                    ? "Use an operator token or your admin token."
+                    : "Run this in a terminal on this computer. It opens the console signed in."}
+              </p>
             </div>
           </div>
 
-          <Tabs
-            value={mode}
-            onValueChange={(v) => {
-              setMode(v as "admin_token" | "bearer_jwt");
-              setError(null);
-            }}
-          >
-            <TabsList variant="segmented" style={{ width: "100%" }}>
-              <TabsTrigger variant="segmented" value="admin_token" style={{ flex: 1 }}>
-                X-Admin-Token
-              </TabsTrigger>
-              <TabsTrigger variant="segmented" value="bearer_jwt" style={{ flex: 1 }}>
-                OIDC / RBAC JWT
-              </TabsTrigger>
-            </TabsList>
-          </Tabs>
-
-          <div className="field">
-            <label htmlFor="keyden-token-input">
-              {mode === "admin_token" ? "Admin Token (KEYDEN_ADMIN_TOKEN)" : "Operator Bearer JWT"}
-            </label>
-            <input
-              id="keyden-token-input"
-              type="password"
-              className="input mono"
-              autoFocus
-              autoComplete="off"
-              placeholder={mode === "admin_token" ? "Paste X-Admin-Token…" : "eyJhbGciOiJFZERTQS…"}
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-            />
-          </div>
-
-          {error && (
-            <div className="banner banner-deny">
+          {message && !redeeming && (
+            <div className="banner banner-deny" role="alert">
               <AlertCircle size={15} />
-              <span>{error}</span>
+              <span>{message}</span>
             </div>
           )}
 
-          <button type="submit" className="btn btn-primary" disabled={busy} style={{ height: 36 }}>
-            <KeyRound size={14} />
-            {busy ? "Verifying credentials…" : "Sign in"}
-          </button>
+          {!redeeming && local && !useToken && (
+            <>
+              <div className="signin-command mono">
+                <span>keyden ui</span>
+                <CopyButton value="keyden ui" label="Copy command" />
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setUseToken(true)}>
+                Use a token instead
+              </button>
+            </>
+          )}
 
-          <div className="row-gap text-muted" style={{ fontSize: 11.5 }}>
-            <ShieldCheck size={14} style={{ flexShrink: 0 }} />
-            <span>Stored in sessionStorage only — cleared when this tab closes.</span>
-          </div>
+          {!redeeming && showToken && (
+            <>
+              <div className="field">
+                <label htmlFor="keyden-token-input">Token</label>
+                <input
+                  id="keyden-token-input"
+                  type="password"
+                  className="input mono"
+                  autoFocus
+                  autoComplete="off"
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                />
+              </div>
+              <button type="submit" className="btn btn-primary" disabled={busy} style={{ height: 36 }}>
+                {busy ? "Signing in…" : "Sign in"}
+              </button>
+              <p className="card-desc" style={{ margin: 0 }}>
+                Kept in this tab only and cleared when you close it.
+              </p>
+            </>
+          )}
         </form>
       </div>
     </div>

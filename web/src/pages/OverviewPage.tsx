@@ -37,7 +37,7 @@ interface OverviewPageProps {
   onNavigateAudit: (initialDsl?: string) => void;
   onNavigatePolicies: () => void;
   onNavigateAgents: () => void;
-  onNavigateIntegrations: (tab?: "apps" | "webhooks" | "connectors") => void;
+  onNavigateIntegrations: (tab?: "apps" | "webhooks" | "connectors", add?: boolean) => void;
 }
 
 type ProtocolFilter = "all" | "http" | "mcp";
@@ -117,19 +117,8 @@ export function OverviewPage({
     return services.filter((s) => s.protocol === protocolFilter);
   }, [protocolFilter, services]);
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8400";
-
   function buildSnippet(svc: ServiceItem): string {
-    if (svc.protocol === "mcp") {
-      return `curl -X POST ${origin}${svc.mount} \\
-  -H "Authorization: Bearer $KEYDEN_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -H "Accept: application/json, text/event-stream" \\
-  -H "MCP-Protocol-Version: 2025-11-25" \\
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
-    }
-    return `curl ${origin}${svc.mount}/ \\
-  -H "Authorization: Bearer $KEYDEN_TOKEN"`;
+    return `keyden run --service ${svc.name} -- claude`;
   }
 
   return (
@@ -142,6 +131,46 @@ export function OverviewPage({
           </p>
         </div>
       </div>
+
+      {stats && services.length === 0 && (
+        <section className="card" aria-labelledby="first-steps">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title" id="first-steps">
+                Let an agent use its first API
+              </h2>
+              <p className="card-desc">Three steps. The agent never sees the key.</p>
+            </div>
+          </div>
+          <ol className="first-steps">
+            <li>
+              <div>
+                <strong>Add a service</strong>
+                <p className="card-desc">Pick an API and paste its key.</p>
+              </div>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigateIntegrations("apps", true)}>
+                Add service
+              </button>
+            </li>
+            <li>
+              <div>
+                <strong>Start your agent through Keyden</strong>
+                <p className="card-desc">Run this in a terminal. Any command works in place of claude.</p>
+              </div>
+              <span className="mono-pill row-gap">
+                keyden run -- claude
+                <CopyButton value="keyden run -- claude" label="Copy command" />
+              </span>
+            </li>
+            <li>
+              <div>
+                <strong>Approve what it wants to change</strong>
+                <p className="card-desc">Reads go through. Writes wait for you in Approvals.</p>
+              </div>
+            </li>
+          </ol>
+        </section>
+      )}
 
       {hasAttention && (
         <div
@@ -237,11 +266,11 @@ export function OverviewPage({
         <button type="button" className="stat-cell" onClick={onNavigateSessions}>
           <span className="stat-label">Live sessions</span>
           <span className="stat-value">{stats?.inventory.live_sessions ?? "—"}</span>
-          <span className="stat-sub">Secretless agent runs</span>
+          <span className="stat-sub">Agents running now</span>
         </button>
 
         <button type="button" className="stat-cell" onClick={onNavigatePolicies}>
-          <span className="stat-label">Gateway mounts</span>
+          <span className="stat-label">Services</span>
           <span className="stat-value">{stats?.inventory.services ?? services.length}</span>
           <span className="stat-sub">
             {stats?.inventory.policy_files ?? 0} policy file{(stats?.inventory.policy_files ?? 0) === 1 ? "" : "s"}
@@ -376,7 +405,7 @@ export function OverviewPage({
               <div>
                 <div className="flat-row-label">MCP schema pinning</div>
                 <div className="flat-row-sub">
-                  {pinnedMcpCount}/{mcpServiceCount} MCP mounts pinned · {stats?.mcp.active_sessions ?? 0} sessions
+                  {pinnedMcpCount}/{mcpServiceCount} MCP services pinned · {stats?.mcp.active_sessions ?? 0} sessions
                 </div>
               </div>
               <span className="flat-row-right">
@@ -439,12 +468,14 @@ export function OverviewPage({
                 onClick={() => onNavigateAudit()}
               >
                 <div>
-                  <div className="flat-row-label">Broker transport &amp; audit</div>
-                  <div className="flat-row-sub mono">{readyz.audit_log}</div>
+                  <div className="flat-row-label">Broker {readyz.version}</div>
+                  <div className="flat-row-sub">
+                    {readyz.local ? "Runs on this computer" : "Every request is in the audit log"}
+                  </div>
                 </div>
                 <span className="flat-row-right">
-                  <Badge tone={readyz.mtls ? "allow" : "warn"}>
-                    {readyz.mtls ? "mTLS active" : "TLS off (dev)"}
+                  <Badge tone={readyz.mtls || readyz.local ? "allow" : "warn"}>
+                    {readyz.mtls ? "mTLS" : readyz.local ? "Local" : "No TLS"}
                   </Badge>
                   <ChevronRight size={14} color="var(--ink-muted)" />
                 </span>
@@ -457,10 +488,8 @@ export function OverviewPage({
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Gateway mounts</h2>
-            <p className="card-desc">
-              Click any service to inspect credential injection and copy a client snippet.
-            </p>
+            <h2 className="card-title">Services</h2>
+            <p className="card-desc">Open one to see how agents reach it.</p>
           </div>
           {services.length > 0 && (
             <Tabs value={protocolFilter} onValueChange={(v) => setProtocolFilter(v as ProtocolFilter)}>
@@ -481,13 +510,13 @@ export function OverviewPage({
 
         {services.length === 0 ? (
           <EmptyState
-            title="No services mounted."
-            description="Add a services file so agents can call HTTP or MCP through /p."
+            title="No services yet."
+            description="Agents have nothing to call until you add one."
           />
         ) : visibleServices.length === 0 ? (
           <EmptyState
             title={`No ${protocolFilter.toUpperCase()} services.`}
-            description="Switch the protocol filter to see the other mounts."
+            description="Switch the protocol filter to see the others."
           />
         ) : (
           <div className="table-wrap">
@@ -635,10 +664,10 @@ export function OverviewPage({
         {selectedService && (
           <>
             <div className="kv-list">
-              <div className="kv-key">Mount path</div>
+              <div className="kv-key">Path on Keyden</div>
               <div className="kv-val mono row-gap">
                 <span>{selectedService.mount}</span>
-                <CopyButton value={`${origin}${selectedService.mount}`} label="Copy full mount URL" />
+                <CopyButton value={`${window.location.origin}${selectedService.mount}`} label="Copy address" />
               </div>
               <div className="kv-key">Protocol</div>
               <div className="kv-val">

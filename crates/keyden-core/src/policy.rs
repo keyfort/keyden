@@ -322,11 +322,23 @@ pub enum PolicyError {
     Parse(PathBuf, serde_yaml::Error),
 }
 
-/// Recursively load every `*.yaml` / `*.yml` under `dir`.
-/// `import` resolution is a TODO (sprint 2) — files are loaded flat for now.
+/// Recursively load every `*.yaml` / `*.yml` under `dir`. `import` is
+/// not supported and lint rejects it.
 pub fn load_policies(dir: &Path) -> Result<Vec<PolicyFile>, PolicyError> {
+    Ok(load_policy_files(dir)?
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect())
+}
+
+/// Like [`load_policies`], keeping the path each policy came from.
+pub fn load_policy_files(dir: &Path) -> Result<Vec<(std::path::PathBuf, PolicyFile)>, PolicyError> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let path = entry.path();
         let is_yaml = path
             .extension()
@@ -339,7 +351,7 @@ pub fn load_policies(dir: &Path) -> Result<Vec<PolicyFile>, PolicyError> {
             std::fs::read_to_string(path).map_err(|e| PolicyError::Io(path.to_path_buf(), e))?;
         let parsed: PolicyFile =
             serde_yaml::from_str(&text).map_err(|e| PolicyError::Parse(path.to_path_buf(), e))?;
-        files.push(parsed);
+        files.push((path.to_path_buf(), parsed));
     }
     Ok(files)
 }

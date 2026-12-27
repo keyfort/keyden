@@ -1,7 +1,48 @@
 # Contributing
 
-This project is in pre-alpha. The specs in `DESIGN.md`, `ARCHITECTURE.md`,
-`API.md`, and `POLICY.md` are the source of truth — read them before writing code.
+Thanks for helping. Keyden handles credentials, so changes are small, tested,
+and explained.
+
+## Set up
+
+You need stable Rust. Node 22 is only needed to change the console, and Docker
+only for the Vault suite.
+
+```bash
+make build   # the CLI and the broker
+make demo    # the whole flow against a mock API
+make ci      # what CI checks, except Docker and the console
+```
+
+To try your build without touching your own setup:
+
+```bash
+export KEYDEN_HOME="$(mktemp -d)" PATH="$PWD/target/debug:$PATH"
+keyden start --port 8499
+```
+
+On macOS, a rebuilt `keyden-server` is a new program to the keychain, so the
+system asks again before it can read a stored key.
+
+## Where things are
+
+| Path | What it is |
+| --- | --- |
+| `crates/keyden-cli` | The `keyden` command: one file per command group in `src/commands` |
+| `crates/keyden-server` | The broker. `router.rs` lists every endpoint, `authn.rs` decides who is calling, `services/` is the path an agent's call takes |
+| `crates/keyden-core` | Policy, approvals, tokens, audit chain, and the `~/.keyden` layout. No network code |
+| `crates/keyden-connectors` | Secret backends |
+| `crates/keyden-types` | Shared types. `SecretValue` cannot be printed or serialized |
+| `web` | The console. The built bundle in `web/dist` is committed because the broker embeds it, so run `make web` after a change |
+
+## Ground rules
+
+- **Secrets are `SecretValue`/`SecretString` only.** Never `String`, never logged,
+  never in error messages.
+- Every PR needs tests. A bug fix starts with a test that fails.
+- Errors say what to do next. Output for people goes through `output.rs`.
+- Spec/API changes require an RFC in `docs/rfc/` merged before implementation.
+- Write an ADR in `docs/adr/` for any architectural decision.
 
 ## Issue labels
 
@@ -18,9 +59,9 @@ Milestones carry sequence. Do not invent one-off labels such as `now` or
 
 | Priority | Meaning |
 | --- | --- |
-| `priority/p0` | Must-have for the current core milestone |
-| `priority/p1` | Important after the current core work |
-| `priority/p2` | Needed for private release |
+| `priority/p0` | Required for the public MVP launch |
+| `priority/p1` | First work after launch |
+| `priority/p2` | Later product work, after the p1 items |
 | `priority/p3` | Backlog, only if interviews or design partners require it |
 
 | Area | Meaning |
@@ -36,23 +77,6 @@ Milestones carry sequence. Do not invent one-off labels such as `now` or
 
 Keep GitHub defaults `good first issue` and `help wanted` for contributor
 invites. Dependabot keeps `dependencies`.
-
-## Ground rules
-
-- **Secrets are `SecretValue`/`SecretString` only.** Never `String`, never logged,
-  never in error messages.
-- Every PR needs tests. Policy changes need `policy lint` + `policy test` fixtures.
-- Spec/API changes require an RFC in `docs/rfc/` merged before implementation.
-- Write an ADR in `docs/adr/` for any architectural decision.
-
-## Setup
-
-```bash
-cargo build
-cargo test
-cargo clippy --workspace -- -D warnings
-cargo fmt --check
-```
 
 ## Reporting security issues
 

@@ -132,7 +132,7 @@ jobs:
         run: cargo build --locked -p keyden-cli
 
       - name: Policy lint on example policies
-        run: ./target/debug/keyden policy lint --policy-dir policies
+        run: ./target/debug/keyden policy lint examples/policies
 
       - name: Policy test fixtures
         run: |
@@ -140,12 +140,37 @@ jobs:
             --principal-id ci-agent --principal-type agent \
             --attr team=ml \
             --secret aws-sm/prod/api-key --op read \
-            --policy-dir policies | grep -qE "decision:\s+RequireApproval"
+            examples/policies | grep -qE "decision:\s+RequireApproval"
           ./target/debug/keyden policy test \
             --principal-id ci --principal-type workload \
             --attr env=dev \
             --secret static/dev/x --op read \
-            --policy-dir policies | grep -qE "decision:\s+Allow$"
+            examples/policies | grep -qE "decision:\s+Allow$"
+
+  demo:
+    name: demo (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: The README walkthrough, start to finish
+        run: ./scripts/demo.sh --auto
+
+      - name: Installer
+        run: ./scripts/test-install.sh
 
   web:
     name: web
@@ -238,6 +263,7 @@ jobs:
       - audit
       - deny
       - policy-check
+      - demo
       - web
       - typescript-sdk
       - integration

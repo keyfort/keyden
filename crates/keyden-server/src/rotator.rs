@@ -16,7 +16,8 @@
 //!
 //! Every attempt — success or failure — is audited as `secret.rotate`.
 
-use crate::{record_audit, AppState};
+use crate::audit::record_audit;
+use crate::state::AppState;
 use keyden_core::audit::AuditEvent;
 use keyden_types::{Principal, PrincipalType, RequestContext, SecretRef};
 use serde::Deserialize;

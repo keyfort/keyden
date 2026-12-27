@@ -2,6 +2,11 @@
 //! Adding a later app is one catalog row; the console icon lives in
 //! `web/src/lib/integrationCatalog.ts`.
 
+use keyden_core::starter_policy::StarterKind;
+
+/// How most APIs take a key.
+const BEARER: (&str, &str) = ("Authorization", "Bearer {secret}");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogAuth {
     Oauth,
@@ -30,6 +35,10 @@ pub struct CatalogApp {
     pub upstream: &'static str,
     pub extra_headers: &'static [(&'static str, &'static str)],
     pub oauth: Option<CatalogOauth>,
+    /// Header and value template when the app is used with a key.
+    pub header: (&'static str, &'static str),
+    /// Shape of the starter policy.
+    pub starter: StarterKind,
 }
 
 pub const APPS: &[CatalogApp] = &[
@@ -51,6 +60,8 @@ pub const APPS: &[CatalogApp] = &[
             client_id_env: "GITHUB_OAUTH_CLIENT_ID",
             client_secret_env: "GITHUB_OAUTH_CLIENT_SECRET",
         }),
+        header: BEARER,
+        starter: StarterKind::Rest,
     },
     CatalogApp {
         id: "google",
@@ -74,6 +85,8 @@ pub const APPS: &[CatalogApp] = &[
             client_id_env: "GOOGLE_OAUTH_CLIENT_ID",
             client_secret_env: "GOOGLE_OAUTH_CLIENT_SECRET",
         }),
+        header: BEARER,
+        starter: StarterKind::Rest,
     },
     CatalogApp {
         id: "slack",
@@ -93,6 +106,8 @@ pub const APPS: &[CatalogApp] = &[
             client_id_env: "SLACK_OAUTH_CLIENT_ID",
             client_secret_env: "SLACK_OAUTH_CLIENT_SECRET",
         }),
+        header: BEARER,
+        starter: StarterKind::Rest,
     },
     CatalogApp {
         id: "notion",
@@ -112,6 +127,8 @@ pub const APPS: &[CatalogApp] = &[
             client_id_env: "NOTION_OAUTH_CLIENT_ID",
             client_secret_env: "NOTION_OAUTH_CLIENT_SECRET",
         }),
+        header: BEARER,
+        starter: StarterKind::Rest,
     },
     CatalogApp {
         id: "linear",
@@ -131,6 +148,8 @@ pub const APPS: &[CatalogApp] = &[
             client_id_env: "LINEAR_OAUTH_CLIENT_ID",
             client_secret_env: "LINEAR_OAUTH_CLIENT_SECRET",
         }),
+        header: ("Authorization", "{secret}"),
+        starter: StarterKind::Graphql,
     },
     CatalogApp {
         id: "stripe",
@@ -138,6 +157,8 @@ pub const APPS: &[CatalogApp] = &[
         upstream: "https://api.stripe.com",
         extra_headers: &[],
         oauth: None,
+        header: BEARER,
+        starter: StarterKind::Rest,
     },
     CatalogApp {
         id: "openai",
@@ -145,9 +166,32 @@ pub const APPS: &[CatalogApp] = &[
         upstream: "https://api.openai.com",
         extra_headers: &[],
         oauth: None,
+        header: BEARER,
+        starter: StarterKind::Model,
+    },
+    CatalogApp {
+        id: "anthropic",
+        auth: CatalogAuth::ApiKey,
+        upstream: "https://api.anthropic.com",
+        extra_headers: &[],
+        oauth: None,
+        header: ("x-api-key", "{secret}"),
+        starter: StarterKind::Model,
     },
 ];
 
 pub fn find(id: &str) -> Option<&'static CatalogApp> {
     APPS.iter().find(|app| app.id.eq_ignore_ascii_case(id))
+}
+
+/// Starter policy shape for an upstream host.
+pub fn starter_for_host(host: &str) -> StarterKind {
+    APPS.iter()
+        .find(|app| {
+            app.upstream
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split('/').next())
+                .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
+        .map_or(StarterKind::Rest, |app| app.starter)
 }

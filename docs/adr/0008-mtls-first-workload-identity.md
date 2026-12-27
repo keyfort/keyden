@@ -29,6 +29,17 @@ the exact problem we solve: a stolen token is a stolen identity.
   - Production K8s: cert-manager
   - Production agents: SPIFFE/SPIRE (Phase 2)
 
+### Amendment, 2026-12-27
+
+The listener verifies a client certificate when one is presented and no
+longer requires one to finish the handshake. Health probes, browsers, and
+provider callbacks cannot present a certificate, so requiring it at the
+TLS layer made those features unusable on a network bind. Authentication
+moved entirely to the request: every call without a certificate, broker
+token, session token, or operator credential is rejected, except health
+checks, the public key set, and the console's static files. Certificates
+remain the primary identity for workloads.
+
 ## Consequences
 
 - Identity plane simplifies: cert → Principal resolution replaces most

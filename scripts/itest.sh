@@ -6,11 +6,14 @@
 #   ./scripts/itest.sh
 #
 # Env overrides: KEYDEN_URL (default http://127.0.0.1:18400),
-#                KEYDEN_ADMIN (default test-admin-token)
+#                KEYDEN_ADMIN (default test-admin-token),
+#                KEYDEN_OPERATOR, KEYDEN_AGENT (tokens in the compose file)
 set -uo pipefail
 
 URL="${KEYDEN_URL:-http://127.0.0.1:18400}"
 ADMIN="${KEYDEN_ADMIN:-test-admin-token}"
+AGENT="${KEYDEN_AGENT:-kd_agent_integration-test-agent-0000000000}"
+OPERATOR="${KEYDEN_OPERATOR:-kd_op_integration-test-operator-0000000000}"
 PASS=0; FAIL=0
 
 ok()   { PASS=$((PASS+1)); echo "  PASS  $1"; }
@@ -28,7 +31,10 @@ code(){ # code <desc> <expected> <curl args...>
 
 post(){ # post <path> <json-body> [extra curl args...] -> body on stdout
   local path="$1" body="$2"; shift 2
-  curl -s -X POST "$URL$path" -H 'content-type: application/json' "$@" -d "$body"
+  # Admin calls bring their own credential; everything else is the agent.
+  local auth=(-H "authorization: Bearer $AGENT")
+  [[ "$path" == /admin/* ]] && auth=()
+  curl -s -X POST "$URL$path" ${auth[@]+"${auth[@]}"} -H 'content-type: application/json' "$@" -d "$body"
 }
 
 echo "== keyden integration tests =="
@@ -51,10 +57,15 @@ fi
 echo "-- availability --"
 code "GET /healthz" 200 "$URL/healthz"
 code "GET /readyz" 200 "$URL/readyz"
-check "GET /metrics exposes counters" "keyden_http_requests_total" "$(curl -s $URL/metrics)"
+code "GET /metrics needs a credential on a network bind" 401 "$URL/metrics"
+check "GET /metrics exposes counters" "keyden_http_requests_total" "$(curl -s "$URL/metrics" -H "authorization: Bearer $OPERATOR")"
 
 echo "-- identity --"
-check "GET /v1/whoami" '"id":"dev"' "$(curl -s $URL/v1/whoami)"
+code "no credential is rejected" 401 "$URL/v1/whoami"
+code "a wrong credential is rejected" 401 "$URL/v1/whoami" -H "authorization: Bearer ${AGENT}x"
+check "agent token is an agent" '"id":"agent:local"' "$(curl -s "$URL/v1/whoami" -H "authorization: Bearer $AGENT")"
+code "agent token has no admin rights" 401 "$URL/admin/v1/stats" -H "authorization: Bearer $AGENT"
+code "operator token has admin rights" 200 "$URL/admin/v1/stats" -H "authorization: Bearer $OPERATOR"
 
 echo "-- static backend --"
 check "inject static/api-key" "static-dev-value" \
@@ -62,7 +73,7 @@ check "inject static/api-key" "static-dev-value" \
 check "list static/" '"object"' \
   "$(post /v1/list '{"prefix":"static/api-key"}' -H 'Idempotency-Key: itest-list-1')"
 check "rate-limit headers present" "ratelimit-limit" \
-  "$(curl -s -D - -o /dev/null -X POST $URL/v1/list -H 'content-type: application/json' -H 'Idempotency-Key: itest-list-2' -d '{"prefix":"static/api-key"}' | tr '[:upper:]' '[:lower:]')"
+  "$(curl -s -D - -o /dev/null -X POST $URL/v1/list -H "authorization: Bearer $AGENT" -H 'content-type: application/json' -H 'Idempotency-Key: itest-list-2' -d '{"prefix":"static/api-key"}' | tr '[:upper:]' '[:lower:]')"
 
 echo "-- vault backend (real connector, AppRole) --"
 VAULT_OUT=$(post /v1/inject '{"secret_ref":"vault/secret/data/app/db","delivery":{"mode":"env"}}' -H 'Idempotency-Key: itest-vault-1')

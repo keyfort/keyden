@@ -42,25 +42,27 @@
 
 ```
 crates/
-  keyden-server/     # axum server: identity, policy, delivery, gateway, audit
-    src/services.rs  # /p/{service} gateway: aliases, credential injection,
-                     # live approvals, receipts, scrubbing, egress, upstream mTLS
-    src/receipt.rs   # X-Keyden-Receipt JWS sign/verify
-    src/slack.rs     # Slack approval cards + signed interactions endpoint
-    src/approvals_api.rs # /v1/approvals + /admin/v1/approvals (shared decide core)
-    src/webhooks.rs  # signed event delivery (approval.*, access.denied, slack hook)
-    src/proxy.rs     # /v1/proxy upstream client + response scrubbing
-  keyden-cli/        # keyden CLI (token, inject, policy, approvals, receipt verify)
-  keyden-core/       # policy engine, approvals store, token issue/verify
-examples/
-  agents/            # example agent integrations
-  ci/                # GitHub Actions, GitLab CI examples
-deploy/
-  helm/              # Helm chart
-docs/
-  adr/               # architecture decision records
-  rfc/               # spec-change proposals (RFC-0001: Action-Bound Firewall)
-  THREAT-MODEL.md
+  keyden-types/      # shared types; SecretValue cannot be printed or serialized
+  keyden-core/       # policy, approvals, tokens, audit chain, ~/.keyden layout
+  keyden-pki/        # development CA
+  keyden-connectors/ # secret backends: keychain, aws-sm, vault, static
+  keyden-server/     # the broker
+    src/router.rs          # every endpoint
+    src/request_context.rs # request id, rate limit, request audit
+    src/authn.rs           # who is calling
+    src/local_auth.rs      # local operator, agent, and console credentials
+    src/approvals_api.rs   # approvals and admin authorization
+    src/policy_files.rs    # policy editing
+    src/services/          # /p/{service}: registry, gateway, mcp, approval,
+                           # receipts, and the admin API for services
+    src/tests/             # end-to-end tests by area
+  keyden-cli/        # the `keyden` command, one module per command group
+  keyden-sdk/        # Rust SDK
+sdks/typescript/     # TypeScript SDK
+web/                 # console, embedded in the broker from web/dist
+examples/            # policies, services, OAuth providers, CI
+deploy/              # container entrypoint, Helm chart, test stack, alerts
+docs/                # threat model, runbook, ADRs, RFCs
 ```
 
 ### 2.2 Core components

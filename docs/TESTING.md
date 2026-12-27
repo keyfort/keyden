@@ -5,6 +5,11 @@ description: "Unit tests, property tests, clippy/fmt checks, and live connector 
 icon: "flask-conical"
 ---
 
+## Everyday checks
+
+`make ci` runs the formatter, lints, tests, the demo, and the installer test.
+`make integration` runs the Docker suite below.
+
 ## Unit + property tests
 
 ```bash
@@ -46,7 +51,7 @@ push and pull request. Run the same commands locally before a release.
 ## Load test
 
 ```bash
-KEYDEN_URL=http://127.0.0.1:8400 ./scripts/loadtest.sh 1200 16
+KEYDEN_URL=http://127.0.0.1:8400 KEYDEN_TOKEN=... ./scripts/loadtest.sh 1200 16
 ```
 
 Sprint-9 target is 1k injects/min; measured ~7k/min on a dev laptop

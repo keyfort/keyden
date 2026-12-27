@@ -6,7 +6,7 @@ icon: "activity"
 ---
 
 Operational guide for the keyden credential broker. Metrics are exposed
-at `GET /metrics` (Prometheus text); audit events at `GET /admin/v1/audit`;
+at `GET /metrics` (Prometheus text, needs a credential on a network bind); audit events at `GET /admin/v1/audit`;
 logs via `RUST_LOG` (`KEYDEN_LOG_FORMAT=json` for structured output).
 
 ## KeydenDown

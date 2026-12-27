@@ -13,7 +13,7 @@
 //! Receipts never contain secret material or request/response bodies —
 //! only hashes and metadata.
 
-use crate::AppState;
+use crate::state::AppState;
 use keyden_types::Principal;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -13,7 +13,10 @@
 //! - The secret and credential-bearing headers are never logged;
 //!   audit records refs, host, method, status, latency only.
 
-use crate::{api_error, audit_decision, decision_with_grant, ApiError, AppState};
+use crate::access::decision_with_grant;
+use crate::audit::audit_decision;
+use crate::error::{api_error, ApiError};
+use crate::state::AppState;
 use axum::{
     body::Bytes,
     extract::State,
@@ -106,7 +109,7 @@ pub async fn proxy(
     headers: HeaderMap,
     Json(body): Json<ProxyRequest>,
 ) -> Result<Response, ApiError> {
-    crate::require_idempotency_key(&headers, &ctx.request_id)?;
+    crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
 
     // ---- Validate request shape ----
     let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
@@ -134,7 +137,7 @@ pub async fn proxy(
             "upstream scheme must be http or https",
         ));
     }
-    crate::ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
+    crate::access::ensure_principal_active(&state, &ctx, Some(&secret_ref)).await?;
     if body.upstream.host.is_empty()
         || body
             .upstream
@@ -237,8 +240,8 @@ pub async fn proxy(
     };
     state
         .metrics
-        .secret_request("proxy", crate::decision_label(&decision.kind));
-    if let Some(err) = crate::decision_gate(&decision, &ctx.request_id) {
+        .secret_request("proxy", crate::access::decision_label(&decision.kind));
+    if let Some(err) = crate::access::decision_gate(&decision, &ctx.request_id) {
         audit_decision(&state, &ctx, "secret.proxy.denied", &secret_ref, &decision).await;
         return Err(err);
     }
@@ -291,7 +294,7 @@ pub async fn proxy(
     // Enforced identically to `/p/{service}/*` so callers cannot bypass
     // action quotas by switching to the JSON proxy envelope.
     if let Some(q) = &decision.action_quota {
-        let key = crate::action_quota_key(&ctx.principal.id, &decision, q);
+        let key = crate::limits::action_quota_key(&ctx.principal.id, &decision, q);
         let window = std::time::Duration::from_secs(q.window_secs);
         if let Err(retry_after) = state.rate.lock().await.hit(&key, q.max, window) {
             let mut event = keyden_core::audit::AuditEvent::new("rate_limit.exceeded");
@@ -302,7 +305,7 @@ pub async fn proxy(
             event.matched_rule = decision.matched_rule.clone();
             event.policy_file = decision.policy_file.clone();
             event.extra.insert("action_quota".into(), q.pattern.clone());
-            crate::record_audit(&state, event).await;
+            crate::audit::record_audit(&state, event).await;
             return Err(api_error(
                 &ctx.request_id,
                 StatusCode::TOO_MANY_REQUESTS,
@@ -518,7 +521,7 @@ pub async fn proxy(
     if let Some(ip) = ctx.source_ip {
         event.extra.insert("source_ip".into(), ip.to_string());
     }
-    let sealed = crate::record_audit(&state, event).await;
+    let sealed = crate::audit::record_audit(&state, event).await;
     audit_decision(&state, &ctx, "secret.proxy", &secret_ref, &decision).await;
 
     // ---- Signed action receipt (X-Keyden-Receipt) ----

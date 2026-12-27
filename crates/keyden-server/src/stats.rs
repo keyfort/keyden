@@ -4,7 +4,8 @@
 //! (Milestone 2). Protected by `AdminPermission::AuditRead`. Never exposes
 //! secret material, raw request payloads, or credential templates.
 
-use crate::{ApiError, AppState};
+use crate::error::ApiError;
+use crate::state::AppState;
 use axum::{extract::State, http::HeaderMap, Extension, Json};
 use keyden_core::{approvals::ApprovalStatus, rbac::AdminPermission};
 use keyden_types::RequestContext;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 pub async fn admin_stats(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::CallerAuth>,
+    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::approvals_api::require_admin(

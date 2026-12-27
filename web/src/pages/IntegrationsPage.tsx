@@ -13,6 +13,8 @@ interface IntegrationsPageProps {
   client: KeydenClient;
   rbac: RbacResponse | null;
   initialTab?: IntegrationsTab;
+  /** Open the add dialog on arrival. */
+  initialAdd?: boolean;
   onStatsChanged: () => Promise<void>;
 }
 
@@ -20,6 +22,7 @@ export function IntegrationsPage({
   client,
   rbac,
   initialTab = "apps",
+  initialAdd = false,
   onStatsChanged,
 }: IntegrationsPageProps) {
   const [tab, setTab] = useState<IntegrationsTab>(initialTab);
@@ -27,7 +30,7 @@ export function IntegrationsPage({
   const [webhookCount, setWebhookCount] = useState<number | null>(null);
   const [connectorCount, setConnectorCount] = useState<number | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [addServiceOpen, setAddServiceOpen] = useState(false);
+  const [addServiceOpen, setAddServiceOpen] = useState(initialAdd);
   const [banner, setBanner] = useState<{ tone: "allow" | "deny"; text: string } | null>(null);
 
   const canWriteWebhooks = hasPermission(rbac, "webhooks:write");
@@ -53,9 +56,9 @@ export function IntegrationsPage({
     <>
       <div className="page-header">
         <div>
-          <h1 className="page-title">Integrations</h1>
+          <h1 className="page-title">Services</h1>
           <p className="page-subtitle">
-            Add a service, connect the app, and inspect how Keyden injects the credential.
+            The APIs agents may use, and where Keyden keeps their keys.
           </p>
         </div>
         <div className="page-actions">
@@ -93,7 +96,7 @@ export function IntegrationsPage({
                   disabled={!canWriteWebhooks}
                   onClick={() => setCreateOpen(true)}
                 >
-                  <Plus size={14} /> Register Webhook
+                  <Plus size={14} /> Add webhook
                 </button>
               </span>
             </Tooltip>
@@ -124,7 +127,7 @@ export function IntegrationsPage({
             {webhookCount !== null ? <span className="page-tab-count">{webhookCount}</span> : null}
           </TabsTrigger>
           <TabsTrigger value="connectors">
-            Secret connectors
+            Secret stores
             {connectorCount !== null ? (
               <span className="page-tab-count">{connectorCount}</span>
             ) : null}

@@ -1,13 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
-import { Link2 } from "lucide-react";
-import type { OAuthProviderItem, ServiceItem } from "../../api/client";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { AlertCircle, Globe } from "lucide-react";
+import type {
+  CreateServiceResult,
+  KeydenClient,
+  OAuthProviderItem,
+  ServiceItem,
+} from "../../api/client";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { ModalDialog } from "../../components/ui/dialog";
 import { SearchField } from "../../components/ui/search-field";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
+import { Tabs, TabsList, TabsTrigger } from "../../components/ui/tabs";
 import {
   INTEGRATION_CATALOG,
-  catalogMatchesService,
   defaultSecretRefFor,
   type IntegrationCatalogEntry,
 } from "../../lib/integrationCatalog";
@@ -15,300 +19,312 @@ import {
 interface AddServiceDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  client: KeydenClient;
   services: ServiceItem[];
   providers: OAuthProviderItem[];
   backends: string[];
-  busy: boolean;
-  onAdd: (input: {
-    catalog?: IntegrationCatalogEntry;
-    name: string;
-    secretRef: string;
-    upstream?: string;
-    headerName?: string;
-  }) => Promise<void>;
+  onAdded: (result: CreateServiceResult, oauth: boolean) => void;
 }
 
-function serviceForCatalog(entry: IntegrationCatalogEntry, services: ServiceItem[]): ServiceItem | undefined {
-  return services.find((service) => {
-    if (entry.auth === "oauth") {
-      return (
-        service.credential_type === "oauth" &&
-        catalogMatchesService(entry, service.name, service.oauth_provider)
-      );
-    }
-    return (
-      service.credential_type !== "oauth" &&
-      catalogMatchesService(entry, service.name, service.oauth_provider)
-    );
-  });
-}
+type Choice = IntegrationCatalogEntry | "custom";
+
+const FORM_ID = "add-service-form";
+
+/** Model APIs send every call as a POST, so their starter policy allows it. */
+const MODEL_APPS = ["openai", "anthropic"];
 
 export function AddServiceDialog({
   open,
   onOpenChange,
+  client,
   services,
   providers,
   backends,
-  busy,
-  onAdd,
+  onAdded,
 }: AddServiceDialogProps) {
-  const [tab, setTab] = useState<"app" | "api_key">("app");
+  const [choice, setChoice] = useState<Choice | null>(null);
   const [query, setQuery] = useState("");
-  const [picked, setPicked] = useState<IntegrationCatalogEntry | null>(null);
+  const [method, setMethod] = useState<"key" | "oauth">("key");
+  const [name, setName] = useState("");
+  const [upstream, setUpstream] = useState("");
+  const [header, setHeader] = useState("Authorization");
+  const [allowPrivate, setAllowPrivate] = useState(false);
+  const [key, setKey] = useState("");
   const [secretRef, setSecretRef] = useState("");
-  const [customName, setCustomName] = useState("");
-  const [customUpstream, setCustomUpstream] = useState("");
-  const [customHeader, setCustomHeader] = useState("Authorization");
-  const [customSecret, setCustomSecret] = useState("");
+  const [starterPolicy, setStarterPolicy] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return INTEGRATION_CATALOG.filter((entry) => {
-      if (tab === "app" && entry.auth !== "oauth") return false;
-      if (tab === "api_key" && entry.auth !== "api_key") return false;
-      if (!q) return true;
-      return `${entry.name} ${entry.id} ${entry.summary}`.toLowerCase().includes(q);
-    });
-  }, [query, tab]);
-
-  function reset() {
-    setTab("app");
-    setQuery("");
-    setPicked(null);
-    setSecretRef("");
-    setCustomName("");
-    setCustomUpstream("");
-    setCustomHeader("Authorization");
-    setCustomSecret("");
-  }
-
+  // Clear everything on close, above all the key.
   useEffect(() => {
-    if (!open) reset();
+    if (open) return;
+    setChoice(null);
+    setQuery("");
+    setMethod("key");
+    setName("");
+    setUpstream("");
+    setHeader("Authorization");
+    setAllowPrivate(false);
+    setKey("");
+    setSecretRef("");
+    setStarterPolicy(true);
+    setError(null);
   }, [open]);
 
-  function pick(entry: IntegrationCatalogEntry) {
-    setPicked(entry);
-    setSecretRef(defaultSecretRefFor(entry, backends));
+  const apps = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return INTEGRATION_CATALOG.filter((app) =>
+      `${app.name} ${app.id} ${app.summary}`.toLowerCase().includes(q),
+    );
+  }, [query]);
+
+  const app = choice === "custom" ? null : choice;
+  const oauth = method === "oauth" && app?.auth === "oauth";
+  const provider = providers.find((p) => p.name === app?.id);
+  const hasKeychain = backends.includes("keychain");
+  const serviceName = app?.id ?? name.trim();
+  const defaultRef = defaultSecretRefFor(
+    { id: serviceName || "name", auth: oauth ? "oauth" : "api_key" },
+    backends,
+  );
+  const storedElsewhere = secretRef.trim() !== "";
+
+  function pick(next: Choice) {
+    setChoice(next);
+    setError(null);
   }
 
-  const provider = picked
-    ? providers.find((item) => item.name === picked.id)
-    : undefined;
-  const needsSetup = picked?.auth === "oauth" && provider ? !provider.client_configured : picked?.auth === "oauth";
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await client.createService({
+        ...(app
+          ? { catalog_id: app.id, use_key: !oauth }
+          : {
+              name: name.trim(),
+              upstream: upstream.trim(),
+              header_name: header.trim() || undefined,
+              allow_private_ip: allowPrivate,
+            }),
+        secret_ref: secretRef.trim() || defaultRef,
+        secret_value: oauth ? undefined : key.trim() || undefined,
+        starter_policy: starterPolicy,
+      });
+      onAdded(result, oauth);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : "Could not add the service";
+      setError(
+        text.includes("blocked by egress policy")
+          ? "That address is on a private network or this computer. If that is what you want, allow it under More options."
+          : text,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // The key may already be in the backend, but only if the person says where.
+  const ready =
+    (app !== null || (name.trim() !== "" && upstream.trim() !== "")) &&
+    (oauth || key.trim() !== "" || storedElsewhere);
 
   return (
     <ModalDialog
       open={open}
-      onOpenChange={(next) => {
-        if (!next) reset();
-        onOpenChange(next);
-      }}
-      title="Add service"
-      description="Pick a connected app or add an API key. Keyden stores the credential in your secret backend."
+      onOpenChange={onOpenChange}
+      title={choice ? (app ? `Add ${app.name}` : "Add another API") : "Add a service"}
+      description={choice ? undefined : "Choose the API your agents need."}
       wide
       footer={
-        picked || tab === "api_key" ? (
+        choice ? (
           <>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                if (picked) {
-                  setPicked(null);
-                  return;
-                }
-                onOpenChange(false);
-              }}
-            >
-              {picked ? "Back" : "Cancel"}
+            <button type="button" className="btn btn-sm" onClick={() => setChoice(null)}>
+              Back
             </button>
             <button
-              type="button"
+              type="submit"
+              form={FORM_ID}
               className="btn btn-primary btn-sm"
-              disabled={
-                busy ||
-                (picked
-                  ? !secretRef.trim()
-                  : !customName.trim() || !customUpstream.trim() || !customSecret.trim())
-              }
-              onClick={() => {
-                if (picked) {
-                  void onAdd({
-                    catalog: picked,
-                    name: picked.id,
-                    secretRef: secretRef.trim(),
-                  });
-                  return;
-                }
-                void onAdd({
-                  name: customName.trim(),
-                  secretRef: customSecret.trim(),
-                  upstream: customUpstream.trim(),
-                  headerName: customHeader.trim() || "Authorization",
-                });
-              }}
+              disabled={busy || !ready}
             >
-              <Link2 size={13} />
-              {busy ? "Adding…" : picked?.auth === "oauth" ? "Add and connect" : "Add service"}
+              {busy ? "Adding…" : oauth ? "Add and connect" : "Add service"}
             </button>
           </>
-        ) : (
-          <button type="button" className="btn btn-sm" onClick={() => onOpenChange(false)}>
-            Cancel
-          </button>
-        )
+        ) : undefined
       }
     >
-      {!picked ? (
-        <Tabs value={tab} onValueChange={(value) => setTab(value as "app" | "api_key")}>
-          <TabsList variant="segmented" aria-label="Service type">
-            <TabsTrigger variant="segmented" value="app">
-              Connected app
-            </TabsTrigger>
-            <TabsTrigger variant="segmented" value="api_key">
-              API key
-            </TabsTrigger>
-          </TabsList>
-          <TabsContent value="app">
-            <div className="stack-md" style={{ marginTop: 14 }}>
-              <SearchField
-                value={query}
-                onChange={setQuery}
-                label="Search apps"
-                placeholder="Search apps"
-              />
-              <div className="app-picker-grid">
-                {visible.map((entry) => {
-                  const added = Boolean(serviceForCatalog(entry, services));
-                  const configured = providers.find((item) => item.name === entry.id);
-                  return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      className="app-picker-card"
-                      disabled={added}
-                      onClick={() => pick(entry)}
-                    >
-                      <span className="app-icon">
-                        <ProviderIcon id={entry.id} name={entry.name} />
-                      </span>
-                      <span className="app-card-title">{entry.name}</span>
-                      <span className="app-card-meta">
-                        {added
-                          ? "Added"
-                          : configured && !configured.client_configured
-                            ? "Needs setup"
-                            : entry.summary}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </TabsContent>
-          <TabsContent value="api_key">
-            <div className="stack-md" style={{ marginTop: 14 }}>
-              <SearchField
-                value={query}
-                onChange={setQuery}
-                label="Search apps"
-                placeholder="Search apps"
-              />
-              <div className="app-picker-grid">
-                {visible.map((entry) => {
-                  const added = Boolean(serviceForCatalog(entry, services));
-                  return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      className="app-picker-card"
-                      disabled={added}
-                      onClick={() => pick(entry)}
-                    >
-                      <span className="app-icon">
-                        <ProviderIcon id={entry.id} name={entry.name} />
-                      </span>
-                      <span className="app-card-title">{entry.name}</span>
-                      <span className="app-card-meta">{added ? "Added" : entry.summary}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="stack-md">
-                <div className="field">
-                  <label htmlFor="custom-service-name">Custom service name</label>
-                  <input
-                    id="custom-service-name"
-                    className="input mono"
-                    value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
-                    placeholder="internal-api"
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="custom-service-upstream">Upstream URL</label>
-                  <input
-                    id="custom-service-upstream"
-                    className="input mono"
-                    value={customUpstream}
-                    onChange={(e) => setCustomUpstream(e.target.value)}
-                    placeholder="https://api.example.com"
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="custom-service-header">Header name</label>
-                  <input
-                    id="custom-service-header"
-                    className="input mono"
-                    value={customHeader}
-                    onChange={(e) => setCustomHeader(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="custom-service-secret">Secret ref</label>
-                  <input
-                    id="custom-service-secret"
-                    className="input mono"
-                    value={customSecret}
-                    onChange={(e) => setCustomSecret(e.target.value)}
-                    placeholder="vault/secret/data/internal-api"
-                  />
-                </div>
-              </div>
-            </div>
-          </TabsContent>
-        </Tabs>
-      ) : (
+      {!choice ? (
         <div className="stack-md">
-          <div className="app-card-head">
-            <span className="app-icon">
-              <ProviderIcon id={picked.id} name={picked.name} />
-            </span>
-            <div>
-              <h3 className="app-card-title">{picked.name}</h3>
-              <p className="app-card-meta">{picked.summary}</p>
-            </div>
-          </div>
-          {needsSetup ? (
-            <p className="app-card-summary">
-              This OAuth app needs setup. Register the callback URL with the provider, set{" "}
-              <span className="mono">{picked.clientIdEnv}</span> and{" "}
-              <span className="mono">{picked.clientSecretEnv}</span>, then connect.
-            </p>
-          ) : null}
-          <div className="field">
-            <label htmlFor="add-service-secret">Secret ref</label>
-            <input
-              id="add-service-secret"
-              className="input mono"
-              value={secretRef}
-              onChange={(e) => setSecretRef(e.target.value)}
-            />
-            <p className="card-desc">
-              The key or OAuth token set stays in this backend path. Agents never receive it.
-            </p>
+          <SearchField value={query} onChange={setQuery} label="Search APIs" placeholder="Search" />
+          <div className="app-picker-grid">
+            {apps.map((entry) => {
+              const added = services.some((s) => s.name === entry.id);
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className="app-picker-card"
+                  disabled={added}
+                  onClick={() => pick(entry)}
+                >
+                  <span className="app-icon">
+                    <ProviderIcon id={entry.id} name={entry.name} />
+                  </span>
+                  <span className="app-card-title">{entry.name}</span>
+                  <span className="app-card-meta">{added ? "Already added" : entry.summary}</span>
+                </button>
+              );
+            })}
+            <button type="button" className="app-picker-card" onClick={() => pick("custom")}>
+              <span className="app-icon">
+                <Globe size={20} aria-hidden="true" />
+              </span>
+              <span className="app-card-title">Another API</span>
+              <span className="app-card-meta">Any HTTP API that takes a key</span>
+            </button>
           </div>
         </div>
+      ) : (
+        <form id={FORM_ID} className="stack-md" onSubmit={(e) => void submit(e)}>
+          {error && (
+            <div className="banner banner-deny" role="alert">
+              <AlertCircle size={15} />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {app?.auth === "oauth" && (
+            <Tabs value={method} onValueChange={(v) => setMethod(v as "key" | "oauth")}>
+              <TabsList variant="segmented" aria-label="How to connect">
+                <TabsTrigger variant="segmented" value="key">
+                  Paste a token
+                </TabsTrigger>
+                <TabsTrigger variant="segmented" value="oauth">
+                  Sign in with OAuth
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          )}
+
+          {!app && (
+            <>
+              <div className="form-grid-2">
+                <div className="field">
+                  <label htmlFor="service-name">Name</label>
+                  <input
+                    id="service-name"
+                    className="input mono"
+                    autoFocus
+                    placeholder="billing"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="service-header">Header that carries the key</label>
+                  <input
+                    id="service-header"
+                    className="input mono"
+                    value={header}
+                    onChange={(e) => setHeader(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <label htmlFor="service-upstream">Address</label>
+                <input
+                  id="service-upstream"
+                  className="input mono"
+                  type="url"
+                  placeholder="https://billing.example.com"
+                  value={upstream}
+                  onChange={(e) => setUpstream(e.target.value)}
+                />
+              </div>
+            </>
+          )}
+
+          {oauth ? (
+            <p className="card-desc">
+              {provider?.client_configured
+                ? "The provider's sign-in opens after you add it."
+                : "Register an OAuth app with the provider first. Then set "}
+              {!provider?.client_configured && (
+                <>
+                  <span className="mono">{app?.clientIdEnv}</span> and{" "}
+                  <span className="mono">{app?.clientSecretEnv}</span> where the broker runs, and
+                  restart it.
+                </>
+              )}
+            </p>
+          ) : (
+            <div className="field">
+              <label htmlFor="service-key">Key</label>
+              <input
+                id="service-key"
+                type="password"
+                className="input mono"
+                autoComplete="off"
+                autoFocus={app !== null}
+                value={key}
+                onChange={(e) => setKey(e.target.value)}
+              />
+              <p className="card-desc">
+                {storedElsewhere
+                  ? `Leave empty if it is already stored at ${secretRef.trim()}.`
+                  : hasKeychain
+                    ? "Stored in this computer's keychain. Agents never see it, and it is not shown again."
+                    : `Stored at ${defaultRef}. Agents never see it, and it is not shown again.`}
+              </p>
+            </div>
+          )}
+
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={starterPolicy}
+              onChange={(e) => setStarterPolicy(e.target.checked)}
+            />
+            <span>
+              <strong>Use the starter policy.</strong>{" "}
+              {app && MODEL_APPS.includes(app.id)
+                ? "Agents may call the model. Deletes are refused."
+                : "Agents may read. Each write waits for your approval. Deletes are refused."}{" "}
+              Without a policy, agents stay blocked.
+            </span>
+          </label>
+
+          <details className="more">
+            <summary>More options</summary>
+            <div className="stack-md">
+              <div className="field">
+                <label htmlFor="service-ref">Where the key is stored</label>
+                <input
+                  id="service-ref"
+                  className="input mono"
+                  placeholder={defaultRef}
+                  value={secretRef}
+                  onChange={(e) => setSecretRef(e.target.value)}
+                />
+                <p className="card-desc">
+                  Available here: <span className="mono">{backends.join(", ")}</span>
+                </p>
+              </div>
+              {!app && (
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={allowPrivate}
+                    onChange={(e) => setAllowPrivate(e.target.checked)}
+                  />
+                  <span>This API is on a private network or this computer</span>
+                </label>
+              )}
+            </div>
+          </details>
+        </form>
       )}
     </ModalDialog>
   );

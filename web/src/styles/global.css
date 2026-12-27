@@ -2216,6 +2216,7 @@ pre.code-block {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   background: var(--bg-surface);
+  text-align: left;
   cursor: pointer;
 }
 
@@ -2233,5 +2234,143 @@ pre.code-block {
   .app-grid {
     grid-template-columns: 1fr;
     padding: 16px;
+  }
+}
+
+/* ---------- First run, sign-in command, policy editor ---------- */
+.first-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  counter-reset: step;
+}
+.first-steps li {
+  counter-increment: step;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-top: 1px solid var(--border-hairline);
+}
+.first-steps li > div {
+  flex: 1;
+  min-width: 0;
+}
+.first-steps li::before {
+  content: counter(step);
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-hairline);
+  border-radius: 50%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.first-steps p {
+  margin: 2px 0 0;
+}
+.signin-command {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+pre.code-block-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.check-row input {
+  margin-top: 2px;
+}
+.policy-editor {
+  min-height: 52vh;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+details.more > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--ink-secondary, var(--ink-muted));
+}
+details.more[open] > summary {
+  margin-bottom: 12px;
+}
+@media (max-width: 640px) {
+  .first-steps li {
+    flex-wrap: wrap;
+  }
+}
+
+/* Narrow windows: navigation becomes a scrollable strip along the top. */
+@media (max-width: 760px) {
+  .shell {
+    flex-direction: column;
+  }
+  .sidebar {
+    width: 100%;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+    z-index: 20;
+  }
+  .sidebar-brand {
+    width: auto;
+    flex: none;
+    border-bottom: none;
+    padding-right: 4px;
+  }
+  .sidebar-brand .brand-lockup > :not(:first-child),
+  .sidebar-footer,
+  .nav-group-label,
+  .topbar {
+    display: none;
+  }
+  .sidebar-nav {
+    flex-direction: row;
+    gap: 2px;
+    padding: 8px;
+    overflow-x: auto;
+  }
+  .nav-group {
+    flex-direction: row;
+  }
+  .nav-item {
+    width: auto;
+    white-space: nowrap;
+  }
+  .nav-item.active::before {
+    display: none;
+  }
+  .content {
+    padding: 20px 16px 48px;
+  }
+  .form-grid-2,
+  .split-2 {
+    grid-template-columns: 1fr;
+  }
+  .drawer-panel {
+    width: 100%;
+    max-width: 100%;
   }
 }
