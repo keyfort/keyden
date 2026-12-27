@@ -24,11 +24,14 @@ cat <<RUBY
 class Keyden < Formula
   desc "Let AI agents use production APIs without giving them the keys"
   homepage "https://keyden.io"
+  # Homebrew would read it from the file name, and find the 64 in aarch64.
+  version "$VERSION"
   license "Apache-2.0"
 
   on_macos do
-    depends_on arch: :arm64
 $mac
+
+    depends_on arch: :arm64
   end
 
   on_linux do
