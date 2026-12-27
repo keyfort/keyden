@@ -5,7 +5,7 @@ description: "Zero-rewrite /p/{service}/* aliases, HTTP capability attenuation, 
 icon: "file-text"
 ---
 
-- **Status**: Implemented
+- **Status**: Implemented. The request hash and the receipt claims are replaced by [RFC-0006](0006-approvals-and-receipts.md)
 - **Author**: Keyden Engineering
 - **Date**: 2026-12-21
 

@@ -20,6 +20,7 @@ interface ParsedDsl {
   principal_id?: string;
   session_id?: string;
   decision?: string;
+  outcome?: string;
   since?: string;
 }
 
@@ -38,6 +39,7 @@ function parseSearchDsl(raw: string): ParsedDsl {
     else if (key === "principal" || key === "principal_id" || key === "p") out.principal_id = val;
     else if (key === "session" || key === "session_id") out.session_id = val;
     else if (key === "decision" || key === "d") out.decision = val;
+    else if (key === "outcome" || key === "o") out.outcome = val;
     else if (key === "since" || key === "s") out.since = val;
   }
   return out;
@@ -48,6 +50,7 @@ const DSL_PRESETS: { label: string; query: string }[] = [
   { label: "decision:allow", query: "decision:allow" },
   { label: "decision:deny", query: "decision:deny" },
   { label: "decision:approval", query: "decision:approval" },
+  { label: "Unknown outcome", query: "outcome:unknown" },
   { label: "event:secret.proxy", query: "event:secret.proxy" },
   { label: "event:mcp.schema_drift", query: "event:mcp.schema_drift" },
   { label: "since:1h", query: "since:1h" },
@@ -146,7 +149,7 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
       content = events.map((ev) => JSON.stringify(ev)).join("\n") + "\n";
     } else {
       mime = "text/csv;charset=utf-8";
-      const header = ["ts", "event", "decision", "principal_id", "secret_ref", "matched_rule", "request_id", "prev_hash", "hash"];
+      const header = ["ts", "event", "decision", "outcome", "principal_id", "secret_ref", "matched_rule", "request_id", "prev_hash", "hash"];
       const esc = (v: unknown) => {
         const s = v == null ? "" : String(v);
         return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -156,6 +159,7 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
           ev.ts,
           ev.event,
           ev.decision ?? ev.extra?.decision ?? "",
+          ev.extra?.outcome ?? "",
           ev.principal_id ?? "",
           ev.secret_ref ?? ev.extra?.secret_ref ?? "",
           ev.matched_rule ?? "",
@@ -261,7 +265,7 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
                 <Search size={14} color="var(--ink-muted)" />
                 <input
                   className="dsl-input"
-                  placeholder="Filter with event: principal: decision: since: (e.g. decision:deny since:1h)"
+                  placeholder="Filter with event: principal: decision: outcome: since: (e.g. decision:deny since:1h)"
                   value={dsl}
                   onChange={(e) => setDsl(e.target.value)}
                 />
@@ -338,11 +342,9 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
                         const effectiveDecision = ev.decision ?? ev.extra?.decision ?? null;
                         const effectiveTarget = ev.extra?.mcp_target
                           ? `${ev.extra.mcp_method ?? "MCP"} ${ev.extra.mcp_target}`
-                          : ev.secret_ref ??
-                            ev.extra?.secret_ref ??
-                            (ev.extra?.method && ev.extra?.path
-                              ? `${ev.extra.method} ${ev.extra.path}`
-                              : ev.extra?.service ?? "—");
+                          : ev.extra?.method && ev.extra?.path
+                            ? `${ev.extra.method} ${ev.extra.service ?? ""}${ev.extra.path}`
+                            : ev.secret_ref ?? ev.extra?.secret_ref ?? ev.extra?.service ?? "—";
                         return (
                             <tr
                             key={ev.hash ?? `${ev.ts}-${idx}`}
@@ -363,11 +365,16 @@ export function AuditPage({ client, initialDsl = "" }: AuditPageProps) {
                             </td>
                             <td className="mono text-primary">{ev.event}</td>
                             <td>
-                              {effectiveDecision ? (
-                                <Badge tone={decisionTone(effectiveDecision)}>{effectiveDecision}</Badge>
-                              ) : (
-                                "—"
-                              )}
+                              <span className="row-gap">
+                                {effectiveDecision ? (
+                                  <Badge tone={decisionTone(effectiveDecision)}>{effectiveDecision}</Badge>
+                                ) : (
+                                  "—"
+                                )}
+                                {ev.extra?.outcome === "unknown" && (
+                                  <Badge tone="warn">outcome unknown</Badge>
+                                )}
+                              </span>
                             </td>
                             <td className="mono truncate" style={{ maxWidth: 220 }}>
                               {ev.principal_id ?? "—"}

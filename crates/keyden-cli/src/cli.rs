@@ -515,6 +515,16 @@ pub(crate) enum ReceiptCmd {
         /// audit.event_hash against the hash-chained log
         #[arg(long)]
         audit_log: Option<String>,
+        /// Compare with this request body: text, `@path/to/file`, or `-` for
+        /// stdin
+        #[arg(long)]
+        body: Option<String>,
+        /// Compare with this query string. Use "" for a request without one
+        #[arg(long)]
+        query: Option<String>,
+        /// Compare with this header, as `Name: value`. Can be repeated
+        #[arg(long = "header", value_name = "NAME: VALUE")]
+        headers: Vec<String>,
     },
 }
 
@@ -601,6 +611,10 @@ pub(crate) enum AuditCmd {
         /// Decision filter: allow|deny|require_approval
         #[arg(long)]
         decision: Option<String>,
+        /// How a call ended: answered, not_sent, or unknown. `open` lists
+        /// calls that have not ended yet
+        #[arg(long, value_parser = ["answered", "not_sent", "unknown", "open"])]
+        outcome: Option<String>,
         /// Secret ref substring filter
         #[arg(long)]
         secret: Option<String>,

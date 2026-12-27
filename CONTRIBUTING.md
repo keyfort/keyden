@@ -29,7 +29,7 @@ system asks again before it can read a stored key.
 | Path | What it is |
 | --- | --- |
 | `crates/keyden-cli` | The `keyden` command: one file per command group in `src/commands` |
-| `crates/keyden-server` | The broker. `router.rs` lists every endpoint, `authn.rs` decides who is calling, `authz.rs` who may administer (take `Admin<perm::…>` as an argument), `admin/` holds the operator endpoints, and `services/` is the path an agent's call takes: `gateway` and `mcp` authorize it, `credential` attaches the key, `forward` picks the headers, `scrub` cleans the reply, `receipts` records it |
+| `crates/keyden-server` | The broker. `router.rs` lists every endpoint, `authn.rs` decides who is calling, `authz.rs` who may administer (take `Admin<perm::…>` as an argument), `admin/` holds the operator endpoints, and `services/` is the path an agent's call takes: `gateway` and `mcp` authorize it, `credential` attaches the key, `forward` picks the headers, `scrub` cleans the reply, `receipts` records it before and after |
 | `crates/keyden-core` | Policy, approvals, tokens, audit chain, and the `~/.keyden` layout. No network code |
 | `crates/keyden-connectors` | Secret backends |
 | `crates/keyden-types` | Shared types. `SecretValue` cannot be printed or serialized |

@@ -649,6 +649,7 @@ export class KeydenClient {
     principal_id?: string;
     session_id?: string;
     decision?: string;
+    outcome?: string;
     since?: string;
     limit?: number;
     starting_after?: string;
@@ -658,6 +659,7 @@ export class KeydenClient {
     if (params.principal_id) sp.set("principal_id", params.principal_id);
     if (params.session_id) sp.set("session_id", params.session_id);
     if (params.decision) sp.set("decision", params.decision);
+    if (params.outcome) sp.set("outcome", params.outcome);
     if (params.since) sp.set("since", params.since);
     if (params.limit) sp.set("limit", String(params.limit));
     if (params.starting_after) sp.set("starting_after", params.starting_after);

@@ -1,80 +1,235 @@
-//! Audit events and signed receipts for calls to services.
+//! Audit entries and signed receipts for calls to services.
+//!
+//! A call is written down twice: `secret.proxy.started` before it is sent,
+//! and `secret.proxy` when it ends. If the second is missing, nobody knows
+//! what the API did. The broker then says so, at the latest when it starts
+//! again.
 
 use crate::access::audit_decision;
-use crate::error::{forbidden, rate_limited, ApiError};
+use crate::error::{audit_unavailable, forbidden, rate_limited, ApiError};
+use crate::receipt::{Receipt, Upstream};
 use crate::services::call::{Action, Call, Permit};
-use crate::services::gateway::UpstreamExchange;
-use keyden_core::{audit::AuditEvent, policy};
+use crate::services::gateway::{send, SendError, UpstreamExchange};
+use crate::state::AppState;
+use keyden_core::audit::{AuditEvent, CALL_STARTED, OUTCOME};
+use keyden_core::policy;
 use serde_json::json;
+use std::sync::Arc;
 
-/// Record a call that was sent, and sign a receipt for it.
-pub(crate) async fn record_call(
-    call: Call<'_>,
-    action: &Action,
-    permit: &Permit,
-    exchange: &UpstreamExchange,
-    extra: &[(&str, String)],
-) -> Option<String> {
-    let Call { ctx, service, .. } = call;
-    let status = exchange.status.as_u16();
-    let grant = call
-        .grant
-        .filter(|_| permit.grant_used)
-        .map(|g| g.kind.as_str());
+/// What became of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The API answered with this status.
+    Answered(u16),
+    /// It was not sent, or no connection was made.
+    NotSent,
+    /// It may have been sent. No answer was seen.
+    Unknown,
+}
 
-    let mut event = AuditEvent::by(ctx, "secret.proxy");
-    event.secret_ref = Some(service.secret_ref.as_full_with_version());
-    event.delivery_mode = Some("proxy".into());
-    event.upstream = Some(format!(
-        "{}://{}:{}",
-        service.scheme, service.host, service.port
-    ));
-    event.decision = Some(permit.label().into());
-    event.matched_rule = permit.decision.matched_rule.clone();
-    event.policy_file = permit.decision.policy_file.clone();
-    event.approval_id = permit.approval.as_ref().map(|a| a.approval_id.clone());
-    let mut fields = vec![
-        ("service", call.service_name.to_string()),
-        ("method", action.method.clone()),
-        ("path", action.path.clone()),
-        ("request_hash", action.request_hash.clone()),
-        ("status", status.to_string()),
-        ("latency_ms", exchange.elapsed_ms.to_string()),
-    ];
-    fields.extend(extra.iter().cloned());
-    if let Some(kind) = grant {
-        fields.push(("grant", "true".into()));
-        fields.push(("grant_kind", kind.into()));
+impl Outcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered(_) => "answered",
+            Self::NotSent => "not_sent",
+            Self::Unknown => "unknown",
+        }
     }
-    if let Some(ip) = ctx.source_ip {
-        fields.push(("source_ip", ip.to_string()));
-    }
-    event
-        .extra
-        .extend(fields.into_iter().map(|(k, v)| (k.to_string(), v)));
-    let sealed = crate::audit::record_audit(call.state, event).await;
 
-    issue(
-        call,
-        action,
-        &permit.decision,
-        permit.label(),
-        sealed.as_ref(),
-        Sent {
-            status,
-            latency_ms: exchange.elapsed_ms,
-            approvals: permit
+    pub(crate) fn status(self) -> Option<u16> {
+        match self {
+            Self::Answered(status) => Some(status),
+            Self::NotSent | Self::Unknown => None,
+        }
+    }
+}
+
+/// A call that is in the audit log and about to be sent, or already sent.
+///
+/// Dropping it before it has ended, which happens when the caller
+/// disconnects, records the outcome as unknown.
+pub(crate) struct InFlight {
+    state: Arc<AppState>,
+    permit: Permit,
+    grant_kind: Option<&'static str>,
+    /// The entry to write when the call ends.
+    event: AuditEvent,
+    started_hash: String,
+    ended: bool,
+}
+
+impl InFlight {
+    async fn begin(call: Call<'_>, action: &Action, permit: Permit) -> Result<Self, ApiError> {
+        let Call { ctx, service, .. } = call;
+        let grant_kind = call
+            .grant
+            .filter(|_| permit.grant_used)
+            .map(|g| g.kind.as_str());
+
+        let mut event = AuditEvent::by(ctx, CALL_STARTED);
+        event.secret_ref = Some(service.secret_ref.as_full_with_version());
+        event.delivery_mode = Some("proxy".into());
+        event.upstream = Some(format!(
+            "{}://{}:{}",
+            service.scheme, service.host, service.port
+        ));
+        event.decision = Some(permit.label().into());
+        event.matched_rule = permit.decision.matched_rule.clone();
+        event.policy_file = permit.decision.policy_file.clone();
+        event.approval_id = permit.approval.as_ref().map(|a| a.approval_id.clone());
+        event
+            .set("service", call.service_name)
+            .set("method", &action.method)
+            .set("path", &action.path)
+            .set("request_hash", &action.request_hash);
+        if let Some(kind) = grant_kind {
+            event.set("grant", "true").set("grant_kind", kind);
+        }
+        if let Some(ip) = ctx.source_ip {
+            event.set("source_ip", ip.to_string());
+        }
+
+        // No record, no call.
+        let started_hash = crate::audit::record_audit(call.state, event.clone())
+            .await
+            .and_then(|sealed| sealed.hash)
+            .ok_or_else(|| audit_unavailable(&ctx.request_id))?;
+        Ok(Self {
+            state: Arc::clone(call.state),
+            permit,
+            grant_kind,
+            event: event.ended(&started_hash),
+            started_hash,
+            ended: false,
+        })
+    }
+
+    /// Record how the call ended and sign a receipt for it.
+    async fn end(
+        mut self,
+        call: Call<'_>,
+        action: &Action,
+        outcome: Outcome,
+        latency_ms: u64,
+        extra: &[(&str, String)],
+    ) -> Option<String> {
+        let mut event = self.event.clone();
+        event.ts = keyden_core::audit::rfc3339_now();
+        event
+            .set(OUTCOME, outcome.as_str())
+            .set("latency_ms", latency_ms.to_string());
+        if let Some(status) = outcome.status() {
+            event.set("status", status.to_string());
+        }
+        for (name, value) in extra {
+            event.set(name, value);
+        }
+        let sealed = crate::audit::record_audit(call.state, event).await;
+        self.ended = true;
+
+        let receipt = Receipt {
+            decision: &self.permit.decision,
+            label: self.permit.label(),
+            approvals: self
+                .permit
                 .approval
                 .iter()
                 .map(|a| a.receipt_entry.clone())
                 .collect(),
-            grant_kind: grant,
-        },
-    )
+            grant_kind: self.grant_kind,
+            started_hash: Some(&self.started_hash),
+            event_hash: sealed.as_ref().and_then(|e| e.hash.as_deref()),
+            upstream: Upstream {
+                outcome: outcome.as_str(),
+                status: outcome.status(),
+                latency_ms,
+            },
+        };
+        crate::receipt::issue(call, action, receipt).await
+    }
+
+    /// Record that the API answered.
+    pub(crate) async fn answered(
+        self,
+        call: Call<'_>,
+        action: &Action,
+        exchange: &UpstreamExchange,
+        extra: &[(&str, String)],
+    ) -> Option<String> {
+        let outcome = Outcome::Answered(exchange.status.as_u16());
+        self.end(call, action, outcome, exchange.elapsed_ms, extra)
+            .await
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        // Without a runtime the broker is stopping, and the next start
+        // records it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let event = self
+            .event
+            .clone()
+            .unknown("the caller disconnected before the API answered");
+        runtime.spawn(async move {
+            crate::audit::record_audit(&state, event).await;
+        });
+    }
+}
+
+/// Record a call, send it, and hand back the answer with the record, which
+/// the caller has to finish. A call that fails is finished here.
+pub(crate) async fn perform(
+    call: Call<'_>,
+    action: &Action,
+    permit: Permit,
+) -> Result<(UpstreamExchange, InFlight), ApiError> {
+    let record = InFlight::begin(call, action, permit).await?;
+    let started = std::time::Instant::now();
+    match send(call, &record).await {
+        Ok(exchange) => Ok((exchange, record)),
+        Err(SendError { error, outcome }) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let receipt = record.end(call, action, outcome, latency_ms, &[]).await;
+            Err(error
+                .with_detail("outcome", json!(outcome.as_str()))
+                .with_detail("receipt", json!(receipt)))
+        }
+    }
+}
+
+/// Finish the calls that an earlier run of the broker left open. Runs before
+/// the broker takes requests.
+pub(crate) async fn close_interrupted(state: &AppState) -> anyhow::Result<()> {
+    let open = keyden_core::audit_log::open_calls(&state.config.audit_log)?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        count = open.len(),
+        "calls were still open when the broker stopped; their outcome is unknown \
+         (keyden audit query --outcome unknown)"
+    );
+    for started in open {
+        let hash = started.hash.clone().unwrap_or_default();
+        let event = started
+            .ended(&hash)
+            .unknown("the broker stopped before the API answered");
+        if crate::audit::record_audit(state, event).await.is_none() {
+            anyhow::bail!("the audit log cannot be written");
+        }
+    }
+    Ok(())
 }
 
 /// Record a refused call. The receipt is evidence that it was blocked and
-/// never sent, so its upstream status is 0.
+/// never sent.
 pub(crate) async fn refuse(
     call: Call<'_>,
     action: &Action,
@@ -89,14 +244,7 @@ pub(crate) async fn refuse(
         decision,
     )
     .await;
-    let receipt = issue(
-        call,
-        action,
-        decision,
-        label,
-        sealed.as_ref(),
-        Sent::default(),
-    );
+    let receipt = refusal(call, action, decision, label, sealed.as_ref()).await;
     forbidden(&call.ctx.request_id, decision.reason.clone())
         .with_details(json!({ "receipt": receipt }))
 }
@@ -116,14 +264,7 @@ pub(crate) async fn quota_exceeded(
     event.policy_file = decision.policy_file.clone();
     event.set("action_quota", quota.pattern.clone());
     let sealed = crate::audit::record_audit(call.state, event).await;
-    let receipt = issue(
-        call,
-        action,
-        decision,
-        "quota_exceeded",
-        sealed.as_ref(),
-        Sent::default(),
-    );
+    let receipt = refusal(call, action, decision, "quota_exceeded", sealed.as_ref()).await;
     rate_limited(
         &ctx.request_id,
         format!(
@@ -135,46 +276,25 @@ pub(crate) async fn quota_exceeded(
     .with_details(json!({ "receipt": receipt }))
 }
 
-/// Receipt fields that only a call that was sent has.
-#[derive(Default)]
-struct Sent {
-    status: u16,
-    latency_ms: u64,
-    approvals: Vec<serde_json::Value>,
-    grant_kind: Option<&'static str>,
-}
-
-fn issue(
+async fn refusal(
     call: Call<'_>,
     action: &Action,
     decision: &policy::Decision,
     label: &str,
     sealed: Option<&AuditEvent>,
-    sent: Sent,
 ) -> Option<String> {
-    let service = call.service;
-    crate::receipt::issue(
-        call.state,
-        crate::receipt::ReceiptInput {
-            service: Some(call.service_name),
-            secret_ref: &service.secret_ref.as_full(),
-            method: &action.method,
-            upstream: &format!(
-                "{}://{}:{}{}",
-                service.scheme, service.host, service.port, action.path
-            ),
-            query_sha256: call.query.map(|q| crate::receipt::sha256_hex(q.as_bytes())),
-            request_hash: action.request_hash.clone(),
-            body_sha256: action.body_sha256.clone(),
-            principal: &call.ctx.principal,
-            decision: label,
-            matched_rule: decision.matched_rule.as_deref(),
-            policy_file: decision.policy_file.as_deref(),
-            approvals: sent.approvals,
-            grant_kind: sent.grant_kind,
-            audit_hash: sealed.and_then(|e| e.hash.clone()).unwrap_or_default(),
-            upstream_status: sent.status,
-            latency_ms: sent.latency_ms,
+    let receipt = Receipt {
+        decision,
+        label,
+        approvals: Vec::new(),
+        grant_kind: None,
+        started_hash: None,
+        event_hash: sealed.and_then(|e| e.hash.as_deref()),
+        upstream: Upstream {
+            outcome: Outcome::NotSent.as_str(),
+            status: None,
+            latency_ms: 0,
         },
-    )
+    };
+    crate::receipt::issue(call, action, receipt).await
 }

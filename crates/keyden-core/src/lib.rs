@@ -13,6 +13,7 @@ pub mod payload;
 pub mod policy;
 pub mod predicate;
 pub mod rbac;
+pub mod receipt;
 pub mod session;
 pub mod starter_policy;
 pub mod token;

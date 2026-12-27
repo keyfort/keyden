@@ -434,6 +434,7 @@ pub const RECEIPT_TYP: &str = "keyden-receipt";
 /// Enforces:
 /// - `alg == EdDSA`, `typ == "keyden-receipt"`, known `kid` in JWKS
 /// - `iss == "keyden"`, `aud == "keyden-receipt"`
+/// - the right format, and a `request_hash` that fits the request described
 /// - cryptographic signature validity (receipts are historical proofs
 ///   of past actions, so `exp` is not required).
 pub fn verify_receipt_with_jwks(jws: &str, jwks: &Value) -> Result<Value, TokenError> {
@@ -477,6 +478,7 @@ pub fn verify_receipt_with_jwks(jws: &str, jwks: &Value) -> Result<Value, TokenE
 
     let data = jsonwebtoken::decode::<Value>(jws, &key, &validation)
         .map_err(|e| TokenError::Invalid(format!("receipt verification failed: {e}")))?;
+    crate::receipt::check_claims(&data.claims).map_err(TokenError::Invalid)?;
     Ok(data.claims)
 }
 
@@ -617,18 +619,21 @@ mod tests {
     #[test]
     fn receipt_verifies_offline_and_cannot_act_as_bearer_token() {
         let issuer = TokenIssuer::from_env().unwrap();
+        let facts = crate::receipt::RequestFacts::default();
+        let mut request = json!(facts);
+        request["request_hash"] = json!(facts.hash());
         let payload = json!({
             "iss": ISSUER,
             "aud": RECEIPT_AUDIENCE,
             "iat": 1_700_000_000u64,
             "jti": "rcpt_1",
             "receipt": "keyden-action-v1",
-            "request": { "method": "POST", "request_hash": "abc" }
+            "request": request,
         });
         let jws = issuer.sign_receipt(&payload).unwrap();
         let claims = verify_receipt_with_jwks(&jws, &issuer.jwks()).unwrap();
         assert_eq!(claims["jti"], "rcpt_1");
-        assert_eq!(claims["request"]["request_hash"], "abc");
+        assert_eq!(claims["request"]["request_hash"], facts.hash());
 
         // Security invariant: a receipt JWS must NEVER verify as a bearer token.
         assert!(issuer.verify_scoped(&jws).is_err());

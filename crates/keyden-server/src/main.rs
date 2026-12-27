@@ -158,9 +158,12 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(state);
     rotator::spawn(state.clone(), rotation_jobs, rotation_locks);
 
-    let app = build_router(state);
-
     let listener = TcpListener::bind(config.bind).await?;
+    // After taking the port, so that no other broker is still at work on
+    // these calls.
+    services::close_interrupted(&state).await?;
+
+    let app = build_router(state);
     tracing::info!("keyden-server listening on {}", config.bind);
 
     let serve = async {

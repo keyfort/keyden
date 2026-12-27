@@ -28,6 +28,7 @@ rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 ipnet.workspace = true
 async-trait.workspace = true
+serde_json_canonicalizer.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

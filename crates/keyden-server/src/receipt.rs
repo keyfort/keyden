@@ -1,139 +1,100 @@
-//! `X-Keyden-Receipt` — Ed25519-signed action receipts (compact JWS).
+//! `X-Keyden-Receipt`: an Ed25519-signed statement about one call.
 //!
-//! Every authorized action (`/p/{service}/*`)
-//! gets a receipt binding together: the authenticated principal, the
-//! governing policy rule, the exact upstream request (method + URL +
-//! body hash), any approval quorum that authorized it, the audit
-//! chain hash of the access event, and the upstream status. A
-//! compliance auditor verifies the signature offline against
-//! `/.well-known/jwks.json` (`keyden receipt verify`) — proof that
-//! this exact call was authorized, by whom, and that the record was
-//! not edited after the fact.
-//!
-//! Receipts never contain secret material or request/response bodies —
-//! only hashes and metadata.
+//! It says who called, what exactly was sent, which rule and which people
+//! allowed it, what became of it, and where it is in the audit log. It holds
+//! hashes and metadata, never a secret, a body, or a header value.
+//! `keyden_core::receipt` defines the format.
 
+use crate::services::call::{Action, Call};
 use crate::state::AppState;
-use keyden_types::Principal;
+use keyden_core::audit::AuditEvent;
+use keyden_core::policy;
+use keyden_core::receipt::RECEIPT_FORMAT;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-/// Response header carrying the compact-serialized receipt JWS.
+pub use keyden_core::receipt::sha256_hex;
+
+/// Response header carrying the compact JWS.
 pub const RECEIPT_HEADER: &str = "x-keyden-receipt";
 
-/// Receipt schema version — bump when claims change shape.
-const RECEIPT_TYPE: &str = "keyden-action-v1";
-
-/// Everything needed to sign one action receipt. All string fields
-/// are metadata/hashes — NEVER secret material or bodies.
-pub struct ReceiptInput<'a> {
-    /// Service alias for `/p/{service}` calls (`stripe`, `github`, …).
-    pub service: Option<&'a str>,
-    /// `backend/path` secret ref that was used (no version pin).
-    pub secret_ref: &'a str,
-    /// HTTP method actually sent upstream.
-    pub method: &'a str,
-    /// Upstream URL as `scheme://host:port/path` — NO query string and
-    /// NO credential query parameter (both would risk leaking the
-    /// injected secret or caller-supplied secrets).
-    pub upstream: &'a str,
-    /// sha256 hex of the raw query string, when present.
-    pub query_sha256: Option<String>,
-    /// `action_request_hash` over method+host+path+query+body — the
-    /// value `exact_request` approvals are bound to.
-    pub request_hash: String,
-    /// sha256 hex of the request body.
-    pub body_sha256: String,
-    pub principal: &'a Principal,
-    /// `allow` | `grant` | `approval`.
-    pub decision: &'a str,
-    pub matched_rule: Option<&'a str>,
-    pub policy_file: Option<&'a str>,
-    /// Approver identities for live-approval decisions:
-    /// `[{"approval_id","approver_ids":[...],"decisions":[...]}]`.
-    pub approvals: Vec<Value>,
-    /// `approval` | `breakglass` when a grant token was used.
-    pub grant_kind: Option<&'a str>,
-    /// Hash of the sealed audit event for this access — links the
-    /// receipt into the hash-chained audit log.
-    pub audit_hash: String,
-    pub upstream_status: u16,
-    pub latency_ms: u64,
+/// What the broker knows about a call beyond the request itself.
+pub(crate) struct Receipt<'a> {
+    pub(crate) decision: &'a policy::Decision,
+    /// `allow`, `grant`, `approval`, or why it was refused.
+    pub(crate) label: &'a str,
+    /// Who approved it.
+    pub(crate) approvals: Vec<Value>,
+    /// `approval` or `breakglass` when a grant was used.
+    pub(crate) grant_kind: Option<&'a str>,
+    /// Audit entry from before the call was sent.
+    pub(crate) started_hash: Option<&'a str>,
+    /// Audit entry of the outcome or the refusal. `None` if it could not be
+    /// written.
+    pub(crate) event_hash: Option<&'a str>,
+    pub(crate) upstream: Upstream,
 }
 
-/// Sign a receipt for one authorized action. Returns `None` on
-/// signing failure — receipts are proof, not a gate, so a signing
-/// error degrades to "no receipt header" rather than failing the
-/// proxied request (the access is still audited either way).
-pub fn issue(state: &AppState, input: ReceiptInput<'_>) -> Option<String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let payload = json!({
+pub(crate) struct Upstream {
+    pub(crate) outcome: &'static str,
+    pub(crate) status: Option<u16>,
+    pub(crate) latency_ms: u64,
+}
+
+/// Sign a receipt. The call has already ended, so a failure cannot stop it.
+/// The audit log then says that there is no receipt.
+pub(crate) async fn issue(call: Call<'_>, action: &Action, receipt: Receipt<'_>) -> Option<String> {
+    let principal = &call.ctx.principal;
+    let mut request = json!(action.facts);
+    request["request_hash"] = json!(action.request_hash);
+    let claims = json!({
         "iss": "keyden",
         "aud": "keyden-receipt",
-        "iat": now,
+        "iat": keyden_core::audit::unix_now(),
         "jti": uuid::Uuid::now_v7().to_string(),
-        "receipt": RECEIPT_TYPE,
+        "receipt": RECEIPT_FORMAT,
         "principal": {
-            "id": input.principal.id,
-            "type": format!("{:?}", input.principal.principal_type),
+            "id": principal.id,
+            "type": format!("{:?}", principal.principal_type),
         },
-        "service": input.service,
-        "secret_ref": input.secret_ref,
-        "request": {
-            "method": input.method,
-            "upstream": input.upstream,
-            "query_sha256": input.query_sha256,
-            "request_hash": input.request_hash,
-            "body_sha256": input.body_sha256,
-        },
+        "service": call.service_name,
+        "secret_ref": call.service.secret_ref.as_full(),
+        "request": request,
         "policy": {
-            "decision": input.decision,
-            "matched_rule": input.matched_rule,
-            "policy_file": input.policy_file,
+            "decision": receipt.label,
+            "matched_rule": receipt.decision.matched_rule,
+            "policy_file": receipt.decision.policy_file,
         },
-        "approvals": input.approvals,
-        "grant_kind": input.grant_kind,
-        "audit": { "event_hash": input.audit_hash },
-        "upstream": { "status": input.upstream_status },
-        "latency_ms": input.latency_ms,
+        "approvals": receipt.approvals,
+        "grant_kind": receipt.grant_kind,
+        "audit": {
+            "started_hash": receipt.started_hash,
+            "event_hash": receipt.event_hash,
+        },
+        "upstream": {
+            "outcome": receipt.upstream.outcome,
+            "status": receipt.upstream.status,
+        },
+        "latency_ms": receipt.upstream.latency_ms,
     });
-    match state.tokens.sign_receipt(&payload) {
-        Ok(jws) => Some(jws),
-        Err(e) => {
-            tracing::warn!("receipt signing failed: {e}");
-            None
-        }
+    let error = match call.state.tokens.sign_receipt(&claims) {
+        Ok(jws) => return Some(jws),
+        Err(e) => e.to_string(),
+    };
+    let mut event = AuditEvent::by(call.ctx, "receipt.failed");
+    event
+        .set("service", call.service_name)
+        .set("request_hash", &action.request_hash)
+        .set("reason", error);
+    if let Some(hash) = receipt.event_hash.or(receipt.started_hash) {
+        event.set("call_hash", hash);
     }
+    record_failure(call.state, event).await;
+    None
 }
 
-/// sha256 hex of arbitrary bytes.
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
-}
-
-/// The hash an `exact_request` approval is bound to:
-/// `sha256(method \n host \n path \n query \n sha256(body))`.
-/// Method is uppercased; `query` is the raw query string without `?`
-/// (`None` and `""` hash identically).
-pub fn action_request_hash(
-    method: &str,
-    host: &str,
-    path: &str,
-    query: Option<&str>,
-    body: &[u8],
-) -> String {
-    let mut h = Sha256::new();
-    h.update(method.to_ascii_uppercase().as_bytes());
-    h.update(b"\n");
-    h.update(host.as_bytes());
-    h.update(b"\n");
-    h.update(path.as_bytes());
-    h.update(b"\n");
-    h.update(query.unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(sha256_hex(body).as_bytes());
-    hex::encode(h.finalize())
+/// Say in the audit log that a call has no receipt.
+pub(crate) async fn record_failure(state: &AppState, event: AuditEvent) {
+    tracing::error!(reason = ?event.extra.get("reason"), "receipt signing failed");
+    state.metrics.inc("keyden_receipts_failed_total", &[]);
+    crate::audit::record_audit(state, event).await;
 }

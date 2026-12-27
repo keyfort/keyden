@@ -9,18 +9,18 @@ const KEY: &str = "sk_test_0123456789abcdef";
 
 /// One request as the upstream received it.
 #[derive(Clone, Debug)]
-struct Seen {
-    line: String,
-    headers: HeaderMap,
+pub(super) struct Seen {
+    pub(super) line: String,
+    pub(super) headers: HeaderMap,
 }
 
-struct Target {
+pub(super) struct Target {
     base: String,
     creds: LocalCredentials,
     seen: Arc<StdMutex<Vec<Seen>>>,
     session: String,
     http: reqwest::Client,
-    state: Arc<AppState>,
+    pub(super) state: Arc<AppState>,
     dir: PathBuf,
 }
 
@@ -32,7 +32,7 @@ impl Drop for Target {
 
 impl Target {
     /// `rules` is the YAML under `rules:`; `{host}` is the upstream host.
-    async fn start(rules: &str, credential: &str, upstream_up: bool) -> Self {
+    pub(super) async fn start(rules: &str, credential: &str, upstream_up: bool) -> Self {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -46,7 +46,12 @@ impl Target {
                             line: format!("{method} {uri}"),
                             headers,
                         });
-                        "ok"
+                        // Two ways for an API to give no answer.
+                        match uri.path() {
+                            "/hang" => std::future::pending().await,
+                            "/drop" => panic!("the test drops this connection"),
+                            _ => "ok",
+                        }
                     }
                 },
             );
@@ -122,7 +127,7 @@ impl Target {
     }
 
     /// A call from inside the agent's session.
-    fn agent(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn agent(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
         self.http
             .request(
                 method.parse().unwrap(),
@@ -131,13 +136,13 @@ impl Target {
             .header("x-keyden-token", &self.session)
     }
 
-    fn operator(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn operator(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
         self.http
             .request(method.parse().unwrap(), format!("{}{path}", self.base))
             .bearer_auth(self.creds.operator.expose_str().unwrap())
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         self.seen
             .lock()
             .unwrap()
@@ -146,14 +151,15 @@ impl Target {
             .collect()
     }
 
-    fn audit(&self) -> String {
+    pub(super) fn audit(&self) -> String {
         std::fs::read_to_string(self.dir.join("audit.jsonl")).unwrap()
     }
 }
 
-const BEARER: &str = "{type: header, name: Authorization, template: \"Bearer {secret}\"}";
+pub(super) const BEARER: &str =
+    "{type: header, name: Authorization, template: \"Bearer {secret}\"}";
 
-fn rule(name: &str, effect: &str, action: &str, extra: &str) -> String {
+pub(super) fn rule(name: &str, effect: &str, action: &str, extra: &str) -> String {
     let when_body = if extra.is_empty() {
         String::new()
     } else {

@@ -101,36 +101,29 @@ pub(crate) fn forwarded<'a>(
         .filter(move |(k, _)| !is_dropped(k.as_str()) && !injected.iter().any(|i| i == k.as_str()))
 }
 
-/// Headers an approval covers, for the approver to read.
-pub(crate) fn bound_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
+/// Headers an approval covers, by lowercase name. Repeated headers are
+/// joined with `, `, which means the same in HTTP.
+pub(crate) fn covered_headers(headers: &HeaderMap) -> BTreeMap<String, Vec<u8>> {
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (k, v) in forwarded(headers, &[]) {
         if is_incidental(k.as_str()) {
             continue;
         }
-        let value = match v.to_str() {
-            Ok(s) => s.to_string(),
-            Err(_) => format!("0x{}", hex::encode(v.as_bytes())),
-        };
         out.entry(k.as_str().to_string())
             .and_modify(|all| {
-                all.push_str(", ");
-                all.push_str(&value);
+                all.extend_from_slice(b", ");
+                all.extend_from_slice(v.as_bytes());
             })
-            .or_insert(value);
+            .or_insert_with(|| v.as_bytes().to_vec());
     }
     out
 }
 
-/// Extend a request hash to cover [`bound_headers`].
-pub(crate) fn bind_headers(request_hash: String, headers: &BTreeMap<String, String>) -> String {
-    if headers.is_empty() {
-        return request_hash;
-    }
-    let mut text = request_hash;
-    for (k, v) in headers {
-        // Values cannot contain a newline, so this is unambiguous.
-        text.push_str(&format!("\n{k}:{v}"));
-    }
-    crate::receipt::sha256_hex(text.as_bytes())
+/// [`covered_headers`] as text for an approver to read.
+pub(crate) fn readable(headers: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, String> {
+    let show = |v: &Vec<u8>| match std::str::from_utf8(v) {
+        Ok(text) => text.to_string(),
+        Err(_) => format!("0x{}", hex::encode(v)),
+    };
+    headers.iter().map(|(k, v)| (k.clone(), show(v))).collect()
 }

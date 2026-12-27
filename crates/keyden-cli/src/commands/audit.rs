@@ -21,6 +21,7 @@ pub(crate) async fn audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> 
             event,
             principal,
             decision,
+            outcome,
             secret,
             limit,
         } => {
@@ -37,6 +38,9 @@ pub(crate) async fn audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> 
             }
             if let Some(d) = &decision {
                 qs.push(format!("decision={}", urlencode(d)));
+            }
+            if let Some(o) = &outcome {
+                qs.push(format!("outcome={}", urlencode(o)));
             }
             if let Some(s) = &secret {
                 qs.push(format!("secret_ref={}", urlencode(s)));
@@ -57,13 +61,15 @@ pub(crate) async fn audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> 
                 return Ok(());
             }
             for ev in &data {
-                println!(
-                    "{}  {:<28} {:<22} {}",
+                let line = format!(
+                    "{}  {:<28} {:<22} {:<10} {}",
                     ev["ts"].as_str().unwrap_or("?"),
                     ev["event"].as_str().unwrap_or("?"),
-                    ev["principal_id"].as_str().unwrap_or("-"),
+                    output::clean(ev["principal_id"].as_str().unwrap_or("-")),
                     ev["decision"].as_str().unwrap_or(""),
+                    call_summary(ev),
                 );
+                println!("{}", line.trim_end());
             }
             if resp["has_more"].as_bool() == Some(true) {
                 println!("... more events (has_more=true)");
@@ -90,4 +96,20 @@ pub(crate) async fn audit(url: Option<&str>, a: AuditCmd) -> anyhow::Result<()> 
             }
         }
     }
+}
+
+/// What a call was and how it ended: `POST api.stripe.com/v1/refunds  200`.
+fn call_summary(ev: &serde_json::Value) -> String {
+    let extra = |name: &str| ev["extra"][name].as_str();
+    let (Some(method), Some(path)) = (extra("method"), extra("path")) else {
+        return String::new();
+    };
+    let end = match (extra("outcome"), extra("status")) {
+        (Some("unknown"), _) => "outcome unknown",
+        (Some("not_sent"), _) => "not sent",
+        (_, Some(status)) => status,
+        _ => "",
+    };
+    let service = extra("service").unwrap_or("?");
+    output::clean(&format!("{method} {service}{path}  {end}"))
 }

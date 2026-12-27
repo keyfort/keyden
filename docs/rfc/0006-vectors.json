@@ -1,0 +1,204 @@
+{
+  "about": "Test vectors for RFC-0006. The signing key was thrown away.",
+  "requests": [
+    {
+      "name": "a read without a body",
+      "sent": {
+        "method": "GET",
+        "upstream": "https://api.stripe.com:443/v1/customers/cus_1",
+        "action": "GET api.stripe.com/v1/customers/cus_1",
+        "headers": {}
+      },
+      "hashed_text": "keyden-request-v1\nGET\nhttps://api.stripe.com:443/v1/customers/cus_1\nGET api.stripe.com/v1/customers/cus_1\n-\nbody:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n-",
+      "request_hash": "39390ea06be2b38e538d8e534120899398011f2864da5789ea78e0fd9d63eb0e"
+    },
+    {
+      "name": "a read with a query",
+      "sent": {
+        "method": "GET",
+        "upstream": "https://api.stripe.com:443/v1/customers",
+        "action": "GET api.stripe.com/v1/customers",
+        "query": "limit=5&starting_after=cus_1",
+        "headers": {}
+      },
+      "hashed_text": "keyden-request-v1\nGET\nhttps://api.stripe.com:443/v1/customers\nGET api.stripe.com/v1/customers\n9d12cdcd03050548c57487a371ed84bc511c1333f421a33899d1ac335dbd25b5\nbody:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n-",
+      "request_hash": "e1f0d758140151fdb003fd8ffaffc0a50c0bcbc574b604bfd2aba7884ca2c0b6"
+    },
+    {
+      "name": "a write with a form body",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://api.stripe.com:443/v1/refunds",
+        "action": "POST api.stripe.com/v1/refunds",
+        "body": "charge=ch_123&amount=4200",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        }
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://api.stripe.com:443/v1/refunds\nPOST api.stripe.com/v1/refunds\n-\nbody:d3a65f0b5a67508113373a45f3e127cd1112217ee5cc301205e38f870408caf5\n-\ncontent-type:70f1a50a42c5c3452279220a4dac12ade7d8f38c4ed561163270b75070175441",
+      "request_hash": "f240fa7fd8666847b08f1433e50545327edb228f66ddf07dbd21de3f8e7e3788"
+    },
+    {
+      "name": "the same write for another account",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://api.stripe.com:443/v1/refunds",
+        "action": "POST api.stripe.com/v1/refunds",
+        "body": "charge=ch_123&amount=4200",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded",
+          "stripe-account": "acct_1"
+        }
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://api.stripe.com:443/v1/refunds\nPOST api.stripe.com/v1/refunds\n-\nbody:d3a65f0b5a67508113373a45f3e127cd1112217ee5cc301205e38f870408caf5\n-\ncontent-type:70f1a50a42c5c3452279220a4dac12ade7d8f38c4ed561163270b75070175441\nstripe-account:47809e466c8e12225ba86e64d2ba21402e1164d2d66f4e4c7a680aa8ab771aab",
+      "request_hash": "857690bcf3eb9c13a92fef29fece177d719937d5f2414556ff08bc4bc90a2588"
+    },
+    {
+      "name": "a repeated header, joined, and one with other characters",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://api.stripe.com:443/v1/refunds",
+        "action": "POST api.stripe.com/v1/refunds",
+        "body": "charge=ch_123&amount=4200",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-tag": "a, b",
+          "x-note": "café"
+        }
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://api.stripe.com:443/v1/refunds\nPOST api.stripe.com/v1/refunds\n-\nbody:d3a65f0b5a67508113373a45f3e127cd1112217ee5cc301205e38f870408caf5\n-\ncontent-type:70f1a50a42c5c3452279220a4dac12ade7d8f38c4ed561163270b75070175441\nx-note:850f7dc43910ff890f8879c0ed26fe697c93a067ad93a7d50f466a7028a9bf4e\nx-tag:4a479db6af79906e7200f9560d9af890f0077e394e3ae44cbd2a2bb3ba5c2c2d",
+      "request_hash": "895c07764fc36571bce1d5dfa4160356d7ce1f6c7b41e2a431156dfe5e289f95"
+    },
+    {
+      "name": "a GraphQL call, where policy judges the operation",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://api.linear.app:443/graphql",
+        "action": "POST api.linear.app/graphql/mutation/issueCreate",
+        "body": "{\"query\":\"mutation { issueCreate(input: {}) { success } }\"}",
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://api.linear.app:443/graphql\nPOST api.linear.app/graphql/mutation/issueCreate\n-\nbody:9e4b8e4a96d704d5cf7b932e19b57ef08038b2c093f29aef5ae2552958ff416c\n-\ncontent-type:bacb769b46f6d169fb227ea026550f411d46cbe66a9c2a6ba36449c8cf8e4dea",
+      "request_hash": "94f6025603ba1a95bcb18d74582fec61edb660ae7d966fc22ab29585beec29c1"
+    },
+    {
+      "name": "an MCP tool call",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://mcp.example.com:443/mcp",
+        "action": "MCP mcp.example.com/tools/refund_charge",
+        "mcp": true,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"refund_charge\",\"arguments\":{\"currency\":\"usd\",\"amount\":500}}}"
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://mcp.example.com:443/mcp\nMCP mcp.example.com/tools/refund_charge\n-\nparams:ceb1d6470f5980eb6f51fefb8a03707ee3b5194232debb339df0cc1e1329e211\n-\ncontent-type:bacb769b46f6d169fb227ea026550f411d46cbe66a9c2a6ba36449c8cf8e4dea",
+      "request_hash": "a8045c41a68171600898532f0c3275727b4e917a843a415c6fdd27edc245ef86"
+    },
+    {
+      "name": "an MCP call with a fraction, a whole number written as one, and keys that sort by UTF-16",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://mcp.example.com:443/mcp",
+        "action": "MCP mcp.example.com/tools/note",
+        "mcp": true,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"note\",\"arguments\":{\"דּ\":1.0,\"😀\":4.50,\"text\":\"café\"}}}"
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://mcp.example.com:443/mcp\nMCP mcp.example.com/tools/note\n-\nparams:fb6358fc30e0681f84c64ef0867bfd951a2b175aa739aae10c62fb5e1d871024\n-\ncontent-type:bacb769b46f6d169fb227ea026550f411d46cbe66a9c2a6ba36449c8cf8e4dea",
+      "request_hash": "6129435b933f5799b1592ad5166a1c9df9d45ccd779a042fe0ba63b9cdf8886c"
+    },
+    {
+      "name": "the same MCP call when the tool's definition is known",
+      "sent": {
+        "method": "POST",
+        "upstream": "https://mcp.example.com:443/mcp",
+        "action": "MCP mcp.example.com/tools/refund_charge",
+        "mcp": true,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"refund_charge\",\"arguments\":{\"currency\":\"usd\",\"amount\":500}}}",
+        "tool_schema": "sha256:4c4ed1afbfdaa1e4c3bf7bbb82d730cecb7e384da91eea4f3cc093fd545524d6"
+      },
+      "hashed_text": "keyden-request-v1\nPOST\nhttps://mcp.example.com:443/mcp\nMCP mcp.example.com/tools/refund_charge\n-\nparams:ceb1d6470f5980eb6f51fefb8a03707ee3b5194232debb339df0cc1e1329e211\nsha256:4c4ed1afbfdaa1e4c3bf7bbb82d730cecb7e384da91eea4f3cc093fd545524d6\ncontent-type:bacb769b46f6d169fb227ea026550f411d46cbe66a9c2a6ba36449c8cf8e4dea",
+      "request_hash": "88671d5ab1e0b6d8ee7c9a514ad80e5410b73473ae05e1a0a639868ab709593d"
+    }
+  ],
+  "receipt": {
+    "jwks": {
+      "keys": [
+        {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "cX2rQ4FP6vEeE5EDmmREoD2wKUDBbRaDiSKttHO4W-M",
+          "kid": "test-vector",
+          "alg": "EdDSA",
+          "use": "sig"
+        }
+      ]
+    },
+    "jws": "eyJhbGciOiAiRWREU0EiLCAidHlwIjogImtleWRlbi1yZWNlaXB0IiwgImtpZCI6ICJ0ZXN0LXZlY3RvciJ9.eyJpc3MiOiAia2V5ZGVuIiwgImF1ZCI6ICJrZXlkZW4tcmVjZWlwdCIsICJpYXQiOiAxNzk4MzI5NjAwLCAianRpIjogIjAxOWI1ZTJmLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAwMSIsICJyZWNlaXB0IjogImtleWRlbi1hY3Rpb24tdjEiLCAicHJpbmNpcGFsIjogeyJpZCI6ICJhZ2VudDpsb2NhbCIsICJ0eXBlIjogIkFnZW50In0sICJzZXJ2aWNlIjogInN0cmlwZSIsICJzZWNyZXRfcmVmIjogImtleWNoYWluL3N0cmlwZSIsICJyZXF1ZXN0IjogeyJtZXRob2QiOiAiUE9TVCIsICJ1cHN0cmVhbSI6ICJodHRwczovL2FwaS5zdHJpcGUuY29tOjQ0My92MS9yZWZ1bmRzIiwgImFjdGlvbiI6ICJQT1NUIGFwaS5zdHJpcGUuY29tL3YxL3JlZnVuZHMiLCAicXVlcnlfc2hhMjU2IjogbnVsbCwgImJvZHlfc2hhMjU2IjogImQzYTY1ZjBiNWE2NzUwODExMzM3M2E0NWYzZTEyN2NkMTExMjIxN2VlNWNjMzAxMjA1ZTM4Zjg3MDQwOGNhZjUiLCAiaGVhZGVycyI6IHsiY29udGVudC10eXBlIjogIjcwZjFhNTBhNDJjNWMzNDUyMjc5MjIwYTRkYWMxMmFkZTdkOGYzOGM0ZWQ1NjExNjMyNzBiNzUwNzAxNzU0NDEiLCAic3RyaXBlLWFjY291bnQiOiAiNDc4MDllNDY2YzhlMTIyMjViYTg2ZTY0ZDJiYTIxNDAyZTExNjRkMmQ2NmY0ZTRjN2E2ODBhYThhYjc3MWFhYiJ9LCAicmVxdWVzdF9oYXNoIjogIjg1NzY5MGJjZjNlYjljMTNhOTJmZWYyOWZlY2UxNzdkNzE5OTM3ZDVmMjQxNDU1NmZmMDhiYzRiYzkwYTI1ODgifSwgInBvbGljeSI6IHsiZGVjaXNpb24iOiAiYXBwcm92YWwiLCAibWF0Y2hlZF9ydWxlIjogInN0cmlwZS13cml0ZXMiLCAicG9saWN5X2ZpbGUiOiAic2VydmljZS1zdHJpcGUifSwgImFwcHJvdmFscyI6IFt7ImFwcHJvdmFsX2lkIjogIjAxOWI1ZTJlLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAwMiIsICJhcHByb3Zlcl9pZHMiOiBbIm9wZXJhdG9yOmxvY2FsIl0sICJkZWNpc2lvbnMiOiBbeyJhcHByb3Zlcl9pZCI6ICJvcGVyYXRvcjpsb2NhbCIsICJkZWNpc2lvbiI6ICJhcHByb3ZlZCIsICJhdCI6ICIyMDI2LTEyLTI3VDAwOjAwOjAwWiIsICJicmVha19nbGFzcyI6IGZhbHNlfV19XSwgImdyYW50X2tpbmQiOiBudWxsLCAiYXVkaXQiOiB7InN0YXJ0ZWRfaGFzaCI6ICIwMzQ5NGFmZDQyNDhjNDJmNWZhMTIzN2JmMmVlZWJlNzUxYWI4ZDljOTc3ZDU1NDA1ZmNiMTc0NjlkYmQ5MWY4IiwgImV2ZW50X2hhc2giOiAiZTg3YmE3YTBiNzc5ZDhiNzk3Zjg2ZDE5NjA0NTA0NDk2ZjIzYjRkMWUzMWVkNDcyMWQ5ZGM4NjM0MTcyYjcyMyJ9LCAidXBzdHJlYW0iOiB7Im91dGNvbWUiOiAiYW5zd2VyZWQiLCAic3RhdHVzIjogMjAwfSwgImxhdGVuY3lfbXMiOiAyMTZ9.SP6JQSnt_BKvc_T-tq__Y3BmbmpWeE8PW_TusLyT0rag20Be5y3pbjrI8ylGN2VuXuzL7xl-WJ53_eIlrXEnCA",
+    "claims": {
+      "iss": "keyden",
+      "aud": "keyden-receipt",
+      "iat": 1798329600,
+      "jti": "019b5e2f-0000-7000-8000-000000000001",
+      "receipt": "keyden-action-v1",
+      "principal": {
+        "id": "agent:local",
+        "type": "Agent"
+      },
+      "service": "stripe",
+      "secret_ref": "keychain/stripe",
+      "request": {
+        "method": "POST",
+        "upstream": "https://api.stripe.com:443/v1/refunds",
+        "action": "POST api.stripe.com/v1/refunds",
+        "query_sha256": null,
+        "body_sha256": "d3a65f0b5a67508113373a45f3e127cd1112217ee5cc301205e38f870408caf5",
+        "headers": {
+          "content-type": "70f1a50a42c5c3452279220a4dac12ade7d8f38c4ed561163270b75070175441",
+          "stripe-account": "47809e466c8e12225ba86e64d2ba21402e1164d2d66f4e4c7a680aa8ab771aab"
+        },
+        "request_hash": "857690bcf3eb9c13a92fef29fece177d719937d5f2414556ff08bc4bc90a2588"
+      },
+      "policy": {
+        "decision": "approval",
+        "matched_rule": "stripe-writes",
+        "policy_file": "service-stripe"
+      },
+      "approvals": [
+        {
+          "approval_id": "019b5e2e-0000-7000-8000-000000000002",
+          "approver_ids": [
+            "operator:local"
+          ],
+          "decisions": [
+            {
+              "approver_id": "operator:local",
+              "decision": "approved",
+              "at": "2026-12-27T00:00:00Z",
+              "break_glass": false
+            }
+          ]
+        }
+      ],
+      "grant_kind": null,
+      "audit": {
+        "started_hash": "03494afd4248c42f5fa1237bf2eeebe751ab8d9c977d55405fcb17469dbd91f8",
+        "event_hash": "e87ba7a0b779d8b797f86d19604504496f23b4d1e31ed4721d9dc8634172b723"
+      },
+      "upstream": {
+        "outcome": "answered",
+        "status": 200
+      },
+      "latency_ms": 216
+    }
+  }
+}

@@ -1,0 +1,230 @@
+//! Every call that was sent has a record, whatever happens on the way.
+
+use super::security::{rule, Target, BEARER};
+use super::*;
+use keyden_core::receipt::{differences, RequestParts};
+use serde_json::Value;
+
+impl Target {
+    /// Audit entries for calls: about to be sent, and ended.
+    fn calls(&self) -> Vec<Value> {
+        self.audit()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|e| e["event"] == "secret.proxy" || e["event"] == "secret.proxy.started")
+            .collect()
+    }
+
+    fn verify(&self, jws: &Value) -> Value {
+        let jws = jws.as_str().expect("a receipt");
+        keyden_core::token::verify_receipt_with_jwks(jws, &self.state.tokens.jwks()).unwrap()
+    }
+
+    async fn query(&self, filter: &str) -> Vec<Value> {
+        let resp = self
+            .operator("GET", &format!("/admin/v1/audit?{filter}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        body["data"].as_array().unwrap().clone()
+    }
+
+    async fn wait_for_calls(&self, count: usize) -> Vec<Value> {
+        for _ in 0..100 {
+            let calls = self.calls();
+            if calls.len() >= count {
+                return calls;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("expected {count} entries, got {:?}", self.calls());
+    }
+}
+
+fn allow_all() -> String {
+    rule("r", "allow", "* 127.0.0.1/*", "")
+}
+
+#[tokio::test]
+async fn a_receipt_describes_the_whole_request_without_its_values() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let resp = t
+        .agent("POST", "/v1/refunds?expand=charge")
+        .header("Stripe-Account", "acct_private")
+        .header("content-type", "application/json")
+        .header("user-agent", "incidental")
+        .body("{\"amount\":1}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let jws = resp.headers()["x-keyden-receipt"].to_str().unwrap();
+    let claims = t.verify(&json!(jws));
+
+    let headers = claims["request"]["headers"].as_object().unwrap();
+    let names: Vec<&String> = headers.keys().collect();
+    assert_eq!(names, ["content-type", "stripe-account"]);
+    assert!(!claims.to_string().contains("acct_private"));
+    assert!(!claims.to_string().contains("expand"));
+
+    let sent = [("stripe-account".to_string(), "acct_private".to_string())];
+    let parts = RequestParts {
+        query: Some("expand=charge"),
+        body: Some(b"{\"amount\":1}"),
+        headers: &sent,
+    };
+    assert_eq!(differences(&claims, &parts), Vec::<String>::new());
+
+    // The log names the call before it was sent, and links the outcome.
+    let calls = t.calls();
+    assert_eq!(calls.len(), 2);
+    let (started, ended) = (&calls[0], &calls[1]);
+    assert_eq!(started["event"], "secret.proxy.started");
+    assert_eq!(started["matched_rule"], "r");
+    assert_eq!(started["extra"]["path"], "/v1/refunds");
+    assert_eq!(
+        started["extra"]["request_hash"],
+        claims["request"]["request_hash"]
+    );
+    assert_eq!(ended["extra"]["started_hash"], started["hash"]);
+    assert_eq!(ended["extra"]["outcome"], "answered");
+    assert_eq!(ended["extra"]["status"], "200");
+    assert_eq!(claims["audit"]["started_hash"], started["hash"]);
+    assert_eq!(claims["audit"]["event_hash"], ended["hash"]);
+}
+
+#[tokio::test]
+async fn a_call_without_an_answer_has_a_receipt_that_says_so() {
+    // The API takes the request and then breaks off.
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let resp = t.agent("POST", "/drop").send().await.unwrap();
+    assert_eq!(resp.status(), 502);
+    let body: Value = resp.json().await.unwrap();
+    let details = &body["error"]["details"];
+    assert_eq!(details["outcome"], "unknown");
+    let claims = t.verify(&details["receipt"]);
+    assert_eq!(claims["upstream"]["outcome"], "unknown");
+    assert_eq!(claims["upstream"]["status"], Value::Null);
+    assert_eq!(t.query("outcome=unknown").await.len(), 1);
+
+    // Nothing listens there, so nothing was sent.
+    let t = Target::start(&allow_all(), BEARER, false).await;
+    let resp = t.agent("POST", "/a").send().await.unwrap();
+    assert_eq!(resp.status(), 502);
+    let body: Value = resp.json().await.unwrap();
+    let claims = t.verify(&body["error"]["details"]["receipt"]);
+    assert_eq!(claims["upstream"]["outcome"], "not_sent");
+    assert_eq!(t.query("outcome=unknown").await.len(), 0);
+    assert_eq!(t.query("outcome=not_sent").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_does_not_hide_the_call() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let call = tokio::spawn(t.agent("POST", "/hang").send());
+    t.wait_for_calls(1).await;
+    let open = t.query("outcome=open").await;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["extra"]["path"], "/hang");
+
+    call.abort();
+    let calls = t.wait_for_calls(2).await;
+    assert_eq!(calls[1]["extra"]["outcome"], "unknown");
+    let reason = calls[1]["extra"]["reason"].as_str().unwrap();
+    assert!(reason.contains("disconnected"), "{reason}");
+    assert_eq!(t.query("outcome=open").await.len(), 0);
+}
+
+#[tokio::test]
+async fn a_restart_closes_the_calls_that_were_open() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    assert_eq!(t.agent("GET", "/a").send().await.unwrap().status(), 200);
+    let call = tokio::spawn(t.agent("POST", "/hang").send());
+    let started = t.wait_for_calls(3).await.pop().unwrap();
+
+    // What the next start does with the log as it is now.
+    services::close_interrupted(&t.state).await.unwrap();
+    let ended = t.calls().pop().unwrap();
+    assert_eq!(ended["event"], "secret.proxy");
+    assert_eq!(ended["extra"]["started_hash"], started["hash"]);
+    assert_eq!(ended["extra"]["outcome"], "unknown");
+    assert_eq!(ended["extra"]["method"], "POST");
+    assert_eq!(ended["extra"]["path"], "/hang");
+    assert_eq!(ended["request_id"], started["request_id"]);
+    assert!(ended["extra"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("stopped"));
+
+    // Once is enough.
+    services::close_interrupted(&t.state).await.unwrap();
+    assert_eq!(t.calls().len(), 4);
+    keyden_core::audit_log::verify_file(&t.state.config.audit_log).unwrap();
+    call.abort();
+}
+
+#[tokio::test]
+async fn a_call_that_cannot_be_recorded_is_not_sent() {
+    let rules = rule("w", "require_approval", "POST 127.0.0.1/*", "");
+    let t = Target::start(&rules, BEARER, true).await;
+    // The log fails while someone decides, after the request was let in.
+    let call = tokio::spawn(t.agent("POST", "/a").header("prefer", "wait=5").send());
+    let id = loop {
+        let store = t.state.approvals.lock().await;
+        let pending = store
+            .list(Some(keyden_core::approvals::ApprovalStatus::Pending))
+            .first()
+            .map(|a| a.id.clone());
+        drop(store);
+        match pending {
+            Some(id) => break id,
+            None => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    t.state.audit.lock().await.fail_writes();
+    t.state.approvals.lock().await.get_mut(&id).unwrap().status =
+        keyden_core::approvals::ApprovalStatus::Approved;
+    t.state.approval_notify.notify_waiters();
+
+    let resp = call.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "AUDIT_UNAVAILABLE");
+    assert!(t.lines().is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_receipt_is_in_the_audit_log() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let mut event = AuditEvent::new("receipt.failed");
+    event.set("call_hash", "abc").set("reason", "no key");
+    receipt::record_failure(&t.state, event).await;
+    let found = t.query("event=receipt.failed").await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["extra"]["call_hash"], "abc");
+}
+
+#[tokio::test]
+async fn an_audit_query_rejects_an_unknown_outcome_filter() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let resp = t
+        .operator("GET", "/admin/v1/audit?outcome=lost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+/// A byte and the text that shows it are different values.
+#[test]
+fn header_bytes_and_their_description_do_not_collide() {
+    let hash = |value: &[u8]| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tag", HeaderValue::from_bytes(value).unwrap());
+        let covered = services::forward::covered_headers(&headers);
+        receipt::sha256_hex(&covered["x-tag"])
+    };
+    assert_ne!(hash(b"\xe9"), hash(b"0xe9"));
+}
