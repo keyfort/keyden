@@ -1,133 +1,202 @@
+# Builds, tests, and publishes a release.
+#
+# A tag such as v0.1.0 publishes. A pull request that changes the release
+# itself does everything but publish.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - scripts/formula.sh
+      - scripts/test-release.sh
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
 
+# Actions are pinned to a commit: a moved tag must not reach a release.
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the version
+        id: version
+        run: |
+          VERSION="$(awk -F'"' '/^\[workspace.package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
+          grep -qF "## [$VERSION]" CHANGELOG.md || {
+            echo "CHANGELOG.md has no entry for $VERSION" >&2
+            exit 1
+          }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$VERSION" ] || {
+              echo "tag $GITHUB_REF_NAME does not match version $VERSION" >&2
+              exit 1
+            }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+              echo "the tag is not on main, so nobody reviewed it" >&2
+              exit 1
+            }
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,   arch: x86_64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: aarch64 }
-          - { os: macos-15,         target: aarch64-apple-darwin,      arch: aarch64 }
-          - { os: macos-15-intel,   target: x86_64-apple-darwin,       arch: x86_64 }
-    runs-on: ${{ matrix.os }}
+          # The oldest supported Ubuntu, so that the binaries run on older
+          # systems too.
+          - { runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  name: linux-x86_64 }
+          - { runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: linux-aarch64 }
+          - { runner: macos-15,         target: aarch64-apple-darwin,      name: darwin-aarch64 }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      # No cache: a poisoned one would end up in the binaries.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build web console
+          package-manager-cache: false
+      - name: Check that the console is up to date
         run: |
           npm ci --prefix web
           npm run build --prefix web
           git diff --exit-code -- web/dist
-
-      - name: Check tag matches workspace version
-        run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          VERSION="$(awk -F'"' '/^\[workspace.package\]/{p=1} p && /^version = /{print $2; exit}' Cargo.toml)"
-          if [ "$TAG" != "$VERSION" ]; then
-            echo "tag $GITHUB_REF_NAME does not match workspace version $VERSION" >&2
-            exit 1
-          fi
-
-      - name: Build release binaries
-        run: |
-          cargo build --release --locked -p keyden-cli -p keyden-server \
-            --target ${{ matrix.target }}
-
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: cargo build --release --locked -p keyden-cli -p keyden-server --target ${{ matrix.target }}
       - name: Package
+        env:
+          PKG: keyden-${{ needs.version.outputs.version }}-${{ matrix.name }}
         run: |
-          case "${{ matrix.target }}" in
-            *linux*) OS=linux ;;
-            *darwin*) OS=darwin ;;
-          esac
-          ARCH=${{ matrix.arch }}
-          VERSION=${GITHUB_REF_NAME#v}
-          PKG="keyden-${VERSION}-${OS}-${ARCH}"
-          mkdir -p "$PKG"
+          mkdir "$PKG"
           cp "target/${{ matrix.target }}/release/keyden" \
-             "target/${{ matrix.target }}/release/keyden-server" "$PKG/"
-          cp README.md LICENSE "$PKG/"
+             "target/${{ matrix.target }}/release/keyden-server" \
+             README.md LICENSE CHANGELOG.md "$PKG/"
           tar -czf "$PKG.tar.gz" "$PKG"
-          echo "PKG_NAME=$PKG.tar.gz" >> "$GITHUB_ENV"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ env.PKG_NAME }}
-          path: ${{ env.PKG_NAME }}
+          name: build-${{ matrix.name }}
+          path: keyden-*.tar.gz
           if-no-files-found: error
 
-  release:
-    needs: build
+  assemble:
+    needs: [version, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-cyclonedx
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
+          pattern: build-*
           merge-multiple: true
-
-      - name: SBOM (cargo-cyclonedx)
+      - name: SBOM, checksums, and formula
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo cyclonedx \
-            --manifest-path crates/keyden-server/Cargo.toml \
-            --format json \
-            --override-filename keyden-sbom
-          cp crates/keyden-server/keyden-sbom.cdx.json dist/keyden-sbom.cdx.json
-
-      - name: Checksums (install.sh checks these)
-        working-directory: dist
-        run: |
-          sha256sum -- * > ../SHA256SUMS
-          mv ../SHA256SUMS .
-          cat SHA256SUMS
-
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+          cargo cyclonedx --manifest-path crates/keyden-server/Cargo.toml \
+            --format json --override-filename keyden-sbom
+          cp crates/keyden-server/keyden-sbom.json dist/keyden-sbom.cdx.json
+          cp install.sh dist/
+          (cd dist && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS dist/
+          ./scripts/formula.sh "$VERSION" dist/SHA256SUMS > dist/keyden.rb
+          ruby -c dist/keyden.rb
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          generate_release_notes: true
-          files: dist/*
+          name: release
+          path: dist
+          if-no-files-found: error
+
+  test:
+    needs: [version, assemble]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+          path: dist
+      - name: Install it and run the demo
+        run: ./scripts/test-release.sh dist "${{ needs.version.outputs.version }}"
+      - name: Run it on Debian 12
+        if: runner.os == 'Linux'
+        run: |
+          mkdir debian && tar -xzf dist/keyden-*-linux-"$(uname -m)".tar.gz -C debian --strip-components=1
+          docker run --rm -v "$PWD/debian:/k:ro" debian:12-slim \
+            sh -c '/k/keyden --version && /k/keyden-server --version'
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # This version's part of the changelog, without its heading.
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 {on = 1; next} /^## \[/ {on = 0} on' \
+            CHANGELOG.md > notes.md
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Keyden $VERSION" --notes-file notes.md

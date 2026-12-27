@@ -66,7 +66,7 @@ os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 server.serve_forever()
 PY
 MOCK=$!
-for _ in $(seq 50); do [ -f "$WORK/port" ] && break; sleep 0.1; done
+for _ in $(seq 600); do [ -f "$WORK/port" ] && break; sleep 0.1; done
 API="http://127.0.0.1:$(cat "$WORK/port")"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 

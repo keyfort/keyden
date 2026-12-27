@@ -1,12 +1,12 @@
 #!/bin/sh
 # Keyden installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/keyfort/keyden/main/install.sh | sh
+#   curl -fsSL https://keyden.io/install.sh | sh
 #
 # Downloads the release for this machine from GitHub, checks it against the
 # release's SHA256SUMS, and installs `keyden` and `keyden-server`.
 #
-#   KEYDEN_VERSION      release to install, such as 0.2.0 (default: latest)
+#   KEYDEN_VERSION      release to install, such as 0.1.0 (default: latest)
 #   KEYDEN_INSTALL_DIR  where to install (default: /usr/local/bin if writable,
 #                       otherwise ~/.local/bin)
 #   KEYDEN_BASE_URL     where to download from, for mirrors
@@ -45,8 +45,14 @@ main() {
   case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     arm64 | aarch64) arch=aarch64 ;;
-    *) fail "there is no build for $(uname -m)" "build from source: https://github.com/$REPO" ;;
+    *) fail "there is no build for $(uname -m)" "build from source: https://github.com/$REPO#build-from-source" ;;
   esac
+  if [ "$os-$arch" = darwin-x86_64 ]; then
+    # A terminal that runs under Rosetta calls Apple silicon x86_64.
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] ||
+      fail "there is no build for Intel Macs" "build from source: https://github.com/$REPO#build-from-source"
+    arch=aarch64
+  fi
 
   version="${KEYDEN_VERSION:-}"
   if [ -z "$version" ]; then
@@ -60,7 +66,7 @@ main() {
   fi
   version="${version#v}"
   case "$version" in
-    *[!0-9A-Za-z.-]* | "") fail "KEYDEN_VERSION should look like 0.2.0" ;;
+    *[!0-9A-Za-z.-]* | "") fail "KEYDEN_VERSION should look like 0.1.0" ;;
   esac
 
   name="keyden-$version-$os-$arch"

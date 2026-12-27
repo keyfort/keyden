@@ -56,14 +56,26 @@ git clone https://github.com/keyfort/keyden && cd keyden
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/keyfort/keyden/main/install.sh | sh
+brew install keyfort/tap/keyden
+```
+
+or
+
+```bash
+curl -fsSL https://keyden.io/install.sh | sh
 ```
 
 The script checks the download against the release's checksums. It installs
 `keyden` and `keyden-server` to `/usr/local/bin`, or to `~/.local/bin` when that
-is not writable. macOS and Linux are supported. On Windows, use WSL 2.
+is not writable. There are builds for Macs with Apple silicon, and for Linux on
+x86-64 and ARM with glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. On an
+Intel Mac, build from source. On Windows, use WSL 2.
 
-> There is no published release yet. Until the first one, build from source.
+To check that a download was built from this repository by its release workflow:
+
+```bash
+gh attestation verify keyden-*.tar.gz --repo keyfort/keyden
+```
 
 ### Build from source
 
