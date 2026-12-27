@@ -10,6 +10,12 @@ interface AuditEventSheetProps {
   onFilterSimilar?: (eventName: string) => void;
 }
 
+function outcomeText(extra: Record<string, string>): string {
+  if (extra.outcome === "answered") return `The API answered with ${extra.status}`;
+  if (extra.outcome === "not_sent") return "The call was not sent";
+  return `Unknown: ${extra.reason ?? "no answer was seen"}. The call may have taken effect.`;
+}
+
 export function AuditEventSheet({ event, onClose, onFilterSimilar }: AuditEventSheetProps) {
   const decision = event ? event.decision ?? event.extra?.decision ?? null : null;
 
@@ -51,6 +57,12 @@ export function AuditEventSheet({ event, onClose, onFilterSimilar }: AuditEventS
             <div className="kv-val">
               {decision ? <Badge tone={decisionTone(decision)}>{decision}</Badge> : "—"}
             </div>
+            {event.extra?.outcome && (
+              <>
+                <div className="kv-key">Outcome</div>
+                <div className="kv-val" style={{ wordBreak: "normal" }}>{outcomeText(event.extra)}</div>
+              </>
+            )}
             <div className="kv-key">Secret ref</div>
             <div className="kv-val mono">{event.secret_ref ?? event.extra?.secret_ref ?? "—"}</div>
             <div className="kv-key">Matched rule</div>

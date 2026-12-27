@@ -5,7 +5,7 @@ use crate::error::invalid;
 use crate::error::ApiError;
 use axum::extract::Query;
 use axum::Json;
-use keyden_core::audit::AuditEvent;
+use keyden_core::audit::{AuditEvent, OUTCOME};
 use keyden_core::audit_log;
 use keyden_core::policy;
 use serde::Deserialize;
@@ -19,6 +19,9 @@ pub struct AuditQuery {
     /// Exact `extra.session_id` match.
     session_id: Option<String>,
     decision: Option<String>,
+    /// How a call ended: `answered`, `not_sent`, or `unknown`. `open` finds
+    /// calls that have not ended yet.
+    outcome: Option<String>,
     /// Substring match against the event's secret_ref path.
     secret_ref: Option<String>,
     /// RFC3339 timestamp or relative duration (`30m`, `1h`, `7d`).
@@ -46,6 +49,21 @@ pub async fn list_audit(
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
 
+    let open: std::collections::HashSet<String> = match q.outcome.as_deref() {
+        Some("open") => audit_log::open_calls(&state.config.audit_log)
+            .map_err(|e| crate::error::internal(&ctx.request_id, e.to_string()))?
+            .into_iter()
+            .filter_map(|ev| ev.hash)
+            .collect(),
+        Some("answered" | "not_sent" | "unknown") | None => Default::default(),
+        Some(other) => {
+            return Err(invalid(
+                &ctx.request_id,
+                format!("invalid 'outcome': '{other}' (want answered, not_sent, unknown, or open)"),
+            ))
+        }
+    };
+
     let text = std::fs::read_to_string(&state.config.audit_log).unwrap_or_default();
     // Newest first: the file is in order of time, and people look for what
     // just happened.
@@ -65,6 +83,11 @@ pub async fn list_audit(
                 && q.decision
                     .as_deref()
                     .is_none_or(|d| ev.decision.as_deref() == Some(d))
+                && match q.outcome.as_deref() {
+                    None => true,
+                    Some("open") => ev.hash.as_ref().is_some_and(|h| open.contains(h)),
+                    Some(want) => ev.extra.get(OUTCOME).map(String::as_str) == Some(want),
+                }
                 && q.secret_ref
                     .as_deref()
                     .is_none_or(|s| ev.secret_ref.as_deref().is_some_and(|r| r.contains(s)))

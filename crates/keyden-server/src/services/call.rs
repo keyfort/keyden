@@ -5,10 +5,17 @@
 //! it was authorized: nothing can be sent without one, and only the
 //! authorization code creates them.
 
+use crate::services::forward;
 use crate::services::registry::Service;
 use crate::state::AppState;
 use axum::{body::Bytes, http::HeaderMap};
-use keyden_core::{payload::Payload, policy, token::GrantScope};
+use keyden_core::{
+    mcp::canonical_json_bytes,
+    payload::Payload,
+    policy,
+    receipt::{sha256_hex, RequestFacts},
+    token::GrantScope,
+};
 use keyden_types::RequestContext;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,13 +43,65 @@ pub(crate) struct Action {
     /// `MCP /tools/refund_charge`.
     pub(crate) method: String,
     pub(crate) path: String,
-    /// Identifies the exact request in approvals and receipts.
+    /// The exact request, as receipts describe it.
+    pub(crate) facts: RequestFacts,
+    /// Identifies the exact request in approvals, receipts, and the audit log.
     pub(crate) request_hash: String,
-    pub(crate) body_sha256: String,
     /// The body as policy sees it.
     pub(crate) payload: Payload,
-    /// Headers the request hash covers.
+    /// Headers the request hash covers, for an approver to read.
     pub(crate) headers: BTreeMap<String, String>,
+}
+
+/// What an MCP request adds to the description of a call.
+pub(crate) struct McpContent<'a> {
+    pub(crate) params: &'a serde_json::Value,
+    /// Digest of the tool's definition, when it is known.
+    pub(crate) tool_schema: Option<String>,
+}
+
+impl Action {
+    /// Describe `call` as `target`. `label` is the method and path to show
+    /// to people.
+    pub(crate) fn new(
+        call: Call<'_>,
+        target: policy::Action,
+        label: (&str, &str),
+        payload: Payload,
+        mcp: Option<McpContent<'_>>,
+    ) -> Self {
+        let service = call.service;
+        let covered = forward::covered_headers(call.headers);
+        let (params, tool_schema) = match mcp {
+            Some(m) => (Some(m.params), m.tool_schema),
+            None => (None, None),
+        };
+        let facts = RequestFacts {
+            method: call.method.to_string(),
+            upstream: format!(
+                "{}://{}:{}{}",
+                service.scheme, service.host, service.port, call.path
+            ),
+            action: format!("{} {}{}", target.method, target.host, target.path),
+            query_sha256: call.query.map(|q| sha256_hex(q.as_bytes())),
+            body_sha256: sha256_hex(call.body),
+            params_sha256: params.map(|p| sha256_hex(&canonical_json_bytes(p))),
+            tool_schema,
+            headers: covered
+                .iter()
+                .map(|(name, value)| (name.clone(), sha256_hex(value)))
+                .collect(),
+        };
+        Self {
+            method: label.0.to_string(),
+            path: label.1.to_string(),
+            request_hash: facts.hash(),
+            facts,
+            target,
+            payload,
+            headers: forward::readable(&covered),
+        }
+    }
 }
 
 pub(crate) struct Approved {

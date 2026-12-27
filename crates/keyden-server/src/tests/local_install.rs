@@ -275,7 +275,8 @@ async fn operator_approves_the_exact_request_an_agent_made() {
     assert!(after["bound_request"].get("body").is_none());
     for file in ["state/approvals.json", "state/audit.jsonl"] {
         let text = std::fs::read_to_string(l.dir.join(file)).unwrap();
-        assert!(!text.contains("4200"), "{file} kept the body");
+        // Not the number: a hash or a timestamp can contain its digits.
+        assert!(!text.contains("amount"), "{file} kept the body");
         assert!(!text.contains("sk_demo"), "{file} holds the key");
     }
 

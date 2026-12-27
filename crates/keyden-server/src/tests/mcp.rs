@@ -471,6 +471,25 @@ services:
             .unwrap();
     assert_eq!(tamper.status(), 403);
 
+    // So does the same tool call sent with a query, which the approver never
+    // saw, or to another path than the MCP endpoint.
+    for (path, status) in [("?admin=1", 403), ("/admin", 400)] {
+        let resp = client
+            .post(format!("{base}/p/stripe-mcp{path}"))
+            .bearer_auth(&tok_a)
+            .header(services::APPROVAL_ID_HEADER, &approval_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "refund_charge", "arguments": { "amount": 25000, "currency": "usd" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+    }
+
     // Canonical replay with reordered JSON keys succeeds and burns the single-use grant!
     let replay = client
             .post(format!("{base}/p/stripe-mcp"))
@@ -486,6 +505,14 @@ services:
             .await
             .unwrap();
     assert_eq!(replay.status(), 200);
+    let jws = replay.headers()[receipt::RECEIPT_HEADER].to_str().unwrap();
+    let claims = keyden_core::token::verify_receipt_with_jwks(jws, &jwks).unwrap();
+    let request = &claims["request"];
+    assert_eq!(request["method"], "POST");
+    let action = request["action"].as_str().unwrap();
+    assert!(action.starts_with("MCP ") && action.ends_with("/tools/refund_charge"));
+    assert!(request["params_sha256"].is_string());
+    assert!(request["tool_schema"].is_string());
 
     // 8. Per-tool action quota (`2/hour` on `allow-small-refunds`): 2nd small refund passes, 3rd returns 429 / -32029!
     let small2 = client

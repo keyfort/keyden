@@ -42,6 +42,15 @@ impl ApiError {
         self
     }
 
+    /// Add one detail and keep the others.
+    pub(crate) fn with_detail(mut self, name: &str, value: serde_json::Value) -> Self {
+        let mut all = self.details.take().map_or_else(|| json!({}), |d| *d);
+        if let Some(map) = all.as_object_mut() {
+            map.insert(name.to_string(), value);
+        }
+        self.with_details(all)
+    }
+
     pub(crate) fn retry_after(mut self, secs: u64) -> Self {
         self.headers.push((header::RETRY_AFTER, secs.to_string()));
         self
@@ -102,6 +111,17 @@ pub(crate) fn forbidden(request_id: &str, message: impl Into<String>) -> ApiErro
 
 pub(crate) fn conflict(request_id: &str, message: impl Into<String>) -> ApiError {
     api_error(request_id, StatusCode::CONFLICT, "CONFLICT", message)
+}
+
+/// No record, no access. Otherwise filling the disk would be a way to act
+/// without a trace.
+pub(crate) fn audit_unavailable(request_id: &str) -> ApiError {
+    api_error(
+        request_id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AUDIT_UNAVAILABLE",
+        "the audit log cannot be written, so nothing is allowed until it can",
+    )
 }
 
 /// Keyden failed, not the caller.

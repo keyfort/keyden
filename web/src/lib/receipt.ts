@@ -3,6 +3,7 @@
 //   - typ === "keyden-receipt"
 //   - aud === "keyden-receipt"
 //   - alg === "EdDSA"
+//   - the right format, and a request_hash that fits the request described
 //   - Ed25519 signature verified against matching kid in /.well-known/jwks.json
 
 import type { JwksResponse } from "../api/client";
@@ -29,6 +30,37 @@ function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
 function decodeJsonPart(part: string): Record<string, unknown> {
   const text = new TextDecoder().decode(base64UrlToBytes(part));
   return JSON.parse(text) as Record<string, unknown>;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Mirrors `keyden_core::receipt::check_claims`. Returns what is wrong.
+async function checkClaims(payload: Record<string, unknown>): Promise<string | null> {
+  if (payload.receipt !== "keyden-action-v1") return "This is not a keyden-action-v1 receipt.";
+  const r = (payload.request ?? {}) as Record<string, unknown>;
+  const headers = r.headers as Record<string, unknown> | undefined;
+  const names = headers && typeof headers === "object" ? Object.keys(headers).sort() : null;
+  const lines: unknown[] = [
+    r.method,
+    r.upstream,
+    r.action,
+    r.query_sha256 ?? "-",
+    r.params_sha256 ? `params:${String(r.params_sha256)}` : `body:${String(r.body_sha256)}`,
+    r.tool_schema ?? "-",
+    ...(names ?? []).map((n) => `${n}:${String(headers?.[n])}`),
+  ];
+  const wellFormed =
+    names !== null &&
+    names.every((n) => !n.includes(":")) &&
+    lines.every((l) => typeof l === "string" && !l.includes("\n"));
+  if (!wellFormed) return "The receipt does not describe its request completely.";
+  const hash = await sha256Hex(["keyden-request-v1", ...lines].join("\n"));
+  return hash === r.request_hash
+    ? null
+    : "The request hash does not match the request in the receipt.";
 }
 
 export async function verifyKeydenReceipt(
@@ -97,6 +129,10 @@ export async function verifyKeydenReceipt(
     const ok = await crypto.subtle.verify("Ed25519", key, signature, signingInput);
     if (!ok) {
       return { valid: false, reason: "Ed25519 cryptographic signature verification FAILED.", header, payload, kid };
+    }
+    const problem = await checkClaims(payload);
+    if (problem) {
+      return { valid: false, reason: problem, header, payload, kid };
     }
     return {
       valid: true,

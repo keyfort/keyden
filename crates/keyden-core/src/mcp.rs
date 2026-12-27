@@ -360,6 +360,14 @@ pub fn parse_request(body: &[u8]) -> Result<McpRequest, McpError> {
         }
     };
 
+    if has_inexact_number(&params) {
+        return Err(McpError::new(
+            McpErrorCode::InvalidRequest,
+            "a number in params is larger than 2^53 - 1: send it as text",
+            id,
+        ));
+    }
+
     let kind = match method {
         "initialize"
         | "notifications/initialized"
@@ -493,56 +501,26 @@ pub fn validate_headers(req: &McpRequest, headers: McpRequestHeaders<'_>) -> Res
 
 // ---------- Canonical JSON, Request Hashing & Schema Digests ----------
 
-/// Recursively sort all JSON object keys (`BTreeMap`) and serialize compactly.
+/// `value` as RFC 8785 (JCS) JSON, so that key order and whitespace do not
+/// change a hash.
 #[must_use]
 pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    let normalized = canonicalize_value(value);
-    serde_json::to_vec(&normalized).unwrap_or_default()
+    serde_json_canonicalizer::to_vec(value)
+        .expect("a JSON value has string keys and finite numbers")
 }
 
-fn canonicalize_value(value: &Value) -> Value {
+/// The largest whole number that JCS can tell from its neighbors.
+const MAX_EXACT: f64 = 9_007_199_254_740_991.0;
+
+/// JCS writes numbers as doubles, where large ones run together. An approval
+/// of one would then fit another.
+fn has_inexact_number(value: &Value) -> bool {
     match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&str, Value> = map
-                .iter()
-                .map(|(k, v)| (k.as_str(), canonicalize_value(v)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.to_string(), v);
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
-        other => other.clone(),
+        Value::Number(n) => n.as_f64().is_none_or(|f| f.abs() > MAX_EXACT),
+        Value::Array(items) => items.iter().any(has_inexact_number),
+        Value::Object(map) => map.values().any(has_inexact_number),
+        _ => false,
     }
-}
-
-/// Canonical tamper-proof approval binding hash for MCP invocations:
-/// `sha256("MCP\n{host}\n{action_path}\n{canonical_json(params)}\n{schema_digest}")`.
-///
-/// Whitespace and key-order differences in JSON-RPC replays produce the same
-/// hash, while any semantic argument change or pinned tool schema mutation
-/// changes the hash and fails closed.
-#[must_use]
-pub fn mcp_request_hash(
-    host: &str,
-    action_path: &str,
-    params: &Value,
-    schema_digest: Option<&str>,
-) -> String {
-    let mut h = Sha256::new();
-    h.update(b"MCP\n");
-    h.update(host.as_bytes());
-    h.update(b"\n");
-    h.update(action_path.as_bytes());
-    h.update(b"\n");
-    h.update(canonical_json_bytes(params));
-    h.update(b"\n");
-    if let Some(d) = schema_digest {
-        h.update(d.as_bytes());
-    }
-    hex::encode(h.finalize())
 }
 
 /// Compute the canonical SHA-256 digest of a tool definition's prompt surface:
@@ -1036,31 +1014,43 @@ mod tests {
     }
 
     #[test]
-    fn canonical_hash_is_key_order_invariant_and_tamper_sensitive() {
-        let p1 = json!({"name": "refund_charge", "arguments": {"currency": "usd", "amount": 500}});
-        let p2 = json!({"arguments": {"amount": 500, "currency": "usd"}, "name": "refund_charge"});
-        let p3 = json!({"name": "refund_charge", "arguments": {"currency": "usd", "amount": 501}});
-
-        let h1 = mcp_request_hash("mcp.stripe.internal", "/tools/refund_charge", &p1, None);
-        let h2 = mcp_request_hash("mcp.stripe.internal", "/tools/refund_charge", &p2, None);
-        let h3 = mcp_request_hash("mcp.stripe.internal", "/tools/refund_charge", &p3, None);
-        assert_eq!(h1, h2);
-        assert_ne!(h1, h3);
-
-        // Binding a schema digest also changes the hash if the schema mutates
-        let h_pin_a = mcp_request_hash(
-            "mcp.stripe.internal",
-            "/tools/refund_charge",
-            &p1,
-            Some("sha256:aaaa"),
+    fn canonical_json_follows_rfc_8785() {
+        let canonical = |text: &str| {
+            let value: Value = serde_json::from_str(text).unwrap();
+            String::from_utf8(canonical_json_bytes(&value)).unwrap()
+        };
+        assert_eq!(
+            canonical(r#"{ "b": {"y": 1, "x": [2, 1]}, "a": "\u00e9" }"#),
+            r#"{"a":"é","b":{"x":[2,1],"y":1}}"#
         );
-        let h_pin_b = mcp_request_hash(
-            "mcp.stripe.internal",
-            "/tools/refund_charge",
-            &p1,
-            Some("sha256:bbbb"),
+        // RFC 8785, section 3.2.2 and appendix B.
+        assert_eq!(
+            canonical("[333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001, 1.0]"),
+            "[333333333.3333333,1e+30,4.5,0.002,1e-27,1]"
         );
-        assert_ne!(h_pin_a, h_pin_b);
+        // Section 3.2.3: by UTF-16 code unit, not by code point.
+        assert_eq!(
+            canonical("{\"\u{fb33}\": 1, \"\u{1f600}\": 2}"),
+            "{\"\u{1f600}\":2,\"\u{fb33}\":1}"
+        );
+    }
+
+    #[test]
+    fn numbers_that_run_together_are_refused() {
+        let call = |n: &str| {
+            parse_request(
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"t","arguments":{{"ids":[{n}]}}}}}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        for exact in ["9007199254740991", "-9007199254740991", "0.5", "1e15"] {
+            assert!(call(exact).is_ok(), "{exact}");
+        }
+        for inexact in ["9007199254740992", "9007199254740993", "-1e17", "1e300"] {
+            assert!(call(inexact).is_err(), "{inexact}");
+        }
     }
 
     #[test]

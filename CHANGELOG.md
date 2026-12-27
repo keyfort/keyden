@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- The receipt format is new, and earlier receipts and pending approvals are not
+  supported. A receipt lists the covered headers by name and hash, so the
+  request hash can be recomputed. Refused calls have `status: null` instead of
+  `0`. See RFC-0006
+- MCP calls are hashed as RFC 8785 JSON, and refused if a number in `params` is
+  beyond ±(2^53 − 1)
+- An MCP service only answers at its own address, `/p/{service}`. Policy judges
+  the message and never saw a longer path
 - Policy, services, and operator role files with a field that does not exist
   are refused, and so are two rules with the same name in one file. A misspelled
   restriction used to be ignored, which made the rule wider. The broker does
@@ -51,6 +59,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `examples/policies` replaces the top-level `policies` directory
 
 ### Added
+- A call is in the audit log before it is sent (`secret.proxy.started`), and is
+  refused if that fails. `secret.proxy` says how it ended: `answered`,
+  `not_sent`, or `unknown`. Calls that were open when the broker stopped are
+  marked when it starts again
+- `keyden audit query --outcome unknown`, and the same filter in the console
+- A receipt for calls that got no answer, and `receipt.failed` in the audit log
+  if one cannot be signed
+- `keyden receipt verify --body --query --header` checks that a receipt belongs
+  to a request
+- RFC-0006 defines what an approval covers and what a receipt proves, with test
+  vectors
 - A local install that needs no configuration: `keyden start` creates
   `~/.keyden` and runs the broker. `stop`, `status`, `logs`, `init`, `ui`,
   and `doctor` go with it

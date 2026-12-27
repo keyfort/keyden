@@ -15,9 +15,10 @@
 //!   proxy` + `access.actions` capability patterns
 //!   (`"METHOD host/path-glob"`) + `access.upstreams` egress rules.
 //! - `approval_binding: exact_request` rules pause the HTTP call,
-//!   open a single-use approval bound to `sha256(method\nhost\npath\n
-//!   query\nsha256(body))` and the caller's headers, and resume it immediately when quorum is
+//!   open a single-use approval bound to the request's hash
+//!   (`keyden_core::receipt`), and resume it immediately when quorum is
 //!   met — changing any of it changes the hash and fails closed.
+//! - Nothing is sent before the audit log says that it will be.
 //! - The caller's `Authorization` header (keyden token) and any header
 //!   or query parameter colliding with the injected credential are
 //!   stripped; the backend credential is injected broker-side and
@@ -47,6 +48,7 @@ pub(crate) use admin::{
     admin_service_catalog, admin_set_secret, CONFIG_WRITE_LOCK,
 };
 pub(crate) use gateway::{check, handle, handle_address};
+pub(crate) use receipts::close_interrupted;
 #[cfg(test)]
 pub(crate) use registry::APPROVAL_ID_HEADER;
 pub(crate) use registry::{Service, ServiceCredential, ServiceRegistry};

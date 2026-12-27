@@ -233,13 +233,16 @@ The approval covers the method, host, path, query, body, and every header that c
 
 The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. On success the response carries `X-Keyden-Approval-Id`; the bound grant is single-use. `412` = approval denied/expired; `429` = wait cap or queue full.
 
-**Receipts** — every gateway response includes `X-Keyden-Receipt`, a compact JWS (`header.payload.sig`) binding `{request_id, principal, action, upstream, status, audit_hash, jti}`. Verify offline:
+**Receipts**: `X-Keyden-Receipt` is a compact JWS that says who called, what exactly was sent, which rule and which people allowed it, and what became of it. It holds hashes, never values. [RFC-0006](docs/rfc/0006-approvals-and-receipts.md) defines it, with test vectors.
 
 ```
 keyden receipt verify <jws> [--jwks FILE|URL] [--audit-log audit.jsonl]
+                            [--query TEXT] [--body TEXT|@FILE] [--header 'Name: value']
 ```
 
-`--audit-log` replays the hash chain and matches `audit_hash` to a sealed log event. Denied requests return a signed `deny`/`deny_egress` receipt in the error body's `details.receipt`.
+`--query`, `--body`, and `--header` check that the receipt belongs to that request. `--audit-log` checks the hash chain and finds the call in it.
+
+When Keyden answers instead of the API, the receipt is in `error.details.receipt`: a refused call, an exceeded quota, or a call that got no answer. For the last one, `error.details.outcome` is `not_sent` or `unknown`. After `unknown`, the call may have taken effect, so do not simply repeat a write.
 
 ### 2.3c Agent sessions (RFC-0003)
 
@@ -371,7 +374,7 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 | `/admin/v1/approvals` | GET | List pending approvals (cursor-paginated) |
 | `/admin/v1/approvals/{id}/decision` | POST | Approve/deny (idempotency-key required) |
 | `/admin/v1/agents` | GET | List registered agent principals + attributes (cursor-paginated) |
-| `/admin/v1/audit` | GET | Query audit events, newest first (filterable, cursor-paginated) |
+| `/admin/v1/audit` | GET | Query audit events, newest first (filterable, cursor-paginated). `outcome=unknown` finds calls that got no answer, `outcome=open` calls that have not ended |
 | `/admin/v1/audit/verify` | GET | Verify hash-chain integrity |
 | `/admin/v1/connectors` | GET | Connector health/status |
 | `/admin/v1/principals/{id}/disable` | POST | Disable a workload/agent identity |
@@ -387,7 +390,7 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 
 ### Audit export
 
-The JSONL audit log (`KEYDEN_AUDIT_LOG`) is the durable, hash-chained record. For SIEM/shipping, `KEYDEN_AUDIT_EXPORT` fans every sealed event out to additional sinks in near-real-time:
+The JSONL audit log (`KEYDEN_AUDIT_LOG`) is the durable, hash-chained record. Each call to a service has two entries: `secret.proxy.started` before it is sent, and `secret.proxy` with its `outcome` when it ends. For SIEM/shipping, `KEYDEN_AUDIT_EXPORT` fans every sealed event out to additional sinks in near-real-time:
 
 ```
 KEYDEN_AUDIT_EXPORT="stdout,file:/var/log/keyden/audit-export.jsonl:104857600,webhook:https://siem.example.com/keyden"

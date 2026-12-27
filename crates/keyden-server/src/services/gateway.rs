@@ -10,7 +10,7 @@ use crate::services::credential::{
 };
 use crate::services::forward;
 use crate::services::mcp::handle_mcp;
-use crate::services::receipts::{quota_exceeded, record_call, refuse};
+use crate::services::receipts::{perform, quota_exceeded, refuse, InFlight, Outcome};
 use crate::services::registry::{
     Service, ServiceCredential, ServiceProtocol, APPROVAL_ID_HEADER, DEFAULT_BOUND_TTL_SECS,
     MAX_BOUND_TTL_SECS, MAX_REQ_BODY,
@@ -498,7 +498,7 @@ async fn check_quota(
 async fn dispatch(
     call: Call<'_>,
     credential: &RenderedCredential,
-) -> Result<reqwest::Response, ApiError> {
+) -> Result<reqwest::Response, SendError> {
     let Call {
         state,
         ctx,
@@ -542,7 +542,14 @@ async fn dispatch(
 
     req.send().await.map_err(|e| {
         let is_timeout = e.is_timeout();
-        api_error(
+        // Without a connection nothing left this machine. After that, the
+        // API may have acted even though no answer came.
+        let outcome = if e.is_connect() || e.is_builder() {
+            Outcome::NotSent
+        } else {
+            Outcome::Unknown
+        };
+        let error = api_error(
             &ctx.request_id,
             if is_timeout {
                 StatusCode::GATEWAY_TIMEOUT
@@ -556,13 +563,34 @@ async fn dispatch(
             },
             // The URL can hold a query credential, so it stays out.
             format!("upstream request failed: {}", e.without_url()),
-        )
+        );
+        SendError { error, outcome }
     })
 }
 
-/// Fetch the credential and send the call. The permit is unused here on
-/// purpose: needing one is what stops an unauthorized call from compiling.
-pub(crate) async fn send(call: Call<'_>, _permit: &Permit) -> Result<UpstreamExchange, ApiError> {
+/// Why a call got no usable answer, and what became of it.
+pub(crate) struct SendError {
+    pub(crate) error: ApiError,
+    pub(crate) outcome: Outcome,
+}
+
+/// Everything that can fail before the request goes out.
+impl From<ApiError> for SendError {
+    fn from(error: ApiError) -> Self {
+        Self {
+            error,
+            outcome: Outcome::NotSent,
+        }
+    }
+}
+
+/// Fetch the credential and send the call. The record is unused here on
+/// purpose: needing one, which needs a permit, is what stops an unauthorized
+/// or unrecorded call from compiling.
+pub(crate) async fn send(
+    call: Call<'_>,
+    _record: &InFlight,
+) -> Result<UpstreamExchange, SendError> {
     let Call {
         state,
         ctx,
@@ -627,9 +655,21 @@ pub(crate) async fn send(call: Call<'_>, _permit: &Permit) -> Result<UpstreamExc
             {
                 Ok(rendered) => {
                     credential_headers = rendered;
-                    upstream_resp = dispatch(call, &credential_headers).await?;
+                    upstream_resp = dispatch(call, &credential_headers).await.map_err(|e| {
+                        // The first attempt did reach the API, which refused it.
+                        let outcome = match e.outcome {
+                            Outcome::NotSent => Outcome::Answered(401),
+                            other => other,
+                        };
+                        SendError { outcome, ..e }
+                    })?;
                 }
-                Err(e) if e.code == "OAUTH_RECONNECT" => return Err(e),
+                Err(error) if error.code == "OAUTH_RECONNECT" => {
+                    return Err(SendError {
+                        error,
+                        outcome: Outcome::Answered(401),
+                    })
+                }
                 Err(_) => {}
             }
         }
@@ -744,31 +784,16 @@ pub(crate) fn graphql_policy_path(full_path: &str, body: &[u8]) -> String {
 /// A call to a REST or GraphQL service.
 async fn handle_http(call: Call<'_>) -> Result<Response, ApiError> {
     let payload = read_payload(call.ctx, call.headers, call.query, call.body)?;
-    let headers = forward::bound_headers(call.headers);
-    let request_hash = crate::receipt::action_request_hash(
-        call.method,
-        &call.service.host,
-        call.path,
-        call.query,
-        call.body,
-    );
-    let action = Action {
-        target: policy::Action {
-            method: call.method.to_string(),
-            host: call.service.host.clone(),
-            path: graphql_policy_path(call.path, call.body),
-        },
+    let target = policy::Action {
         method: call.method.to_string(),
-        path: call.path.to_string(),
-        request_hash: forward::bind_headers(request_hash, &headers),
-        body_sha256: crate::receipt::sha256_hex(call.body),
-        payload,
-        headers,
+        host: call.service.host.clone(),
+        path: graphql_policy_path(call.path, call.body),
     };
+    let action = Action::new(call, target, (call.method, call.path), payload, None);
 
     let permit = authorize(call, &action).await?;
-    let exchange = send(call, &permit).await?;
-    let receipt = record_call(call, &action, &permit, &exchange, &[]).await;
+    let (exchange, record) = perform(call, &action, permit).await?;
+    let receipt = record.answered(call, &action, &exchange, &[]).await;
     Ok(exchange.stream(receipt))
 }
 

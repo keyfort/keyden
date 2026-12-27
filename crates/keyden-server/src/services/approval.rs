@@ -116,7 +116,7 @@ pub(crate) async fn request_approval(
             Some(q) if !q.is_empty() => format!("{}?{q}", action.path),
             _ => action.path.clone(),
         },
-        body_sha256: action.body_sha256.clone(),
+        body_sha256: action.facts.body_sha256.clone(),
         headers: action.headers.clone(),
         body: BodyPreview::new(
             call.body,

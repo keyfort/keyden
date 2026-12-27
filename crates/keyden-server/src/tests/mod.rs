@@ -8,6 +8,7 @@ mod local_install;
 mod mcp;
 mod oauth_flow;
 mod rbac;
+mod receipts;
 mod security;
 mod sessions;
 mod tls;

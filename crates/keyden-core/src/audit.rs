@@ -9,6 +9,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
+/// Written before a call to a service is sent.
+pub const CALL_STARTED: &str = "secret.proxy.started";
+/// Written when that call ends. `extra` links it to the first entry.
+pub const CALL_ENDED: &str = "secret.proxy";
+/// `extra` key in [`CALL_ENDED`]: the hash of its [`CALL_STARTED`] entry.
+pub const STARTED_HASH: &str = "started_hash";
+/// `extra` key in [`CALL_ENDED`]: `answered`, `not_sent`, or `unknown`.
+pub const OUTCOME: &str = "outcome";
+
 /// Canonical JSON serialization for hashing — deterministic key order.
 pub fn canonical_json<T: Serialize>(v: &T) -> serde_json::Result<String> {
     // serde_json preserves struct field order; BTreeMap sorts map keys.
@@ -66,6 +75,24 @@ impl AuditEvent {
     /// Attach a detail. Never a secret value.
     pub fn set(&mut self, name: &str, value: impl Into<String>) -> &mut Self {
         self.extra.insert(name.to_string(), value.into());
+        self
+    }
+
+    /// Turn a [`CALL_STARTED`] entry into the entry for its end.
+    #[must_use]
+    pub fn ended(mut self, started_hash: &str) -> Self {
+        self.event = CALL_ENDED.into();
+        self.hash = None;
+        self.prev_hash = None;
+        self.set(STARTED_HASH, started_hash);
+        self
+    }
+
+    /// Say that nobody knows what the API did, and why.
+    #[must_use]
+    pub fn unknown(mut self, reason: &str) -> Self {
+        self.ts = rfc3339_now();
+        self.set(OUTCOME, "unknown").set("reason", reason);
         self
     }
 

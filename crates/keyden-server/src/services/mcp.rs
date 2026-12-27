@@ -9,10 +9,9 @@ use crate::mcp_gateway::{
     api_error_to_mcp_response, extract_mcp_headers, filter_discovery_response, mcp_error_response,
     MAX_DISCOVERY_RESP_BYTES, MCP_SESSION_ID_HEADER,
 };
-use crate::services::call::{Action, Call, Permit};
-use crate::services::forward;
-use crate::services::gateway::{authorize, read_bounded_response, respond, send, UpstreamExchange};
-use crate::services::receipts::{record_call, refuse};
+use crate::services::call::{Action, Call, McpContent, Permit};
+use crate::services::gateway::{authorize, read_bounded_response, respond, UpstreamExchange};
+use crate::services::receipts::{perform, refuse};
 use axum::{body::Body, response::Response};
 use keyden_core::mcp::{self, ListKind, McpError, McpErrorCode, McpMethodKind, McpRequest};
 use keyden_core::payload::Payload;
@@ -34,6 +33,12 @@ impl From<McpError> for Refusal {
 }
 
 pub(crate) async fn handle_mcp(call: Call<'_>) -> Response {
+    // Policy judges the message, not the path, so there is only one path.
+    if call.path != "/" && call.path != call.service.path_prefix {
+        let message = format!("call the MCP server at /p/{}", call.service_name);
+        let error = McpError::new(McpErrorCode::InvalidRequest, message, None);
+        return finish(call, "invalid", None, Err(error.into()));
+    }
     // GET opens the server's event stream and DELETE ends the session.
     if matches!(call.method, "GET" | "DELETE") {
         let result = session_call(call).await;
@@ -93,13 +98,15 @@ async fn session_call(call: Call<'_>) -> Result<Response, Refusal> {
     let permit = authorize_lifecycle(call, &action, call.method)
         .await
         .map_err(Refusal::Denied)?;
-    let exchange = send(call, &permit).await.map_err(Refusal::Failed)?;
+    let (exchange, record) = perform(call, &action, permit)
+        .await
+        .map_err(Refusal::Failed)?;
     if let Some(id) = session.filter(|_| call.method == "DELETE") {
         let mut sessions = call.state.mcp.sessions.lock().unwrap();
         sessions.remove(call.service_name, id);
     }
     let extra = [("protocol", "mcp".to_string())];
-    let receipt = record_call(call, &action, &permit, &exchange, &extra).await;
+    let receipt = record.answered(call, &action, &exchange, &extra).await;
     Ok(exchange.stream(receipt))
 }
 
@@ -153,7 +160,9 @@ async fn lifecycle(
     let permit = authorize_lifecycle(call, &action, &request.method)
         .await
         .map_err(Refusal::Denied)?;
-    let mut exchange = send(call, &permit).await.map_err(Refusal::Failed)?;
+    let (mut exchange, record) = perform(call, &action, permit)
+        .await
+        .map_err(Refusal::Failed)?;
     claim_session(call, &exchange);
 
     let mut extra = vec![
@@ -161,13 +170,17 @@ async fn lifecycle(
         ("protocol", "mcp".to_string()),
     ];
     let Some(list) = list else {
-        let receipt = record_call(call, &action, &permit, &exchange, &extra).await;
+        let receipt = record.answered(call, &action, &exchange, &extra).await;
         return Ok(exchange.stream(receipt));
     };
 
-    let raw = read_bounded_response(&mut exchange.raw_resp, MAX_DISCOVERY_RESP_BYTES)
-        .await
-        .map_err(|e| McpError::new(McpErrorCode::InvalidRequest, e, request.id.clone()))?;
+    let raw = match read_bounded_response(&mut exchange.raw_resp, MAX_DISCOVERY_RESP_BYTES).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            record.answered(call, &action, &exchange, &extra).await;
+            return Err(McpError::new(McpErrorCode::InvalidRequest, e, request.id.clone()).into());
+        }
+    };
     // Remove the credential before anything else looks at the reply.
     let clean = exchange.needle_set.scrub_bytes(&raw);
     let is_sse = exchange
@@ -182,7 +195,7 @@ async fn lifecycle(
     if report.filtered_drift > 0 {
         extra.push(("mcp_items_drift_blocked", report.filtered_drift.to_string()));
     }
-    let receipt = record_call(call, &action, &permit, &exchange, &extra).await;
+    let receipt = record.answered(call, &action, &exchange, &extra).await;
     let body = Body::from(report.body);
     Ok(respond(exchange.status, exchange.headers, receipt, body))
 }
@@ -195,25 +208,18 @@ async fn invoke(call: Call<'_>, request: &McpRequest) -> Result<Response, Refusa
         .to_action(&service.host)?
         .expect("only session and discovery calls have no action");
     let schema = pinned_schema(call, request)?;
-    let headers = forward::bound_headers(call.headers);
-    let request_hash = mcp::mcp_request_hash(
-        &service.host,
-        &target.path,
-        &request.params,
-        schema.as_deref(),
-    );
-    let action = Action {
-        method: "MCP".into(),
-        path: target.path.clone(),
-        target,
-        request_hash: forward::bind_headers(request_hash, &headers),
-        body_sha256: crate::receipt::sha256_hex(call.body),
-        payload: Payload::Fields(request.predicate_body()),
-        headers,
+    let path = target.path.clone();
+    let content = McpContent {
+        params: &request.params,
+        tool_schema: schema.clone(),
     };
+    let payload = Payload::Fields(request.predicate_body());
+    let action = Action::new(call, target, ("MCP", &path), payload, Some(content));
 
     let permit = authorize(call, &action).await.map_err(Refusal::Denied)?;
-    let exchange = send(call, &permit).await.map_err(Refusal::Failed)?;
+    let (exchange, record) = perform(call, &action, permit)
+        .await
+        .map_err(Refusal::Failed)?;
     claim_session(call, &exchange);
 
     let mut extra = vec![
@@ -226,7 +232,7 @@ async fn invoke(call: Call<'_>, request: &McpRequest) -> Result<Response, Refusa
     if let Some(digest) = schema {
         extra.push(("tool_schema_sha256", digest));
     }
-    let receipt = record_call(call, &action, &permit, &exchange, &extra).await;
+    let receipt = record.answered(call, &action, &exchange, &extra).await;
     Ok(exchange.stream(receipt))
 }
 
@@ -253,24 +259,16 @@ fn pinned_schema(call: Call<'_>, request: &McpRequest) -> Result<Option<String>,
 /// Describe a session or discovery call, which touches no tool.
 fn lifecycle_action(call: Call<'_>, mcp_method: &str, params: Option<&Value>) -> Action {
     let path = format!("/lifecycle/{mcp_method}");
-    let host = &call.service.host;
-    let request_hash = match params {
-        Some(params) => mcp::mcp_request_hash(host, &path, params, None),
-        None => crate::receipt::action_request_hash("MCP", host, &path, call.query, call.body),
-    };
-    Action {
-        target: policy::Action {
-            method: "MCP".into(),
-            host: host.clone(),
-            path: path.clone(),
-        },
+    let target = policy::Action {
         method: "MCP".into(),
-        path,
-        request_hash,
-        body_sha256: crate::receipt::sha256_hex(call.body),
-        payload: Payload::Empty,
-        headers: Default::default(),
-    }
+        host: call.service.host.clone(),
+        path: path.clone(),
+    };
+    let content = params.map(|params| McpContent {
+        params,
+        tool_schema: None,
+    });
+    Action::new(call, target, ("MCP", &path), Payload::Empty, content)
 }
 
 /// Allow a session or discovery call when the caller may use anything on

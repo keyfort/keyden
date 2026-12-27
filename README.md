@@ -142,6 +142,8 @@ them. Know the limits:
   use a login of their own, which Keyden cannot see or control.
 - **A receipt proves the decision, not the reply.** It covers who asked, what
   exactly was sent, who approved it, and the status that came back.
+  [RFC-0006](docs/rfc/0006-approvals-and-receipts.md) says what it does not
+  prove.
 - **The broker holds a key in memory** while it makes a call.
 - **`keyden run --secret` and `keyden get` hand out the real secret.** They exist
   for older jobs, and only work where a policy allows it.
@@ -164,7 +166,8 @@ The [threat model](docs/THREAT-MODEL.md) has the detail.
   the headers that matter.
   Changing any of it needs a new approval. A rule can require several approvers.
 - **Receipts** are Ed25519 signatures linked to a hash-chained audit log.
-  `keyden receipt verify` checks both.
+  `keyden receipt verify` checks both. A call is in the log before it is sent, so
+  one that got no answer is there too: `keyden audit query --outcome unknown`.
 - **MCP** servers work the same way, with rules per tool and argument, and an
   alert when a tool's definition changes.
 - **Keys** stay where you keep them: the OS keychain, AWS Secrets Manager, or

@@ -4,7 +4,7 @@
 //! re-hashes the whole chain. This is the durable form of the in-memory
 //! chain primitives in `audit.rs`.
 
-use crate::audit::{event_hash, verify_chain, AuditEvent};
+use crate::audit::{event_hash, verify_chain, AuditEvent, CALL_ENDED, CALL_STARTED, STARTED_HASH};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -117,6 +117,33 @@ fn last_hash_on_disk(path: &Path) -> Result<Option<String>, AuditLogError> {
         last = ev.hash.clone();
     }
     Ok(last)
+}
+
+/// Calls that were about to be sent and have no recorded end.
+pub fn open_calls(path: &Path) -> Result<Vec<AuditEvent>, AuditLogError> {
+    let io = |e| AuditLogError::Io(path.to_path_buf(), e);
+    let reader = BufReader::new(File::open(path).map_err(io)?);
+    // In the order they started.
+    let mut open: Vec<AuditEvent> = Vec::new();
+    for (i, line) in reader.lines().enumerate() {
+        let line = line.map_err(io)?;
+        // Cheap test first: most lines are neither kind.
+        if !line.contains(CALL_ENDED) {
+            continue;
+        }
+        let ev: AuditEvent = serde_json::from_str(&line)
+            .map_err(|e| AuditLogError::Corrupt(i + 1, e.to_string()))?;
+        if ev.event == CALL_STARTED {
+            open.push(ev);
+        } else if ev.event == CALL_ENDED {
+            let start = ev.extra.get(STARTED_HASH);
+            // The match is almost always among the latest.
+            if let Some(at) = open.iter().rposition(|s| s.hash.as_ref() == start) {
+                open.remove(at);
+            }
+        }
+    }
+    Ok(open)
 }
 
 /// Read and verify an entire audit log file. Returns event count.

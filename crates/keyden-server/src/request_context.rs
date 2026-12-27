@@ -2,13 +2,13 @@
 
 use crate::audit::record_audit;
 use crate::authn::{resolve_principal, AuthMethod, CallerAuth};
-use crate::error::{api_error, forbidden, rate_limited, ApiError};
+use crate::error::{forbidden, rate_limited, ApiError};
 use crate::limits::REQUESTS_PER_MINUTE;
 use crate::state::AppState;
 use crate::tls::{CertThumbprint, MtlsConnectInfo};
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderValue, Method, StatusCode},
+    http::{HeaderValue, Method},
     middleware::Next,
     response::IntoResponse,
     response::Response,
@@ -172,16 +172,9 @@ async fn admit(
     let key = format!("req:{}", ctx.principal.id);
     let budget = spend(state, &key, request_id, event).await?;
 
-    // No record, no access. Otherwise filling the disk would be a way to
-    // act without a trace.
     if let Some(event) = request_event(&ctx, &peer, &req, method, session.as_ref()) {
         if record_audit(state, event).await.is_none() {
-            return Err(api_error(
-                request_id,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "AUDIT_UNAVAILABLE",
-                "the audit log cannot be written, so nothing is allowed until it can",
-            ));
+            return Err(crate::error::audit_unavailable(request_id));
         }
     }
 

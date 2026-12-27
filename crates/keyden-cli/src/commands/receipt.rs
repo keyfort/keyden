@@ -3,6 +3,8 @@
 use crate::cli::ReceiptCmd;
 use crate::client::BrokerClient;
 use crate::output;
+use keyden_core::receipt::{differences, RequestParts};
+use serde_json::Value;
 
 pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Result<()> {
     match cmd {
@@ -10,18 +12,12 @@ pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Resul
             jws,
             jwks,
             audit_log,
+            body,
+            query,
+            headers,
         } => {
             let json = output::json_mode();
-            let raw_jws = if jws == "-" {
-                use std::io::Read;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf
-            } else if let Some(path) = jws.strip_prefix('@') {
-                std::fs::read_to_string(path)?
-            } else {
-                jws
-            };
+            let raw_jws = String::from_utf8(argument(&jws)?)?;
             let raw_jws = raw_jws.trim();
 
             let jwks_doc: serde_json::Value = match jwks {
@@ -47,57 +43,11 @@ pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Resul
 
             let claims = keyden_core::token::verify_receipt_with_jwks(raw_jws, &jwks_doc)
                 .map_err(|e| anyhow::anyhow!("receipt verification failed: {e}"))?;
+            let compared = compare(&claims, body.as_deref(), query.as_deref(), &headers)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&claims)?);
             } else {
-                println!("VALID keyden-action-v1 receipt");
-                println!(
-                    "  principal:    {} ({})",
-                    claims["principal"]["id"].as_str().unwrap_or("?"),
-                    claims["principal"]["type"].as_str().unwrap_or("?"),
-                );
-                if let Some(svc) = claims["service"].as_str() {
-                    println!("  service:      {svc}");
-                }
-                println!(
-                    "  secret_ref:   {}",
-                    claims["secret_ref"].as_str().unwrap_or("?")
-                );
-                println!(
-                    "  request:      {} {}",
-                    claims["request"]["method"].as_str().unwrap_or("?"),
-                    claims["request"]["upstream"].as_str().unwrap_or("?"),
-                );
-                println!(
-                    "  request_hash: {}",
-                    claims["request"]["request_hash"].as_str().unwrap_or("?")
-                );
-                println!(
-                    "  decision:     {} (rule={})",
-                    claims["policy"]["decision"].as_str().unwrap_or("?"),
-                    claims["policy"]["matched_rule"].as_str().unwrap_or("-"),
-                );
-                if let Some(approvals) = claims["approvals"].as_array() {
-                    if !approvals.is_empty() {
-                        for a in approvals {
-                            let id = a["approval_id"].as_str().unwrap_or("?");
-                            let who: Vec<&str> = a["approver_ids"]
-                                .as_array()
-                                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                                .unwrap_or_default();
-                            println!("  approval:     {id} approved_by=[{}]", who.join(", "));
-                        }
-                    }
-                }
-                println!(
-                    "  upstream:     HTTP {} ({}ms)",
-                    claims["upstream"]["status"].as_u64().unwrap_or(0),
-                    claims["latency_ms"].as_u64().unwrap_or(0),
-                );
-                println!(
-                    "  audit_hash:   {}",
-                    claims["audit"]["event_hash"].as_str().unwrap_or("?")
-                );
+                describe(&claims, &compared);
             }
 
             // ---- Optional audit-chain cross-check ----
@@ -126,14 +76,20 @@ pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Resul
                                 })
                             );
                         } else {
-                            println!("  audit chain: INTACT ({} events)", events.len());
+                            println!("  audit chain:  INTACT ({} events)", events.len());
                         }
                     }
                     Some(bad) => {
                         return Err(anyhow::anyhow!("audit chain BROKEN at event {}", bad + 1));
                     }
                 }
-                let want = claims["audit"]["event_hash"].as_str().unwrap_or("");
+                // The outcome is missing when the log failed after the call
+                // was sent. The entry from before is there then.
+                let entry = &claims["audit"];
+                let want = entry["event_hash"]
+                    .as_str()
+                    .or(entry["started_hash"].as_str())
+                    .unwrap_or("");
                 let found = events.iter().find(|e| e.hash.as_deref() == Some(want));
                 match found {
                     Some(ev) => {
@@ -152,7 +108,7 @@ pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Resul
                             );
                         } else {
                             println!(
-                                "  audit event: {} (ts={}, principal={}, secret={})",
+                                "  audit event:  {} (ts={}, principal={}, secret={})",
                                 ev.event,
                                 ev.ts,
                                 ev.principal_id.as_deref().unwrap_or("?"),
@@ -169,5 +125,138 @@ pub(crate) async fn receipt(url: Option<&str>, cmd: ReceiptCmd) -> anyhow::Resul
             }
             Ok(())
         }
+    }
+}
+
+/// An argument given as text, `@file`, or `-` for stdin.
+fn argument(value: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    if value == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+    match value.strip_prefix('@') {
+        Some(path) => std::fs::read(path).map_err(|e| anyhow::anyhow!("cannot read {path}: {e}")),
+        None => Ok(value.as_bytes().to_vec()),
+    }
+}
+
+/// Compare the receipt with the parts of a request that were given. Returns
+/// their names.
+fn compare(
+    claims: &Value,
+    body: Option<&str>,
+    query: Option<&str>,
+    headers: &[String],
+) -> anyhow::Result<Vec<&'static str>> {
+    let headers = headers
+        .iter()
+        .map(|h| {
+            h.split_once(':')
+                .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                .ok_or_else(|| anyhow::anyhow!("write a header as 'Name: value', not '{h}'"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let body = body.map(argument).transpose()?;
+    let parts = RequestParts {
+        query,
+        body: body.as_deref(),
+        headers: &headers,
+    };
+    let wrong = differences(claims, &parts);
+    if !wrong.is_empty() {
+        anyhow::bail!("this receipt is for another request: {}", wrong.join("; "));
+    }
+    let given = [
+        (query.is_some(), "query"),
+        (body.is_some(), "body"),
+        (!headers.is_empty(), "headers"),
+    ];
+    Ok(given.iter().filter(|(yes, _)| *yes).map(|g| g.1).collect())
+}
+
+/// Print a verified receipt. Names in it come from agents and policies.
+fn describe(claims: &Value, compared: &[&str]) {
+    let text = |v: &Value| output::clean(v.as_str().unwrap_or("?"));
+    let row = |name: &str, value: String| println!("  {:<13} {value}", format!("{name}:"));
+    let request = &claims["request"];
+
+    println!("VALID {} receipt", text(&claims["receipt"]));
+    let who = &claims["principal"];
+    row(
+        "principal",
+        format!("{} ({})", text(&who["id"]), text(&who["type"])),
+    );
+    if claims["service"].is_string() {
+        row("service", text(&claims["service"]));
+    }
+    row("secret_ref", text(&claims["secret_ref"]));
+    row(
+        "request",
+        format!(
+            "{} {}",
+            text(&request["method"]),
+            text(&request["upstream"])
+        ),
+    );
+    if request["params_sha256"].is_string() {
+        row("action", text(&request["action"]));
+    }
+    row("request_hash", text(&request["request_hash"]));
+    if let Some(headers) = request["headers"].as_object().filter(|h| !h.is_empty()) {
+        let names: Vec<String> = headers.keys().map(|k| output::clean(k)).collect();
+        row("headers", names.join(", "));
+    }
+    if !compared.is_empty() {
+        row("compared", format!("{} match", compared.join(", ")));
+    }
+    let policy = &claims["policy"];
+    row(
+        "decision",
+        format!(
+            "{} (rule={})",
+            text(&policy["decision"]),
+            output::clean(policy["matched_rule"].as_str().unwrap_or("-")),
+        ),
+    );
+    for a in claims["approvals"].as_array().into_iter().flatten() {
+        let who: Vec<String> = a["approver_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect();
+        row(
+            "approval",
+            format!(
+                "{} approved_by=[{}]",
+                text(&a["approval_id"]),
+                who.join(", ")
+            ),
+        );
+    }
+    row("upstream", outcome(claims));
+    row("audit_hash", {
+        let audit = &claims["audit"];
+        output::clean(
+            audit["event_hash"]
+                .as_str()
+                .or(audit["started_hash"].as_str())
+                .unwrap_or("not recorded"),
+        )
+    });
+}
+
+fn outcome(claims: &Value) -> String {
+    let upstream = &claims["upstream"];
+    match upstream["outcome"].as_str() {
+        Some("unknown") => "no answer was seen, and the call may have taken effect".into(),
+        Some("not_sent") => "not sent".into(),
+        _ => format!(
+            "HTTP {} ({}ms)",
+            upstream["status"].as_u64().unwrap_or(0),
+            claims["latency_ms"].as_u64().unwrap_or(0)
+        ),
     }
 }
