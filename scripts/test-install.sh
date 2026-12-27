@@ -51,3 +51,16 @@ fi
 grep -q "does not match its checksum" "$WORK/out"
 [ ! -e "$WORK/bin2/keyden" ]
 echo "ok  refuses a tampered download"
+
+# A Mac that says x86_64: refused on Intel, but not under Rosetta.
+fake() { # fake <hw.optional.arm64>
+  mkdir -p "$WORK/fake"
+  printf '#!/bin/sh\n[ "$1" = -s ] && echo Darwin || echo x86_64\n' >"$WORK/fake/uname"
+  printf '#!/bin/sh\necho %s\n' "$1" >"$WORK/fake/sysctl"
+  chmod +x "$WORK/fake/uname" "$WORK/fake/sysctl"
+  PATH="$WORK/fake:$PATH" KEYDEN_BASE_URL="http://127.0.0.1:$PORT" KEYDEN_VERSION=0.0.0 \
+    KEYDEN_INSTALL_DIR="$WORK/bin3" sh ./install.sh 2>&1 || true
+}
+grep -q "no build for Intel Macs" <<<"$(fake 0)"
+grep -q "for darwin/aarch64" <<<"$(fake 1)"
+echo "ok  tells an Intel Mac from Rosetta"

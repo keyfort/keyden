@@ -67,8 +67,9 @@ curl -fsSL https://keyden.io/install.sh | sh
 
 The script checks the download against the release's checksums. It installs
 `keyden` and `keyden-server` to `/usr/local/bin`, or to `~/.local/bin` when that
-is not writable. macOS and Linux are supported, on Intel and ARM. Linux needs
-glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. On Windows, use WSL 2.
+is not writable. There are builds for Macs with Apple silicon, and for Linux on
+x86-64 and ARM with glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12. On an
+Intel Mac, build from source. On Windows, use WSL 2.
 
 To check that a download was built from this repository by its release workflow:
 

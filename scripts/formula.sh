@@ -15,8 +15,7 @@ archive() { # archive <os> <arch>
   [ -n "$sum" ] || { echo "$SUMS does not list $name" >&2; exit 1; }
   printf '      url "%s/%s"\n      sha256 "%s"\n' "$BASE" "$name" "$sum"
 }
-mac_arm=$(archive darwin aarch64)
-mac_intel=$(archive darwin x86_64)
+mac=$(archive darwin aarch64 | sed 's/^  //')
 linux_arm=$(archive linux aarch64)
 linux_intel=$(archive linux x86_64)
 
@@ -28,12 +27,8 @@ class Keyden < Formula
   license "Apache-2.0"
 
   on_macos do
-    on_arm do
-$mac_arm
-    end
-    on_intel do
-$mac_intel
-    end
+    depends_on arch: :arm64
+$mac
   end
 
   on_linux do

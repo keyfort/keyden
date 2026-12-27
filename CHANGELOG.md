@@ -44,8 +44,8 @@ for it, adds the key, and signs a receipt.
 - A Dockerfile and a Helm chart to build and deploy it yourself
 
 ### Install
-- Downloads for macOS and Linux, on Intel and ARM, with checksums and signed
-  build provenance
+- Downloads for Macs with Apple silicon, and for Linux on x86-64 and ARM, with
+  checksums and signed build provenance
 - A Homebrew formula and an install script
 
 ### Known limits

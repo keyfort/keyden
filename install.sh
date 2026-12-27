@@ -45,8 +45,14 @@ main() {
   case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     arm64 | aarch64) arch=aarch64 ;;
-    *) fail "there is no build for $(uname -m)" "build from source: https://github.com/$REPO" ;;
+    *) fail "there is no build for $(uname -m)" "build from source: https://github.com/$REPO#build-from-source" ;;
   esac
+  if [ "$os-$arch" = darwin-x86_64 ]; then
+    # A terminal that runs under Rosetta calls Apple silicon x86_64.
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] ||
+      fail "there is no build for Intel Macs" "build from source: https://github.com/$REPO#build-from-source"
+    arch=aarch64
+  fi
 
   version="${KEYDEN_VERSION:-}"
   if [ -z "$version" ]; then
