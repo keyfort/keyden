@@ -23,8 +23,10 @@ mkdir "$WORK/www"
 ln -s "$DIST" "$WORK/www/v$VERSION"
 python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$WORK/www" >"$WORK/web.log" 2>&1 &
 WEB=$!
-for _ in $(seq 50); do grep -q port "$WORK/web.log" && break; sleep 0.1; done
+# Python looks up its own host name first, which can take long on a CI machine.
+for _ in $(seq 600); do grep -q port "$WORK/web.log" && break; sleep 0.1; done
 PORT=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$WORK/web.log" | head -1)
+[ -n "$PORT" ] || { echo "the local web server did not start" >&2; exit 1; }
 
 KEYDEN_BASE_URL="http://127.0.0.1:$PORT" KEYDEN_VERSION="$VERSION" \
   KEYDEN_INSTALL_DIR="$WORK/bin" sh ./install.sh
