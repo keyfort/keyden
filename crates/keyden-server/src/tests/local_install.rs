@@ -319,6 +319,11 @@ async fn policy_edits_are_checked_before_they_are_written() {
         422
     );
     assert_eq!(put(path, "not: [valid").await.0, 422);
+    let misspelled = "policyVersion: 1\nname: team\nrules:\n  - name: r\n    effect: allow\n    \
+         access: { secrets: [\"*\"], operations: [read], action: [\"GET a.test/ok\"] }\n";
+    let (status, body) = put(path, misspelled).await;
+    assert_eq!(status, 422);
+    assert!(body.to_string().contains("unknown field `action`"));
     assert_eq!(
         put("/admin/v1/policies/files/..%2Fescape.yaml", good)
             .await
@@ -330,18 +335,23 @@ async fn policy_edits_are_checked_before_they_are_written() {
         good
     );
     // A bad file dropped on disk does not replace the running policy.
-    std::fs::write(
-        l.dir.join("policies/bad.yaml"),
-        "policyVersion: 9\nname: b\nrules: []\n",
-    )
-    .unwrap();
-    let (status, _) = l
-        .call(
-            "POST",
-            "/admin/v1/policies/reload",
-            Some(l.operator()),
-            None,
-        )
-        .await;
-    assert_eq!(status, 422);
+    let running = || async {
+        l.call("GET", "/admin/v1/policies", Some(l.operator()), None)
+            .await
+            .1
+    };
+    let before = running().await;
+    for bad in ["policyVersion: 9\nname: b\nrules: []\n", misspelled] {
+        std::fs::write(l.dir.join("policies/bad.yaml"), bad).unwrap();
+        let (status, _) = l
+            .call(
+                "POST",
+                "/admin/v1/policies/reload",
+                Some(l.operator()),
+                None,
+            )
+            .await;
+        assert_eq!(status, 422);
+        assert_eq!(running().await, before);
+    }
 }

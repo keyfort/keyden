@@ -1,4 +1,7 @@
 //! What a policy file may contain, and what it is asked about.
+//!
+//! Every struct read from a file denies unknown fields. A misspelled
+//! restriction that is ignored makes a rule wider than its author meant.
 
 use super::*;
 use keyden_types::PrincipalType;
@@ -8,6 +11,7 @@ use std::net::IpAddr;
 use std::time::SystemTime;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyFile {
     #[serde(rename = "policyVersion")]
     pub policy_version: u32,
@@ -16,8 +20,9 @@ pub struct PolicyFile {
     pub imports: Vec<String>,
     #[serde(default)]
     pub globals: BTreeMap<String, String>,
+    /// Never enforced. Parsed only so that lint can say what to use instead.
     #[serde(default)]
-    pub principals: Vec<PrincipalSelector>,
+    pub principals: Vec<serde_yaml::Value>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     /// Optional global egress allowlist — when any policy file
@@ -30,6 +35,7 @@ pub struct PolicyFile {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EgressPolicy {
     #[serde(default)]
     pub allow: Vec<String>,
@@ -53,20 +59,7 @@ pub fn global_egress_allowlist(policies: &[PolicyFile]) -> Option<Vec<String>> {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct PrincipalSelector {
-    #[serde(rename = "type", default)]
-    pub principal_type: Option<PrincipalType>,
-    #[serde(default)]
-    pub match_: PrincipalMatch,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct PrincipalMatch {
-    #[serde(default)]
-    pub attributes: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub name: String,
     pub effect: Effect,
@@ -84,6 +77,7 @@ pub enum Effect {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WhenClause {
     #[serde(default)]
     pub principal: Option<WhenPrincipal>,
@@ -101,6 +95,7 @@ pub struct WhenClause {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WhenPrincipal {
     #[serde(rename = "type", default)]
     pub principal_type: Option<PrincipalType>,
@@ -109,6 +104,7 @@ pub struct WhenPrincipal {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Access {
     #[serde(default)]
     pub secrets: Vec<String>,

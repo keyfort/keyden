@@ -470,7 +470,7 @@ mod tests {
         let secret = keyden_types::SecretValue::new(
             r#"{"username":"svc","password":"super_secret_password_99"}"#.to_string(),
         );
-        let rendered = render_credential(&ServiceCredential::Basic, &secret).unwrap();
+        let rendered = render_credential(&ServiceCredential::Basic {}, &secret).unwrap();
         let needles = scrub_needles(&secret, &rendered);
         assert!(needles.iter().any(|n| n == "super_secret_password_99"));
         // Bare base64 token without "Basic " prefix is also included.

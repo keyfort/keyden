@@ -359,6 +359,7 @@ fn has_oidc_mfa(principal: &Principal) -> bool {
 // ---------- Wire / file schema ----------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RbacFile {
     #[serde(default = "default_version")]
     version: String,
@@ -373,6 +374,7 @@ fn default_version() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawBinding {
     name: String,
     #[serde(default)]
@@ -400,6 +402,7 @@ struct RawBinding {
 /// Selector predicates for an admin RBAC binding. All specified fields
 /// are ANDed together; at least one selector must be set (fail-closed).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BindingMatch {
     /// Glob pattern against `principal.id` (e.g. `"spiffe://acme.corp/human/*"`
     /// or exact `"oidc:acme.okta.com:alice@acme.com"`).
@@ -1059,5 +1062,27 @@ bindings:
         assert!(!multi_attr_contains(r#"["malformed"#, "malformed"));
         // Legacy CSV still works for non-OIDC attributes.
         assert!(multi_attr_contains("dev, oncall ,ops", "oncall"));
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        let file = |binding: &str, matcher: &str| {
+            format!(
+                "version: \"1\"\nbindings:\n  - name: b\n    {binding}\n    \
+                 match: {{ principal_id: \"spiffe://x/a\" {matcher} }}\n    roles: [auditor]\n"
+            )
+        };
+        assert!(AdminRbacPolicy::parse_str(&file("", "")).is_ok());
+        // Ignored, these would grant instead of deny, skip MFA, and match
+        // more people.
+        for (yaml, field) in [
+            (file("efect: deny", ""), "efect"),
+            (file("requires_mfa: true", ""), "requires_mfa"),
+            (file("", ", roles: admin"), "roles"),
+            (format!("binding: []\n{}", file("", "")), "binding"),
+        ] {
+            let e = AdminRbacPolicy::parse_str(&yaml).unwrap_err().to_string();
+            assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+        }
     }
 }

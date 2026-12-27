@@ -320,7 +320,7 @@ pub(crate) fn render_credential(
             }
             RenderedCredential::simple(vec![], Some((name.clone(), rendered)))
         }
-        ServiceCredential::Cookie => {
+        ServiceCredential::Cookie {} => {
             let s = secret_str()?;
             if let Some(pairs) = parse_cookie_pairs(&s)? {
                 let joined = pairs
@@ -352,7 +352,7 @@ pub(crate) fn render_credential(
                 RenderedCredential::simple(vec![("cookie".to_string(), trimmed.to_string())], None)
             }
         }
-        ServiceCredential::Headers => {
+        ServiceCredential::Headers {} => {
             let s = secret_str()?;
             let pairs = parse_header_pairs(&s)?.ok_or_else(|| {
                 "headers credential: secret must be a JSON object or array of {name,value} pairs"
@@ -374,7 +374,7 @@ pub(crate) fn render_credential(
         ServiceCredential::OAuth { .. } => {
             return Err("OAuth credentials come from the token broker".to_string())
         }
-        ServiceCredential::Basic => {
+        ServiceCredential::Basic {} => {
             let s = secret_str()?;
             let v: serde_json::Value = serde_json::from_str(&s)
                 .map_err(|_| "basic credential requires a JSON secret".to_string())?;
@@ -410,7 +410,7 @@ mod tests {
         let pairs = keyden_types::SecretValue::new_str(
             r#"[{"name":"sid","value":"abc"},{"name":"theme","value":"dark"}]"#,
         );
-        let rendered = render_credential(&ServiceCredential::Cookie, &pairs).unwrap();
+        let rendered = render_credential(&ServiceCredential::Cookie {}, &pairs).unwrap();
         assert_eq!(
             rendered.headers,
             vec![("cookie".to_string(), "sid=abc; theme=dark".to_string())]
@@ -418,36 +418,36 @@ mod tests {
 
         // Raw string secret passes through verbatim.
         let raw = keyden_types::SecretValue::new_str("sid=abc; theme=dark");
-        let rendered = render_credential(&ServiceCredential::Cookie, &raw).unwrap();
+        let rendered = render_credential(&ServiceCredential::Cookie {}, &raw).unwrap();
         assert_eq!(rendered.headers[0].1, "sid=abc; theme=dark");
 
         // Documented single-pair object — must not be read as a name map.
         let one = keyden_types::SecretValue::new_str(r#"{"name":"sid","value":"session_secret"}"#);
-        let rendered = render_credential(&ServiceCredential::Cookie, &one).unwrap();
+        let rendered = render_credential(&ServiceCredential::Cookie {}, &one).unwrap();
         assert_eq!(rendered.headers[0].1, "sid=session_secret");
 
         // Documented multi-cookie wrapper.
         let wrapped = keyden_types::SecretValue::new_str(
             r#"{"pairs":[{"name":"sid","value":"abc"},{"name":"theme","value":"dark"}]}"#,
         );
-        let rendered = render_credential(&ServiceCredential::Cookie, &wrapped).unwrap();
+        let rendered = render_credential(&ServiceCredential::Cookie {}, &wrapped).unwrap();
         assert_eq!(rendered.headers[0].1, "sid=abc; theme=dark");
     }
 
     #[test]
     fn render_cookie_rejects_ambiguous_object_and_crlf() {
         let map = keyden_types::SecretValue::new_str(r#"{"sid":"abc","theme":"dark"}"#);
-        assert!(render_credential(&ServiceCredential::Cookie, &map).is_err());
+        assert!(render_credential(&ServiceCredential::Cookie {}, &map).is_err());
 
         let crlf = keyden_types::SecretValue::new_str("sid=abc\r\nX-Injected: 1");
-        assert!(render_credential(&ServiceCredential::Cookie, &crlf).is_err());
+        assert!(render_credential(&ServiceCredential::Cookie {}, &crlf).is_err());
     }
 
     #[test]
     fn render_headers_from_object_and_array() {
         let secret =
             keyden_types::SecretValue::new_str(r#"{"Authorization":"Bearer t","X-Tenant":"acme"}"#);
-        let rendered = render_credential(&ServiceCredential::Headers, &secret).unwrap();
+        let rendered = render_credential(&ServiceCredential::Headers {}, &secret).unwrap();
         let mut pairs: Vec<(&str, &str)> = rendered
             .headers
             .iter()
@@ -463,23 +463,23 @@ mod tests {
         let arr = keyden_types::SecretValue::new_str(
             r#"[{"name":"X-A","value":"1"},{"name":"X-B","value":"2"}]"#,
         );
-        let rendered = render_credential(&ServiceCredential::Headers, &arr).unwrap();
+        let rendered = render_credential(&ServiceCredential::Headers {}, &arr).unwrap();
         assert_eq!(rendered.headers.len(), 2);
     }
 
     #[test]
     fn render_headers_rejects_forbidden_names() {
         let secret = keyden_types::SecretValue::new_str(r#"{"Host":"evil.com"}"#);
-        assert!(render_credential(&ServiceCredential::Headers, &secret).is_err());
+        assert!(render_credential(&ServiceCredential::Headers {}, &secret).is_err());
         let secret2 = keyden_types::SecretValue::new_str(r#"{"Content-Length":"9"}"#);
-        assert!(render_credential(&ServiceCredential::Headers, &secret2).is_err());
+        assert!(render_credential(&ServiceCredential::Headers {}, &secret2).is_err());
     }
 
     #[test]
     fn render_headers_rejects_crlf_values() {
         let secret =
             keyden_types::SecretValue::new_str("{\"X-Api-Key\":\"abc\\r\\nX-Injected: 1\"}");
-        assert!(render_credential(&ServiceCredential::Headers, &secret).is_err());
+        assert!(render_credential(&ServiceCredential::Headers {}, &secret).is_err());
         assert!(!valid_inject_header_value("ok\nno"));
         assert!(valid_inject_header_value("Bearer token_value"));
     }

@@ -1,19 +1,21 @@
 //! Reading policy files and checking them for mistakes.
 
 use super::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
-    #[error("failed to read policy dir {0}: {1}")]
+    #[error("cannot read {0}: {1}")]
     Io(PathBuf, std::io::Error),
     #[error("failed to parse policy file {0}: {1}")]
     Parse(PathBuf, serde_yaml::Error),
 }
 
-/// Recursively load every `*.yaml` / `*.yml` under `dir`. `import` is
-/// not supported and lint rejects it.
+/// Recursively load every `*.yaml` / `*.yml` under `dir`. A file or directory
+/// that cannot be read is an error. `import` is not supported and lint
+/// rejects it.
 pub fn load_policies(dir: &Path) -> Result<Vec<PolicyFile>, PolicyError> {
     Ok(load_policy_files(dir)?
         .into_iter()
@@ -24,17 +26,24 @@ pub fn load_policies(dir: &Path) -> Result<Vec<PolicyFile>, PolicyError> {
 /// Like [`load_policies`], keeping the path each policy came from.
 pub fn load_policy_files(dir: &Path) -> Result<Vec<(std::path::PathBuf, PolicyFile)>, PolicyError> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(dir)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(dir).sort_by_file_name() {
+        // Skipping what cannot be read would drop the deny rules in it.
+        let entry = entry.map_err(|e| {
+            let path = e.path().unwrap_or(dir).to_path_buf();
+            // The outer error repeats the path.
+            let cause = match e.io_error() {
+                Some(io) => std::io::Error::from(io.kind()),
+                None => e.into(),
+            };
+            PolicyError::Io(path, cause)
+        })?;
         let path = entry.path();
         let is_yaml = path
             .extension()
             .map(|e| e == "yaml" || e == "yml")
             .unwrap_or(false);
-        if !is_yaml || !path.is_file() {
+        // A broken link is not a directory, so reading it fails below.
+        if !is_yaml || path.is_dir() {
             continue;
         }
         let text =
@@ -68,7 +77,21 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
         if !p.globals.is_empty() {
             errors.push(format!("policy '{}': globals are not yet enforced", p.name));
         }
+        if !p.principals.is_empty() {
+            errors.push(format!(
+                "policy '{}': 'principals' does not limit a policy; \
+                 set when.principal on each rule",
+                p.name
+            ));
+        }
+        let mut names = BTreeSet::new();
         for rule in &p.rules {
+            if !names.insert(rule.name.as_str()) {
+                errors.push(format!(
+                    "policy '{}': two rules are named '{}'",
+                    p.name, rule.name
+                ));
+            }
             if rule.effect == Effect::RequireApproval
                 && (rule.access.approvers.is_empty()
                     || rule.access.min_approvals.unwrap_or(1) as usize

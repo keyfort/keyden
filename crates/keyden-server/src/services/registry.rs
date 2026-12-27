@@ -33,6 +33,7 @@ pub(crate) const MAX_BOUND_TTL_SECS: u64 = 3600;
 // ---------- Service registry ----------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServicesFile {
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
@@ -44,7 +45,7 @@ pub struct ServicesFile {
 
 /// Credential attached to upstream calls for a `/p/{service}` alias.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceCredential {
     /// `{ "type": "header", "name": "Authorization", "template": "Bearer {secret}" }`
     Header {
@@ -57,11 +58,14 @@ pub enum ServiceCredential {
         template: Option<String>,
     },
     /// HTTP Basic from a JSON secret `{"username","password"}`.
-    Basic,
+    ///
+    /// Written with braces, like the two below: serde does not report
+    /// unknown fields for a unit variant.
+    Basic {},
     /// `{ "type": "cookie" }` — structured pairs or raw cookie string.
-    Cookie,
+    Cookie {},
     /// `{ "type": "headers" }` — structured secret → many headers.
-    Headers,
+    Headers {},
     /// `{ "type": "oauth", "provider": "github" }` — token set stored
     /// at `secret_ref`, refreshed by the OAuth broker (RFC-0005).
     #[serde(rename = "oauth")]
@@ -74,9 +78,9 @@ impl ServiceCredential {
         match self {
             Self::Header { .. } => "header",
             Self::Query { .. } => "query",
-            Self::Basic => "basic",
-            Self::Cookie => "cookie",
-            Self::Headers => "headers",
+            Self::Basic {} => "basic",
+            Self::Cookie {} => "cookie",
+            Self::Headers {} => "headers",
             Self::OAuth { .. } => "oauth",
         }
     }
@@ -88,9 +92,9 @@ impl ServiceCredential {
     pub(crate) fn known_header_names(&self) -> Vec<String> {
         match self {
             Self::Header { name, .. } => vec![name.to_ascii_lowercase()],
-            Self::Basic | Self::OAuth { .. } => vec!["authorization".to_string()],
-            Self::Cookie => vec!["cookie".to_string()],
-            Self::Query { .. } | Self::Headers => Vec::new(),
+            Self::Basic {} | Self::OAuth { .. } => vec!["authorization".to_string()],
+            Self::Cookie {} => vec!["cookie".to_string()],
+            Self::Query { .. } | Self::Headers {} => Vec::new(),
         }
     }
 }
@@ -117,6 +121,7 @@ impl ServiceProtocol {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Alias used in `/p/{name}/...` — `[a-zA-Z0-9._-]`.
     pub name: String,
@@ -162,6 +167,7 @@ pub struct ServiceConfig {
 
 /// How `keyden run` should point a child at this service.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceEnvConfig {
     /// Env vars set to `{run_proxy}/r/{nonce}/p/{service}`.
     #[serde(default)]

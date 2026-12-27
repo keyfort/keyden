@@ -49,6 +49,7 @@ const STATE_COOKIE: &str = "keyden_oauth_state";
 // ---------- Provider config (services.yaml `oauth_providers`) ----------
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthProviderConfig {
     /// Provider name referenced by `credential.provider`.
     pub name: String,

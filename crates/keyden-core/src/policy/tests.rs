@@ -1010,3 +1010,106 @@ rules:
         &EvalContext::now()
     ));
 }
+
+fn parse_error(yaml: &str) -> String {
+    serde_yaml::from_str::<PolicyFile>(yaml)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn unknown_fields_are_refused_at_every_level() {
+    let whole = |top: &str, rule: &str, when: &str, principal: &str, access: &str| {
+        format!(
+            "policyVersion: 1\nname: p\n{top}\nrules:\n  - name: r\n    effect: allow\n    {rule}\n    \
+             when: {{ {when} principal: {{ type: agent {principal} }} }}\n    \
+             access: {{ secrets: [\"static/x\"], operations: [\"read\"] {access} }}\n"
+        )
+    };
+    assert!(serde_yaml::from_str::<PolicyFile>(&whole("", "", "", "", "")).is_ok());
+    for (yaml, field) in [
+        (whole("egres: {}", "", "", "", ""), "egres"),
+        (whole("egress: { alow: [] }", "", "", "", ""), "alow"),
+        (whole("", "wen: {}", "", "", ""), "wen"),
+        (whole("", "", "source_cdir: [],", "", ""), "source_cdir"),
+        (whole("", "", "", ", attribute: {}", ""), "attribute"),
+        (
+            whole("", "", "", "", ", action: [\"GET a.test/ok\"]"),
+            "action",
+        ),
+    ] {
+        let e = parse_error(&yaml);
+        assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+        // The message says what would have been right.
+        assert!(e.contains("expected"), "{e}");
+    }
+}
+
+#[test]
+fn lint_rejects_duplicate_rule_names_and_principals() {
+    let rule = "  - { name: r, effect: deny, access: { secrets: [\"*\"], operations: [\"*\"] } }\n";
+    let p: PolicyFile = serde_yaml::from_str(&format!(
+        "policyVersion: 1\nname: p\nprincipals: [{{ type: agent }}]\nrules:\n{rule}{rule}"
+    ))
+    .unwrap();
+    let errors = lint(&[p]);
+    assert!(errors.iter().any(|e| e.contains("two rules are named 'r'")));
+    assert!(errors.iter().any(|e| e.contains("when.principal")));
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+/// Everything in `POLICY.md` and the policies in the repository work as shown.
+#[test]
+fn documented_policies_are_valid() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let doc = std::fs::read_to_string(root.join("POLICY.md")).unwrap();
+    let blocks: Vec<&str> = doc
+        .split("```yaml\n")
+        .skip(1)
+        .map(|b| b.split("```").next().unwrap())
+        .collect();
+    assert!(blocks.len() >= 3);
+    for block in blocks {
+        let yaml = if block.starts_with("policyVersion") {
+            block.to_string()
+        } else {
+            format!("policyVersion: 1\nname: doc\nrules:\n{block}")
+        };
+        let p: PolicyFile = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{e}\n{yaml}"));
+        assert_eq!(lint(&[p]), Vec::<String>::new(), "{yaml}");
+    }
+    for dir in ["examples/policies", "deploy/test-policies"] {
+        let files = load_policies(&root.join(dir)).unwrap();
+        assert!(!files.is_empty());
+        assert_eq!(lint(&files), Vec::<String>::new(), "{dir}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_policies_are_an_error() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("keyden-unreadable-{}", uuid::Uuid::now_v7()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let policy = "policyVersion: 1\nname: p\nrules: []\n";
+    std::fs::write(dir.join("a.yaml"), policy).unwrap();
+    std::fs::write(sub.join("deny.yaml"), policy).unwrap();
+    assert_eq!(load_policies(&dir).unwrap().len(), 2);
+
+    let mode = |m| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // Root can read it anyway, so there is nothing to test then.
+    if std::fs::read_dir(&sub).is_err() {
+        let e = load_policies(&dir).unwrap_err().to_string();
+        assert!(e.contains("sub"), "{e}");
+    }
+    mode(0o700);
+
+    symlink(dir.join("gone.yaml"), dir.join("link.yaml")).unwrap();
+    let e = load_policies(&dir).unwrap_err().to_string();
+    assert!(e.contains("link.yaml"), "{e}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(load_policies(&dir).is_err());
+}
