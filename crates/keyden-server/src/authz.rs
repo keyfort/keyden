@@ -1,10 +1,16 @@
 //! Who may use the operator endpoints.
 
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, forbidden, ApiError};
 use crate::state::AppState;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use keyden_core::approvals::unix_now;
+use keyden_core::audit::AuditEvent;
+use keyden_core::rbac::AdminPermission;
 use keyden_types::RequestContext;
+use std::marker::PhantomData;
+use std::sync::Arc;
 
 /// Audit metadata describing how an `/admin/v1/*` request was authorized.
 #[derive(Debug, Clone)]
@@ -16,11 +22,105 @@ pub(crate) struct AdminGrant {
 }
 
 impl AdminGrant {
-    pub(crate) fn annotate_audit(&self, ev: &mut keyden_core::audit::AuditEvent) {
-        ev.extra.insert("admin_auth".into(), self.auth_mode.into());
+    /// An event for something an operator did.
+    pub(crate) fn event(&self, ctx: &RequestContext, name: &str) -> AuditEvent {
+        let mut ev = AuditEvent::by(ctx, name);
+        self.annotate_audit(&mut ev);
+        ev
+    }
+
+    fn annotate_audit(&self, ev: &mut AuditEvent) {
+        ev.set("admin_auth", self.auth_mode);
         if let Some(ref b) = self.binding {
-            ev.extra.insert("rbac_binding".into(), b.clone());
+            ev.set("rbac_binding", b.clone());
         }
+    }
+}
+
+/// A request from an operator who holds permission `P`.
+///
+/// Taking this as an argument is how an endpoint requires a permission, so
+/// it shows in the signature and cannot be skipped. It runs before the body
+/// is read.
+pub(crate) struct Admin<P> {
+    pub(crate) state: Arc<AppState>,
+    pub(crate) ctx: RequestContext,
+    pub(crate) grant: AdminGrant,
+    pub(crate) caller: crate::authn::CallerAuth,
+    permission: PhantomData<P>,
+}
+
+pub(crate) trait Permission {
+    const PERMISSION: AdminPermission;
+}
+
+/// Each [`AdminPermission`] as a type, for [`Admin`].
+pub(crate) mod perm {
+    use super::{AdminPermission, Permission};
+
+    macro_rules! permissions {
+        ($($name:ident),* $(,)?) => {$(
+            pub(crate) struct $name;
+            impl Permission for $name {
+                const PERMISSION: AdminPermission = AdminPermission::$name;
+            }
+        )*};
+    }
+    permissions!(
+        ApprovalsDecide,
+        ApprovalsRead,
+        AuditRead,
+        BreakglassIssue,
+        ConnectorsRead,
+        PoliciesRead,
+        PoliciesWrite,
+        PrincipalsRead,
+        PrincipalsWrite,
+        RbacRead,
+        RbacWrite,
+        RevocationsRead,
+        RevocationsWrite,
+        ServicesRead,
+        ServicesWrite,
+        SessionsRead,
+        SessionsWrite,
+        WebhooksRead,
+        WebhooksWrite
+    );
+}
+
+impl<P: Permission> FromRequestParts<Arc<AppState>> for Admin<P> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let missing = || {
+            api_error(
+                "",
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHENTICATED",
+                "the caller was not identified",
+            )
+        };
+        let ctx = parts
+            .extensions
+            .get::<RequestContext>()
+            .cloned()
+            .ok_or_else(missing)?;
+        let caller = *parts
+            .extensions
+            .get::<crate::authn::CallerAuth>()
+            .ok_or_else(missing)?;
+        let grant = require_admin(state, &ctx, caller, &parts.headers, P::PERMISSION).await?;
+        Ok(Self {
+            state: Arc::clone(state),
+            ctx,
+            grant,
+            caller,
+            permission: PhantomData,
+        })
     }
 }
 
@@ -28,7 +128,7 @@ impl AdminGrant {
 ///   1. Per-operator RBAC (`KEYDEN_ADMIN_RBAC_FILE`) over a
 ///      cryptographically verified identity (`mTLS` client cert or
 ///      non-grant OIDC/broker `Bearer` JWT) with least-privilege
-///      [`keyden_core::rbac::AdminPermission`] enforcement, OR
+///      [`AdminPermission`] enforcement, OR
 ///   2. Legacy static `X-Admin-Token` (`KEYDEN_ADMIN_TOKEN`), constant-time
 ///      compared.
 ///
@@ -44,7 +144,7 @@ pub(crate) async fn require_admin(
     ctx: &RequestContext,
     caller_auth: crate::authn::CallerAuth,
     headers: &HeaderMap,
-    permission: keyden_core::rbac::AdminPermission,
+    permission: AdminPermission,
 ) -> Result<AdminGrant, ApiError> {
     let rbac_configured = !state.admin_rbac.read().unwrap().is_empty();
     let static_token = state.config.admin_token.as_deref();
@@ -110,27 +210,18 @@ pub(crate) async fn require_admin(
     }
 
     if caller_auth.has_grant {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
+        return Err(forbidden(&ctx.request_id,
             "scoped grant tokens cannot access admin endpoints; authenticate with an identity token or mTLS",
         ));
     }
 
     // Kill-switched operators lose admin access immediately.
     if state.disabled.lock().await.contains(&ctx.principal.id) {
-        let mut ev = keyden_core::audit::AuditEvent::new("admin.denied");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
-        ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+        let mut ev = AuditEvent::by(ctx, "admin.denied");
         ev.decision = Some("deny".into());
-        ev.extra
-            .insert("permission".into(), permission.as_str().into());
-        ev.extra
-            .insert("auth_method".into(), caller_auth.method.as_str().into());
-        ev.extra
-            .insert("reason".into(), "principal_disabled".into());
+        ev.set("permission", permission.as_str());
+        ev.set("auth_method", caller_auth.method.as_str());
+        ev.set("reason", "principal_disabled");
         crate::audit::record_audit(state, ev).await;
         return Err(api_error(
             &ctx.request_id,
@@ -161,24 +252,17 @@ pub(crate) async fn require_admin(
             binding: Some(binding),
         }),
         Err((reason, denied_by)) => {
-            let mut ev = keyden_core::audit::AuditEvent::new("admin.denied");
-            ev.request_id = Some(ctx.request_id.clone());
-            ev.principal_id = Some(ctx.principal.id.clone());
-            ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+            let mut ev = AuditEvent::by(ctx, "admin.denied");
             ev.decision = Some("deny".into());
-            ev.extra
-                .insert("permission".into(), permission.as_str().into());
-            ev.extra
-                .insert("auth_method".into(), caller_auth.method.as_str().into());
-            ev.extra.insert("reason".into(), reason.into());
+            ev.set("permission", permission.as_str());
+            ev.set("auth_method", caller_auth.method.as_str());
+            ev.set("reason", reason);
             if let Some(ref b) = denied_by {
-                ev.extra.insert("rbac_binding".into(), b.clone());
+                ev.set("rbac_binding", b.clone());
             }
             crate::audit::record_audit(state, ev).await;
-            Err(api_error(
+            Err(forbidden(
                 &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "PERMISSION_DENIED",
                 format!(
                     "principal '{}' lacks admin permission '{}'",
                     ctx.principal.id,

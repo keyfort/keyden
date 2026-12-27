@@ -5,7 +5,7 @@ use crate::access::{
     connector_err, decision_gate, decision_label, decision_with_grant, ensure_principal_active,
 };
 use crate::audit::record_audit;
-use crate::error::{api_error, ApiError};
+use crate::error::{invalid, not_found, rate_limited, ApiError};
 use crate::limits::{require_idempotency_key, StoredResponse, INJECTS_PER_HOUR};
 use crate::notify;
 use crate::state::AppState;
@@ -49,20 +49,11 @@ pub(crate) async fn check_inject_limit(
     {
         Ok(_) => Ok(()),
         Err(retry_after) => {
-            let mut event = AuditEvent::new("rate_limit.exceeded");
-            event.request_id = Some(ctx.request_id.clone());
-            event.principal_id = Some(ctx.principal.id.clone());
-            event
-                .extra
-                .insert("scope".into(), "injects_per_hour".into());
+            let mut event = AuditEvent::by(ctx, "rate_limit.exceeded");
+            event.set("scope", "injects_per_hour");
             record_audit(state, event).await;
-            Err(api_error(
-                &ctx.request_id,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                "inject rate limit exceeded",
-            )
-            .retry_after(retry_after))
+            Err(rate_limited(&ctx.request_id, "inject rate limit exceeded")
+                .retry_after(retry_after))
         }
     }
 }
@@ -95,20 +86,12 @@ pub(crate) async fn inject(
     Json(body): Json<InjectRequest>,
 ) -> Result<Response, ApiError> {
     let _idempotency_key = require_idempotency_key(&headers, &ctx.request_id)?;
-    let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            e.to_string(),
-        )
-    })?;
+    let secret_ref =
+        SecretRef::parse(&body.secret_ref).map_err(|e| invalid(&ctx.request_id, e.to_string()))?;
     let format = body.format.as_deref().unwrap_or("json");
     if !["json", "raw", "env"].contains(&format) {
-        return Err(api_error(
+        return Err(invalid(
             &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             format!("unknown format '{format}' — expected json|raw|env"),
         ));
     }
@@ -133,24 +116,17 @@ pub(crate) async fn inject(
         // Break-glass uses get their own hyper-audited event name
         // (API.md §10); approval grants stay `access.grant_used`.
         let kind = grant.as_ref().map(|g| g.kind);
-        let mut ev = AuditEvent::new(match kind {
-            Some(GrantKind::Breakglass) => "access.breakglass",
-            _ => "access.grant_used",
-        });
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
-        ev.extra
-            .insert("secret_ref".into(), secret_ref.as_full_with_version());
-        ev.extra.insert("delivery".into(), "inject".into());
+        let mut ev = AuditEvent::by(
+            &ctx,
+            match kind {
+                Some(GrantKind::Breakglass) => "access.breakglass",
+                _ => "access.grant_used",
+            },
+        );
+        ev.set("secret_ref", secret_ref.as_full_with_version());
+        ev.set("delivery", "inject");
         if let Some(k) = kind {
-            ev.extra.insert(
-                "grant_kind".into(),
-                match k {
-                    GrantKind::Approval => "approval",
-                    GrantKind::Breakglass => "breakglass",
-                }
-                .into(),
-            );
+            ev.set("grant_kind", k.as_str());
         }
         record_audit(&state, ev).await;
         if kind == Some(GrantKind::Breakglass) {
@@ -175,10 +151,8 @@ pub(crate) async fn inject(
     check_inject_limit(&state, &ctx).await?;
 
     let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-        api_error(
+        not_found(
             &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             format!("backend '{}' not configured", secret_ref.backend),
         )
     })?;
@@ -188,7 +162,7 @@ pub(crate) async fn inject(
         .map_err(|e| connector_err(e, &ctx.request_id))?;
 
     let payload = format_secret_value(&value, format, &secret_ref)
-        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+        .map_err(|e| invalid(&ctx.request_id, e))?;
 
     audit_decision(&state, &ctx, "secret.inject", &secret_ref, &decision).await;
     tracing::info!(
@@ -243,21 +217,12 @@ pub(crate) async fn list_secrets(
         return Ok(replayed_response(&stored));
     }
 
-    let (backend, path) = body.prefix.split_once('/').ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "prefix must be 'backend/path'",
-        )
-    })?;
+    let (backend, path) = body
+        .prefix
+        .split_once('/')
+        .ok_or_else(|| invalid(&ctx.request_id, "prefix must be 'backend/path'"))?;
     if backend.is_empty() || path.is_empty() {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "empty backend or path",
-        ));
+        return Err(invalid(&ctx.request_id, "empty backend or path"));
     }
     let secret_ref = SecretRef {
         backend: backend.to_string(),
@@ -286,10 +251,8 @@ pub(crate) async fn list_secrets(
     }
 
     let connector = state.connectors.get(backend).ok_or_else(|| {
-        api_error(
+        not_found(
             &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             format!("backend '{backend}' not configured"),
         )
     })?;

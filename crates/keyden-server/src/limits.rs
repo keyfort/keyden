@@ -1,7 +1,7 @@
 //! Rate limiting and idempotent replay (API.md §2.2, §9).
 
-use crate::error::{api_error, ApiError};
-use axum::http::{HeaderMap, StatusCode};
+use crate::error::{invalid, ApiError};
+use axum::http::HeaderMap;
 use keyden_core::policy;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -199,10 +199,8 @@ pub(crate) fn require_idempotency_key(
         .filter(|v| !v.is_empty() && v.len() <= 255)
         .map(str::to_string)
         .ok_or_else(|| {
-            api_error(
+            invalid(
                 request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 "Idempotency-Key header is required (≤255 chars)",
             )
         })

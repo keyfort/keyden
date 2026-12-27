@@ -7,8 +7,7 @@ use crate::request_context::request_id_middleware;
 use crate::state::AppState;
 use crate::tokens_api::{issue_github_token, issue_oidc_token, issue_token, jwks};
 use crate::{
-    admin_api, approvals_api, oauth, policy_files, services, sessions_api, slack, stats, ui,
-    webhooks,
+    admin, approvals_api, oauth, policy_files, services, sessions_api, slack, stats, ui, webhooks,
 };
 use axum::{
     middleware::{self},
@@ -189,10 +188,10 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         // to the signed state; the callback requires both.
         .route("/oauth/start", get(oauth::OAuthBroker::start))
         .route("/oauth/callback", get(oauth::OAuthBroker::callback))
-        .route("/admin/v1/audit", get(admin_api::list_audit))
-        .route("/admin/v1/agents", get(admin_api::list_agents))
-        .route("/admin/v1/audit/verify", get(admin_api::verify_audit))
-        .route("/admin/v1/policies", get(admin_api::list_policies))
+        .route("/admin/v1/audit", get(admin::audit::list_audit))
+        .route("/admin/v1/agents", get(admin::audit::list_agents))
+        .route("/admin/v1/audit/verify", get(admin::audit::verify_audit))
+        .route("/admin/v1/policies", get(admin::policies::list_policies))
         .route("/admin/v1/policies/files", get(policy_files::list))
         .route(
             "/admin/v1/policies/files/{file}",
@@ -200,35 +199,48 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/admin/v1/policies/reload",
-            axum::routing::post(admin_api::reload_policies),
+            axum::routing::post(admin::policies::reload_policies),
         )
         .route(
             "/admin/v1/policies/lint",
-            axum::routing::post(admin_api::lint_policy),
+            axum::routing::post(admin::policies::lint_policy),
         )
-        .route("/admin/v1/connectors", get(admin_api::list_connectors))
+        .route(
+            "/admin/v1/connectors",
+            get(admin::connectors::list_connectors),
+        )
         .route(
             "/admin/v1/principals/disabled",
-            get(admin_api::list_disabled),
+            get(admin::principals::list_disabled),
         )
         .route(
             "/admin/v1/principals/{id}/disable",
-            axum::routing::post(admin_api::disable_principal),
+            axum::routing::post(admin::principals::disable_principal),
         )
         .route(
             "/admin/v1/principals/{id}/enable",
-            axum::routing::post(admin_api::enable_principal),
+            axum::routing::post(admin::principals::enable_principal),
         )
         .route(
             "/admin/v1/breakglass",
-            axum::routing::post(admin_api::breakglass),
+            get(admin::breakglass::list).post(admin::breakglass::request),
         )
-        .route("/admin/v1/revoke", axum::routing::post(admin_api::revoke))
-        .route("/admin/v1/revocations", get(admin_api::list_revocations))
-        .route("/admin/v1/rbac", get(admin_api::get_rbac))
+        .route(
+            "/admin/v1/breakglass/{id}/confirm",
+            axum::routing::post(admin::breakglass::confirm),
+        )
+        .route(
+            "/admin/v1/revoke",
+            axum::routing::post(admin::revocations::revoke),
+        )
+        .route(
+            "/admin/v1/revocations",
+            get(admin::revocations::list_revocations),
+        )
+        .route("/admin/v1/rbac", get(admin::rbac::get_rbac))
         .route(
             "/admin/v1/rbac/reload",
-            axum::routing::post(admin_api::reload_rbac),
+            axum::routing::post(admin::rbac::reload_rbac),
         )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

@@ -16,9 +16,9 @@
 //! lands. The *approver identity* is always the authenticated
 //! principal (mTLS cert or verified JWT), never a request field.
 
-use crate::authz::require_admin;
+use crate::authz::{perm, Admin};
 use crate::clock::rfc3339;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, forbidden, internal, invalid, not_found, rate_limited, ApiError};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -26,6 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use keyden_core::audit::AuditEvent;
 use keyden_core::{
     approvals::{unix_now, Approval, ApprovalError, ApprovalStatus},
     policy::{self, Delivery, EvalContext},
@@ -52,17 +53,11 @@ pub(crate) async fn check_approval_limit(
     ) {
         Ok(_) => Ok(()),
         Err(retry_after) => {
-            let mut event = keyden_core::audit::AuditEvent::new("rate_limit.exceeded");
-            event.request_id = Some(ctx.request_id.clone());
-            event.principal_id = Some(ctx.principal.id.clone());
-            event
-                .extra
-                .insert("scope".into(), "approvals_per_day".into());
+            let mut event = AuditEvent::by(ctx, "rate_limit.exceeded");
+            event.set("scope", "approvals_per_day");
             crate::audit::record_audit(state, event).await;
-            Err(api_error(
+            Err(rate_limited(
                 &ctx.request_id,
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
                 "approval request rate limit exceeded (20/day)",
             )
             .retry_after(retry_after))
@@ -135,6 +130,84 @@ pub struct ApprovalRequest {
     delivery_modes: Option<Vec<String>>,
 }
 
+/// What policy asks for before this access can be granted.
+struct Terms {
+    /// Delivery modes that need a grant. Modes already allowed do not.
+    deliveries: Vec<Delivery>,
+    /// Anyone named by any matching rule may vote.
+    approvers: Vec<String>,
+    /// The strictest rule's quorum.
+    min_approvals: u32,
+    /// The shortest limit of any matching rule.
+    ttl_cap: Option<u64>,
+    exact_request: bool,
+}
+
+/// Work out the terms, or return the decision that denies the access.
+fn terms(
+    policies: &[policy::PolicyFile],
+    ctx: &RequestContext,
+    secret_ref: &SecretRef,
+    modes: &[Delivery],
+) -> Result<Terms, policy::Decision> {
+    let eval = EvalContext::at(ctx.timestamp, ctx.source_ip);
+    let mut terms = Terms {
+        deliveries: Vec::new(),
+        approvers: Vec::new(),
+        min_approvals: 1,
+        ttl_cap: None,
+        exact_request: false,
+    };
+    for &mode in modes {
+        let (who, read) = (&ctx.principal, Operation::Read);
+        let decision = policy::evaluate(policies, who, secret_ref, read, Some(mode), &eval);
+        match decision.kind {
+            policy::DecisionKind::Allow => continue,
+            policy::DecisionKind::Deny => return Err(decision),
+            policy::DecisionKind::RequireApproval => terms.deliveries.push(mode),
+        }
+        let needs_approval = policy::Effect::RequireApproval;
+        let Some(rule) = policy::matching_rule(
+            policies,
+            who,
+            secret_ref,
+            read,
+            Some(mode),
+            &eval,
+            needs_approval,
+        ) else {
+            continue;
+        };
+        let access = &rule.access;
+        terms.exact_request |= access.is_exact_request_binding();
+        for approver in &access.approvers {
+            if !terms.approvers.contains(approver) {
+                terms.approvers.push(approver.clone());
+            }
+        }
+        terms.min_approvals = terms.min_approvals.max(access.min_approvals.unwrap_or(1));
+        let cap = access.ttl.as_deref().and_then(policy::parse_duration_secs);
+        terms.ttl_cap = [terms.ttl_cap, cap].into_iter().flatten().min();
+    }
+    Ok(terms)
+}
+
+fn parse_deliveries(
+    ctx: &RequestContext,
+    modes: Option<&[String]>,
+) -> Result<Vec<Delivery>, ApiError> {
+    match modes {
+        None | Some([]) => Ok(vec![Delivery::Inject, Delivery::Proxy]),
+        Some(modes) => modes
+            .iter()
+            .map(|m| {
+                Delivery::parse(m)
+                    .ok_or_else(|| invalid(&ctx.request_id, format!("unknown delivery mode '{m}'")))
+            })
+            .collect(),
+    }
+}
+
 pub async fn request_approval(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
@@ -142,126 +215,36 @@ pub async fn request_approval(
     Json(body): Json<ApprovalRequest>,
 ) -> Result<Response, ApiError> {
     crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
-
-    let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            e.to_string(),
-        )
-    })?;
-    let modes: Vec<Delivery> = match &body.delivery_modes {
-        Some(v) if !v.is_empty() => v
-            .iter()
-            .map(|m| {
-                Delivery::parse(m).ok_or_else(|| {
-                    api_error(
-                        &ctx.request_id,
-                        StatusCode::BAD_REQUEST,
-                        "VALIDATION",
-                        format!("unknown delivery mode '{m}'"),
-                    )
-                })
-            })
-            .collect::<Result<_, _>>()?,
-        _ => vec![Delivery::Inject, Delivery::Proxy],
-    };
-    if body.justification.trim().is_empty() {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "justification is required",
-        ));
+    let secret_ref =
+        SecretRef::parse(&body.secret_ref).map_err(|e| invalid(&ctx.request_id, e.to_string()))?;
+    let modes = parse_deliveries(&ctx, body.delivery_modes.as_deref())?;
+    let justification = body.justification.trim();
+    if justification.is_empty() {
+        return Err(invalid(&ctx.request_id, "justification is required"));
     }
 
-    // Every requested mode must evaluate to require_approval — modes
-    // that are already allowed need no grant, denied modes reject.
-    let eval = EvalContext::at(ctx.timestamp, ctx.source_ip);
-    // Approver metadata unions across modes: any listed approver may
-    // vote, quorum is the strictest rule's, TTL cap is the tightest.
-    // The RwLock guard must not live across `.await` — the whole scan
-    // runs inside one scope; a deny is recorded and handled after.
-    let mut denied: Option<policy::Decision> = None;
-    let mut requires_exact_request = false;
-    let (approvable, approvers, min_approvals, ttl_cap) = {
-        let policies = state.policies.read().unwrap();
-        let mut approvable: Vec<Delivery> = Vec::new();
-        let mut approvers: Vec<String> = Vec::new();
-        let mut min_approvals = 1u32;
-        let mut ttl_cap: Option<u64> = None;
-        for d in &modes {
-            let decision = policy::evaluate(
-                &policies,
-                &ctx.principal,
-                &secret_ref,
-                Operation::Read,
-                Some(*d),
-                &eval,
-            );
-            match decision.kind {
-                policy::DecisionKind::RequireApproval => {
-                    approvable.push(*d);
-                    if let Some(rule) = policy::matching_rule(
-                        &policies,
-                        &ctx.principal,
-                        &secret_ref,
-                        Operation::Read,
-                        Some(*d),
-                        &eval,
-                        policy::Effect::RequireApproval,
-                    ) {
-                        if rule.access.is_exact_request_binding() {
-                            requires_exact_request = true;
-                        }
-                        for a in &rule.access.approvers {
-                            if !approvers.contains(a) {
-                                approvers.push(a.clone());
-                            }
-                        }
-                        min_approvals = min_approvals.max(rule.access.min_approvals.unwrap_or(1));
-                        if let Some(cap) = rule
-                            .access
-                            .ttl
-                            .as_deref()
-                            .and_then(policy::parse_duration_secs)
-                        {
-                            ttl_cap = Some(ttl_cap.map_or(cap, |c| c.min(cap)));
-                        }
-                    }
-                }
-                policy::DecisionKind::Allow => {}
-                policy::DecisionKind::Deny => {
-                    denied = Some(decision);
-                    break;
-                }
-            }
+    // The policy lock must not be held across an await.
+    let found = terms(&state.policies.read().unwrap(), &ctx, &secret_ref, &modes);
+    let terms = match found {
+        Ok(terms) => terms,
+        Err(decision) => {
+            audit_decision_denied(&state, &ctx, "approval.request.denied", &secret_ref).await;
+            return Err(forbidden(
+                &ctx.request_id,
+                format!(
+                    "{} — cannot request approval for a denied access",
+                    decision.reason
+                ),
+            ));
         }
-        (approvable, approvers, min_approvals, ttl_cap)
     };
-    if let Some(decision) = denied {
-        audit_decision_denied(&state, &ctx, "approval.request.denied", &secret_ref).await;
-        return Err(api_error(
+    if terms.exact_request {
+        return Err(invalid(
             &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            format!(
-                "{} — cannot request approval for a denied access",
-                decision.reason
-            ),
-        ));
-    }
-    if requires_exact_request {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             "policy requires approval_binding: exact_request — invoke the action through /p/{service}/*",
         ));
     }
-
-    if approvable.is_empty() {
+    if terms.deliveries.is_empty() {
         return Err(api_error(
             &ctx.request_id,
             StatusCode::CONFLICT,
@@ -269,78 +252,63 @@ pub async fn request_approval(
             "policy already allows this access for all requested delivery modes",
         ));
     }
-    if approvers.is_empty() {
-        return Err(api_error(
+    if terms.approvers.is_empty() {
+        return Err(internal(
             &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
             "matched approval rule has no approvers (lint should have caught this)",
         ));
     }
-
     check_approval_limit(&state, &ctx).await?;
 
-    let requested_ttl = body.ttl_seconds.unwrap_or(MAX_GRANT_TTL_SECS);
-    let grant_ttl = [
-        requested_ttl,
-        ttl_cap.unwrap_or(u64::MAX),
-        MAX_GRANT_TTL_SECS,
-    ]
-    .into_iter()
-    .min()
-    .unwrap_or(MAX_GRANT_TTL_SECS);
-
+    let ttl = body
+        .ttl_seconds
+        .unwrap_or(MAX_GRANT_TTL_SECS)
+        .min(terms.ttl_cap.unwrap_or(MAX_GRANT_TTL_SECS))
+        .min(MAX_GRANT_TTL_SECS);
+    let deliveries: Vec<String> = terms
+        .deliveries
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
     let approval = Approval::new(
         ctx.principal.clone(),
         secret_ref.as_full(),
-        body.justification.trim().to_string(),
-        approvable.iter().map(|d| d.as_str().to_string()).collect(),
-        approvers,
-        min_approvals,
-        grant_ttl,
+        justification.to_string(),
+        deliveries.clone(),
+        terms.approvers,
+        terms.min_approvals,
+        ttl,
     );
-    let id = approval.id.clone();
-    state.approvals.lock().await.insert(approval).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("cannot persist approval: {e}"),
-        )
-    })?;
-
+    let (id, expires_at) = (approval.id.clone(), rfc3339(approval.expires_at));
+    state
+        .approvals
+        .lock()
+        .await
+        .insert(approval)
+        .map_err(|e| internal(&ctx.request_id, format!("cannot persist approval: {e}")))?;
     state.metrics.inc("keyden_approvals_requested_total", &[]);
 
-    let expires_at = unix_now() + keyden_core::approvals::PENDING_TTL.as_secs();
-    let mut event = keyden_core::audit::AuditEvent::new("approval.requested");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event.extra.insert("approval_id".into(), id.clone());
+    let mut event = AuditEvent::by(&ctx, "approval.requested");
     event
-        .extra
-        .insert("secret_ref".into(), secret_ref.as_full_with_version());
+        .set("approval_id", &id)
+        .set("secret_ref", secret_ref.as_full_with_version());
     crate::audit::record_audit(&state, event).await;
-
     crate::notify::emit(
         &state,
         "approval.requested",
         serde_json::json!({
             "approval_id": id,
             "secret_ref": secret_ref.as_full(),
-            "justification": body.justification.trim(),
-            "requester": { "id": ctx.principal.id, "type": format!("{:?}", ctx.principal.principal_type) },
-            "delivery_modes": approvable.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-            "expires_at": rfc3339(expires_at),
+            "justification": justification,
+            "requester": {
+                "id": ctx.principal.id,
+                "type": format!("{:?}", ctx.principal.principal_type),
+            },
+            "delivery_modes": deliveries,
+            "expires_at": expires_at,
         }),
     )
     .await;
-
-    tracing::info!(
-        request_id = %ctx.request_id,
-        approval = %id,
-        secret = %secret_ref.as_full(),
-        "approval requested"
-    );
 
     Ok((
         StatusCode::ACCEPTED,
@@ -348,7 +316,7 @@ pub async fn request_approval(
             "object": "approval",
             "id": id,
             "status": "pending",
-            "expires_at": rfc3339(expires_at),
+            "expires_at": expires_at,
             "poll_url": format!("/v1/approvals/{id}"),
         })),
     )
@@ -366,14 +334,9 @@ pub async fn get_approval(
     store
         .expire_if_needed(&id)
         .map_err(store_err(&ctx.request_id))?;
-    let approval = store.get(&id).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "approval not found",
-        )
-    })?;
+    let approval = store
+        .get(&id)
+        .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
     // Requester or a listed approver may view; everyone else gets 404
     // (don't leak existence).
     let allowed = approval.requester.id == ctx.principal.id
@@ -382,12 +345,7 @@ pub async fn get_approval(
             .iter()
             .any(|p| keyden_core::approvals::approver_matches(p, &ctx.principal));
     if !allowed {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "approval not found",
-        ));
+        return Err(not_found(&ctx.request_id, "approval not found"));
     }
     Ok(Json(approval_json(approval, &ctx.principal)))
 }
@@ -405,27 +363,14 @@ pub async fn use_approval(
     store
         .expire_if_needed(&id)
         .map_err(store_err(&ctx.request_id))?;
-    let approval = store.get(&id).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "approval not found",
-        )
-    })?;
+    let approval = store
+        .get(&id)
+        .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
     if approval.requester.id != ctx.principal.id {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "approval not found",
-        ));
+        return Err(not_found(&ctx.request_id, "approval not found"));
     }
     if approval.is_bound() {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
+        return Err(invalid(&ctx.request_id,
             "exact_request approvals are single-use and cannot be exchanged for reusable grant tokens — replay the exact request with X-Keyden-Approval-Id",
         ));
     }
@@ -463,12 +408,7 @@ fn parse_status(request_id: &str, raw: Option<&str>) -> Result<Option<ApprovalSt
         Some("approved") => Ok(Some(ApprovalStatus::Approved)),
         Some("denied") => Ok(Some(ApprovalStatus::Denied)),
         Some("expired") => Ok(Some(ApprovalStatus::Expired)),
-        Some(other) => Err(api_error(
-            request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            format!("unknown status '{other}'"),
-        )),
+        Some(other) => Err(invalid(request_id, format!("unknown status '{other}'"))),
         None => Ok(None),
     }
 }
@@ -499,20 +439,9 @@ pub async fn list_my_approvals(
 /// GET /admin/v1/approvals?status=pending — the approver queue.
 /// Grant tokens are stripped: admins see metadata, not credentials.
 pub async fn admin_list_approvals(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::ApprovalsRead>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::ApprovalsRead,
-    )
-    .await?;
     let status = parse_status(&ctx.request_id, q.status.as_deref())?;
     let store = state.approvals.lock().await;
     let items: Vec<serde_json::Value> = store
@@ -542,29 +471,16 @@ pub struct DecisionBody {
 /// The approver is the authenticated principal, authorized against
 /// the request's approver list; quorum mints the grant JWT.
 pub async fn admin_decision(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::ApprovalsDecide>,
     Path(id): Path<String>,
     Json(body): Json<DecisionBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::ApprovalsDecide,
-    )
-    .await?;
     let approve = match body.decision.as_str() {
         "approved" => true,
         "denied" => false,
         other => {
-            return Err(api_error(
+            return Err(invalid(
                 &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 format!("decision must be 'approved' or 'denied', got '{other}'"),
             ))
         }
@@ -572,10 +488,31 @@ pub async fn admin_decision(
     decide_approval(&state, &ctx, id, approve, &body.decision, body.note).await
 }
 
-/// Shared approval-decision core used by the admin endpoint and the
-/// Slack interactions endpoint. `ctx.principal` is recorded as the
-/// approver; quorum handling (grant mint vs bound single-use) is
-/// identical for both channels.
+fn vote_error(request_id: &str, e: ApprovalError) -> ApiError {
+    let conflict = |code, message| api_error(request_id, StatusCode::CONFLICT, code, message);
+    match e {
+        ApprovalError::NotFound(m) => not_found(request_id, m),
+        ApprovalError::NotPending(s) => {
+            conflict("APPROVAL_NOT_PENDING", format!("approval is {s}"))
+        }
+        ApprovalError::DuplicateDecision(who) => {
+            conflict("DUPLICATE_DECISION", format!("'{who}' already decided"))
+        }
+        ApprovalError::NotApprover(who) => forbidden(
+            request_id,
+            format!("principal '{who}' is not an authorized approver"),
+        ),
+        ApprovalError::SelfApproval => api_error(
+            request_id,
+            StatusCode::FORBIDDEN,
+            "SELF_APPROVAL_DENIED",
+            "requesters cannot approve their own requests",
+        ),
+        other => internal(request_id, other.to_string()),
+    }
+}
+
+/// Record a vote by `ctx.principal`, from the admin API or from Slack.
 pub(crate) async fn decide_approval(
     state: &Arc<AppState>,
     ctx: &RequestContext,
@@ -584,175 +521,84 @@ pub(crate) async fn decide_approval(
     decision: &str,
     note: Option<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let failed = store_err(&ctx.request_id);
     let mut store = state.approvals.lock().await;
-    store
-        .expire_if_needed(&id)
-        .map_err(store_err(&ctx.request_id))?;
+    store.expire_if_needed(&id).map_err(&failed)?;
+    let approval = store
+        .get_mut(&id)
+        .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
+    let quorum = approval
+        .record_decision(&ctx.principal, approve, note, unix_now())
+        .map_err(|e| vote_error(&ctx.request_id, e))?;
 
-    // Clone what we need, then mutate + persist.
-    let (requester, secret_ref, deliveries, grant_ttl, is_bound, request_hash, created_at) = {
-        let a = store.get(&id).ok_or_else(|| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                "approval not found",
-            )
-        })?;
-        (
-            a.requester.clone(),
-            a.secret_ref.clone(),
-            a.delivery_modes.clone(),
-            a.grant_ttl_secs,
-            a.is_bound(),
-            a.request_hash.clone(),
-            a.created_at,
-        )
-    };
-
-    let quorum_reached = {
-        let a = store.get_mut(&id).unwrap();
-        a.record_decision(&ctx.principal, approve, note.clone(), unix_now())
-            .map_err(|e| match e {
-                ApprovalError::NotFound(m) => {
-                    api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
-                }
-                ApprovalError::NotPending(s) => api_error(
-                    &ctx.request_id,
-                    StatusCode::CONFLICT,
-                    "APPROVAL_NOT_PENDING",
-                    format!("approval is {s}"),
-                ),
-                ApprovalError::NotApprover(p) => api_error(
-                    &ctx.request_id,
-                    StatusCode::FORBIDDEN,
-                    "PERMISSION_DENIED",
-                    format!("principal '{p}' is not an authorized approver"),
-                ),
-                ApprovalError::SelfApproval => api_error(
-                    &ctx.request_id,
-                    StatusCode::FORBIDDEN,
-                    "SELF_APPROVAL_DENIED",
-                    "requesters cannot approve their own requests",
-                ),
-                ApprovalError::DuplicateDecision(p) => api_error(
-                    &ctx.request_id,
-                    StatusCode::CONFLICT,
-                    "DUPLICATE_DECISION",
-                    format!("'{p}' already decided"),
-                ),
-                other => api_error(
-                    &ctx.request_id,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL",
-                    other.to_string(),
-                ),
-            })?
-    };
-
-    let mut event = keyden_core::audit::AuditEvent::new("approval.decided");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event.extra.insert("approval_id".into(), id.clone());
-    event.extra.insert("decision".into(), decision.to_string());
+    let mut event = AuditEvent::by(ctx, "approval.decided");
+    event.set("approval_id", &id).set("decision", decision);
     crate::audit::record_audit(state, event).await;
-
-    if !approve {
-        let latency_ms = unix_now().saturating_sub(created_at).saturating_mul(1000);
+    if !approve || quorum {
+        let waited = unix_now().saturating_sub(approval.created_at);
+        let outcome = if approve { "approved" } else { "denied" };
         state
             .metrics
-            .observe_approval_decision("denied", latency_ms);
-    } else if quorum_reached {
-        let latency_ms = unix_now().saturating_sub(created_at).saturating_mul(1000);
-        state
-            .metrics
-            .observe_approval_decision("approved", latency_ms);
+            .observe_approval_decision(outcome, waited.saturating_mul(1000));
     }
 
-    // Quorum reached → for secret-scoped approvals, mint a scoped
-    // grant JWT. For `exact_request` bound approvals, NEVER mint a
-    // reusable grant JWT — the waiting `/p/{service}/*` request (or a
-    // single-use `X-Keyden-Approval-Id` replay) consumes it directly.
-    if quorum_reached && !is_bound {
-        let grant = state
-            .tokens
-            .issue_grant(&requester, &secret_ref, &deliveries, grant_ttl)
-            .map_err(|e| {
-                api_error(
-                    &ctx.request_id,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL",
-                    format!("grant issuance failed: {e}"),
+    let mut granted = None;
+    if quorum {
+        // An approval of one exact request never becomes a token. The call
+        // that is waiting uses it directly.
+        let name = if approval.is_bound() {
+            "approval.bound_granted"
+        } else {
+            let token = state
+                .tokens
+                .issue_grant(
+                    &approval.requester,
+                    &approval.secret_ref,
+                    &approval.delivery_modes,
+                    approval.grant_ttl_secs,
                 )
-            })?;
-        {
-            let a = store.get_mut(&id).unwrap();
-            a.grant_token = Some(grant);
+                .map_err(|e| internal(&ctx.request_id, format!("grant issuance failed: {e}")))?;
+            approval.grant_token = Some(token);
+            "approval.grant_issued"
+        };
+        let mut event = AuditEvent::new(name);
+        event.request_id = Some(ctx.request_id.clone());
+        event.principal_id = Some(approval.requester.id.clone());
+        event
+            .set("approval_id", &id)
+            .set("secret_ref", &approval.secret_ref)
+            .set("ttl_secs", approval.grant_ttl_secs.to_string());
+        if let Some(hash) = &approval.request_hash {
+            event.set("request_hash", hash);
         }
-        store.save().map_err(store_err(&ctx.request_id))?;
-
-        let mut ev = keyden_core::audit::AuditEvent::new("approval.grant_issued");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(requester.id.clone());
-        ev.extra.insert("approval_id".into(), id.clone());
-        ev.extra.insert("secret_ref".into(), secret_ref.clone());
-        ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::audit::record_audit(state, ev).await;
-        tracing::info!(approval = %id, "approval grant issued");
-    } else if quorum_reached && is_bound {
-        store.save().map_err(store_err(&ctx.request_id))?;
-
-        let mut ev = keyden_core::audit::AuditEvent::new("approval.bound_granted");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(requester.id.clone());
-        ev.extra.insert("approval_id".into(), id.clone());
-        ev.extra.insert("secret_ref".into(), secret_ref.clone());
-        if let Some(h) = &request_hash {
-            ev.extra.insert("request_hash".into(), h.clone());
-        }
-        ev.extra.insert("ttl_secs".into(), grant_ttl.to_string());
-        crate::audit::record_audit(state, ev).await;
-        tracing::info!(approval = %id, "bound single-use approval granted");
-    } else {
-        store.save().map_err(store_err(&ctx.request_id))?;
+        granted = Some(event);
+    }
+    store.save().map_err(&failed)?;
+    if let Some(event) = granted {
+        crate::audit::record_audit(state, event).await;
     }
 
-    let (requester_view, out) = {
-        let approval = store.get(&id).unwrap();
-        // Requester-view JSON carries grant_token once minted (API.md §4:
-        // the decided event includes it so the requester learns without
-        // polling — the webhook endpoint is admin-registered/trusted).
-        // Webhook payload. Bodies stay on this machine, so a decision that
-        // leaves the approval pending must not carry one.
-        let mut requester_view = approval_json(approval, &approval.requester);
-        if let Some(bound) = requester_view["bound_request"].as_object_mut() {
-            bound.remove("body");
-            bound.remove("headers");
-        }
-        let mut out = approval_json(approval, &ctx.principal);
-        // Admin sees the token too — they minted the decision.
-        out["grant_token"] = serde_json::json!(approval.grant_token);
-        (requester_view, out)
-    };
-    // Release the store lock BEFORE notifying live-waiters and emitting
-    // webhooks so any waiting `/p/{service}/*` request resumes immediately.
+    let approval = store
+        .get(&id)
+        .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
+    // The webhook tells the requester, token included. The request itself
+    // stays on this machine.
+    let mut for_requester = approval_json(approval, &approval.requester);
+    if let Some(bound) = for_requester["bound_request"].as_object_mut() {
+        bound.remove("body");
+        bound.remove("headers");
+    }
+    let mut for_approver = approval_json(approval, &ctx.principal);
+    for_approver["grant_token"] = serde_json::json!(approval.grant_token);
+    // The waiting call needs this lock to continue.
     drop(store);
     state.approval_notify.notify_waiters();
-
-    crate::notify::emit(state, "approval.decided", requester_view).await;
-
-    Ok(Json(out))
+    crate::notify::emit(state, "approval.decided", for_requester).await;
+    Ok(Json(for_approver))
 }
 
 fn store_err(request_id: &str) -> impl Fn(ApprovalError) -> ApiError + '_ {
-    move |e| {
-        api_error(
-            request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("approval store error: {e}"),
-        )
-    }
+    move |e| internal(request_id, format!("approval store error: {e}"))
 }
 
 async fn audit_decision_denied(
@@ -761,11 +607,7 @@ async fn audit_decision_denied(
     event_type: &str,
     secret_ref: &SecretRef,
 ) {
-    let mut event = keyden_core::audit::AuditEvent::new(event_type);
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event
-        .extra
-        .insert("secret_ref".into(), secret_ref.as_full_with_version());
+    let mut event = AuditEvent::by(ctx, event_type);
+    event.set("secret_ref", secret_ref.as_full_with_version());
     crate::audit::record_audit(state, event).await;
 }

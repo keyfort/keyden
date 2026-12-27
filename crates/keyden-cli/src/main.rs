@@ -109,28 +109,8 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             target_type,
             reason,
         } => incident::revoke(url, &value, &target_type, reason.as_deref()).await?,
-        Command::Explain {
-            principal_id,
-            secret_ref,
-            principal_type,
-            attrs,
-            op,
-            delivery,
-            action,
-        } => {
-            incident::explain(
-                url,
-                &principal_id,
-                &secret_ref,
-                &principal_type,
-                &attrs,
-                &op,
-                delivery.as_deref(),
-                action.as_deref(),
-            )
-            .await?;
-        }
-        Command::Breakglass(args) => incident::breakglass(url, args).await?,
+        Command::Explain(args) => incident::explain(url, args).await?,
+        Command::Breakglass(cmd) => incident::breakglass(url, cmd).await?,
         Command::Auth(cmd) => auth::auth(url, cmd).await?,
         Command::Whoami => auth::whoami(url).await?,
         Command::Webhook(cmd) => webhook::webhook(url, cmd).await?,

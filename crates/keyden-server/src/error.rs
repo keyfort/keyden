@@ -80,3 +80,55 @@ pub(crate) fn api_error(
 ) -> ApiError {
     ApiError::new(request_id, status, code, message)
 }
+
+/// The request itself is wrong.
+pub(crate) fn invalid(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(request_id, StatusCode::BAD_REQUEST, "VALIDATION", message)
+}
+
+pub(crate) fn not_found(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(request_id, StatusCode::NOT_FOUND, "NOT_FOUND", message)
+}
+
+/// The caller is known and may not do this.
+pub(crate) fn forbidden(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(
+        request_id,
+        StatusCode::FORBIDDEN,
+        "PERMISSION_DENIED",
+        message,
+    )
+}
+
+pub(crate) fn conflict(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(request_id, StatusCode::CONFLICT, "CONFLICT", message)
+}
+
+/// Keyden failed, not the caller.
+pub(crate) fn internal(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(
+        request_id,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL",
+        message,
+    )
+}
+
+/// The secret store or the API behind a service failed.
+pub(crate) fn backend_failed(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(
+        request_id,
+        StatusCode::BAD_GATEWAY,
+        "BACKEND_ERROR",
+        message,
+    )
+}
+
+pub(crate) fn rate_limited(request_id: &str, message: impl Into<String>) -> ApiError {
+    api_error(
+        request_id,
+        StatusCode::TOO_MANY_REQUESTS,
+        "RATE_LIMITED",
+        message,
+    )
+}

@@ -419,7 +419,17 @@ export interface BreakglassRequest {
   delivery_mode?: "inject" | "proxy";
   ttl_secs?: number;
   justification: string;
-  second_approver: string;
+}
+
+/** Waiting for a second operator. */
+export interface PendingBreakglass {
+  id: string;
+  requested_by: string;
+  principal_id: string;
+  secret_ref: string;
+  ttl_secs: number;
+  justification: string;
+  expires_at: number;
 }
 
 export interface BreakglassResponse {
@@ -446,7 +456,9 @@ export const WEBHOOK_EVENTS = [
   { id: "approval.requested", description: "New M-of-N approval awaiting operator review" },
   { id: "approval.decided", description: "Approval voted approved or denied" },
   { id: "access.denied", description: "Policy deny, kill-switch, or revocation enforced" },
-  { id: "access.breakglass", description: "Dual-approved emergency break-glass grant issued" },
+  { id: "access.breakglass", description: "Emergency access granted by two operators" },
+  { id: "breakglass.requested", description: "Emergency access requested, waiting for a second operator" },
+  { id: "mcp.schema_drift", description: "An MCP tool changed its definition" },
   { id: "webhook.test", description: "Manual or registration verification challenge" },
 ] as const;
 
@@ -724,11 +736,19 @@ export class KeydenClient {
     });
   }
 
-  issueBreakglass(req: BreakglassRequest): Promise<BreakglassResponse> {
+  requestBreakglass(req: BreakglassRequest): Promise<PendingBreakglass> {
     return this.request("/admin/v1/breakglass", {
       method: "POST",
       body: JSON.stringify(req),
     });
+  }
+
+  listBreakglass(): Promise<{ data: PendingBreakglass[] }> {
+    return this.request("/admin/v1/breakglass");
+  }
+
+  confirmBreakglass(id: string): Promise<BreakglassResponse> {
+    return this.request(`/admin/v1/breakglass/${encodeURIComponent(id)}/confirm`, { method: "POST" });
   }
 
   listWebhooks(): Promise<{ data: WebhookEndpoint[] }> {

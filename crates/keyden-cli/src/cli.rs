@@ -42,7 +42,7 @@ Incident response
   principal    Disable or re-enable a caller
   revoke       Revoke a caller, an approval, or a secret
   explain      Show how policy treats a caller and a secret
-  breakglass   Issue an emergency grant with two approvers
+  breakglass   Emergency access that needs two operators
 
 Servers and CI
   auth         Exchange a CI identity for a Keyden token
@@ -217,29 +217,10 @@ pub(crate) enum Command {
         reason: Option<String>,
     },
     /// Show how policy treats a caller and a secret
-    Explain {
-        /// Caller id
-        principal_id: String,
-        /// Secret ref
-        secret_ref: String,
-        /// agent, workload, or human
-        #[arg(long, default_value = "workload")]
-        principal_type: String,
-        /// Attribute as key=value (repeatable)
-        #[arg(long = "attr")]
-        attrs: Vec<String>,
-        /// read, list, write, or rotate
-        #[arg(long, default_value = "read")]
-        op: String,
-        /// inject or proxy
-        #[arg(long)]
-        delivery: Option<String>,
-        /// Request to test, such as "POST api.stripe.com/v1/refunds"
-        #[arg(long)]
-        action: Option<String>,
-    },
-    /// Issue an emergency grant with two approvers
-    Breakglass(BreakglassArgs),
+    Explain(ExplainArgs),
+    /// Emergency access that needs two operators
+    #[command(subcommand)]
+    Breakglass(BreakglassCmd),
 
     /// Exchange a CI identity for a Keyden token
     #[command(subcommand)]
@@ -294,6 +275,29 @@ pub(crate) struct DecisionArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct ExplainArgs {
+    /// Caller id
+    pub(crate) principal_id: String,
+    /// Secret ref
+    pub(crate) secret_ref: String,
+    /// agent, workload, or human
+    #[arg(long, default_value = "workload")]
+    pub(crate) principal_type: String,
+    /// Attribute as key=value (repeatable)
+    #[arg(long = "attr")]
+    pub(crate) attrs: Vec<String>,
+    /// read, list, write, or rotate
+    #[arg(long, default_value = "read")]
+    pub(crate) op: String,
+    /// inject or proxy
+    #[arg(long)]
+    pub(crate) delivery: Option<String>,
+    /// Request to test, such as "POST api.stripe.com/v1/refunds"
+    #[arg(long)]
+    pub(crate) action: Option<String>,
+}
+
+#[derive(Args)]
 pub(crate) struct BreakglassArgs {
     /// Caller that receives the grant
     pub(crate) principal_id: String,
@@ -311,9 +315,20 @@ pub(crate) struct BreakglassArgs {
     /// Why the normal path cannot be used
     #[arg(long)]
     pub(crate) justification: String,
-    /// Second person who agreed to this
-    #[arg(long)]
-    pub(crate) second_approver: String,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BreakglassCmd {
+    /// Ask for emergency access. Another operator has to confirm it
+    Request(BreakglassArgs),
+    /// List requests waiting for a second operator
+    #[command(visible_alias = "ls")]
+    List,
+    /// Confirm another operator's request and print the grant
+    Confirm {
+        /// Request id
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]

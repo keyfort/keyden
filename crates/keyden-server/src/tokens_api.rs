@@ -3,7 +3,7 @@
 use crate::access::ensure_principal_active;
 use crate::audit::record_audit;
 use crate::data_plane::replayed_response;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, forbidden, internal, not_found, ApiError};
 use crate::state::AppState;
 use crate::tls::CertThumbprint;
 use axum::{
@@ -75,12 +75,7 @@ pub(crate) async fn issue_token(
             }
             Ok(Json(body).into_response())
         }
-        Err(e) => Err(api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            e.to_string(),
-        )),
+        Err(e) => Err(internal(&ctx.request_id, e.to_string())),
     }
 }
 
@@ -151,10 +146,8 @@ pub(crate) async fn issue_github_token(
     Json(body): Json<GithubTokenRequest>,
 ) -> Result<Response, ApiError> {
     if state.config.github_owners.is_empty() {
-        return Err(api_error(
+        return Err(not_found(
             &request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             "GitHub sign-in is off; set KEYDEN_GITHUB_OWNERS to the accounts you trust",
         ));
     }
@@ -179,10 +172,8 @@ pub(crate) async fn issue_github_token(
         .unwrap_or("")
         .to_ascii_lowercase();
     if !state.config.github_owners.contains(&owner) {
-        return Err(api_error(
+        return Err(forbidden(
             &request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
             format!("GitHub account '{owner}' is not in KEYDEN_GITHUB_OWNERS"),
         ));
     }
@@ -206,15 +197,10 @@ pub(crate) async fn issue_github_token(
             event.request_id = Some(request_id.clone());
             event.principal_id = Some(principal.id.clone());
             event.principal_type = Some(format!("{:?}", principal.principal_type));
-            event
-                .extra
-                .insert("auth_method".into(), "github-oidc".into());
-            event.extra.insert(
-                "repository".into(),
-                principal.attributes["repository"].clone(),
-            );
+            event.set("auth_method", "github-oidc");
+            event.set("repository", principal.attributes["repository"].clone());
             if let Some(ev_name) = principal.attributes.get("event_name") {
-                event.extra.insert("event_name".into(), ev_name.clone());
+                event.set("event_name", ev_name.clone());
             }
             record_audit(&state, event).await;
             let out = json!({
@@ -237,12 +223,7 @@ pub(crate) async fn issue_github_token(
             }
             Ok(Json(out).into_response())
         }
-        Err(e) => Err(api_error(
-            &request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            e.to_string(),
-        )),
+        Err(e) => Err(internal(&request_id, e.to_string())),
     }
 }
 
@@ -312,10 +293,8 @@ pub(crate) async fn issue_oidc_token(
     Json(body): Json<OidcTokenRequest>,
 ) -> Result<Response, ApiError> {
     if state.config.oidc_issuers.is_empty() {
-        return Err(api_error(
+        return Err(not_found(
             &request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             "no OIDC issuers configured (KEYDEN_OIDC_ISSUERS)",
         ));
     }
@@ -367,8 +346,8 @@ pub(crate) async fn issue_oidc_token(
             event.request_id = Some(request_id.clone());
             event.principal_id = Some(principal.id.clone());
             event.principal_type = Some(format!("{:?}", principal.principal_type));
-            event.extra.insert("auth_method".into(), "oidc".into());
-            event.extra.insert("issuer".into(), issuer.issuer.clone());
+            event.set("auth_method", "oidc");
+            event.set("issuer", issuer.issuer.clone());
             record_audit(&state, event).await;
             let out = json!({
                 "object": "token",
@@ -390,12 +369,7 @@ pub(crate) async fn issue_oidc_token(
             }
             Ok(Json(out).into_response())
         }
-        Err(e) => Err(api_error(
-            &request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            e.to_string(),
-        )),
+        Err(e) => Err(internal(&request_id, e.to_string())),
     }
 }
 

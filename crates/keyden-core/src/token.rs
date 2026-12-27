@@ -75,6 +75,16 @@ pub enum GrantKind {
     Breakglass,
 }
 
+impl GrantKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Breakglass => "breakglass",
+        }
+    }
+}
+
 /// The narrowed scope carried by an approval-grant token.
 #[derive(Debug, Clone)]
 pub struct GrantScope {

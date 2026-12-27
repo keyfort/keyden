@@ -2,7 +2,7 @@
 
 use crate::access::audit_decision;
 use crate::access::decision_with_grant;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, backend_failed, conflict, forbidden, invalid, not_found, ApiError};
 use crate::services::approval::{consume_bound_approval, request_approval};
 use crate::services::call::{Action, Approved, Call, Permit};
 use crate::services::credential::{
@@ -75,10 +75,8 @@ pub async fn handle_address(
         None => (rest, ""),
     };
     if host.is_empty() {
-        return Err(api_error(
+        return Err(not_found(
             &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             "address form requires /r/{host}/…",
         ));
     }
@@ -86,18 +84,14 @@ pub async fn handle_address(
     let name = match names.as_slice() {
         [one] => one.clone(),
         [] => {
-            return Err(api_error(
+            return Err(not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("no registered service for host '{host}'"),
             ));
         }
         _ => {
-            return Err(api_error(
+            return Err(conflict(
                 &ctx.request_id,
-                StatusCode::CONFLICT,
-                "CONFLICT",
                 format!("host '{host}' maps to more than one service; call /p/{{service}}"),
             ));
         }
@@ -111,14 +105,9 @@ pub async fn handle_address(
         Some(q) => format!("{new_path}?{q}"),
         None => new_path,
     };
-    let new_uri: Uri = rewritten.parse().map_err(|_| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "invalid address-form path",
-        )
-    })?;
+    let new_uri: Uri = rewritten
+        .parse()
+        .map_err(|_| invalid(&ctx.request_id, "invalid address-form path"))?;
     handle(
         State(state),
         Extension(ctx),
@@ -151,10 +140,8 @@ pub async fn check(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(scope) = session.as_ref() {
         if !scope.allows(&body.service) {
-            return Err(api_error(
+            return Err(forbidden(
                 &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "PERMISSION_DENIED",
                 format!("session is not allowed to call service '{}'", body.service),
             ));
         }
@@ -165,19 +152,15 @@ pub async fn check(
         .unwrap()
         .get(&body.service)
         .ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("unknown service '{}'", body.service),
             )
         })?;
     let method = body.method.trim().to_ascii_uppercase();
     if !forward::ALLOWED_METHODS.contains(&method.as_str()) {
-        return Err(api_error(
+        return Err(invalid(
             &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             format!("unsupported method '{method}'"),
         ));
     }
@@ -186,8 +169,8 @@ pub async fn check(
     } else {
         format!("/{}", body.path)
     };
-    let clean = policy::canonicalize_action_path(&raw_path)
-        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+    let clean =
+        policy::canonicalize_action_path(&raw_path).map_err(|msg| invalid(&ctx.request_id, msg))?;
     let full_path = if service.path_prefix.is_empty() {
         clean
     } else if clean == "/" {
@@ -285,19 +268,12 @@ pub async fn handle(
         None => (rel, ""),
     };
     if service_name.is_empty() {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "unknown service",
-        ));
+        return Err(not_found(&ctx.request_id, "unknown service"));
     }
     if let Some(scope) = session.as_ref() {
         if !scope.allows(service_name) {
-            return Err(api_error(
+            return Err(forbidden(
                 &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "PERMISSION_DENIED",
                 format!("session is not allowed to call service '{service_name}'"),
             ));
         }
@@ -307,19 +283,12 @@ pub async fn handle(
         .read()
         .unwrap()
         .get(service_name)
-        .ok_or_else(|| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                format!("unknown service '{service_name}'"),
-            )
-        })?;
+        .ok_or_else(|| not_found(&ctx.request_id, format!("unknown service '{service_name}'")))?;
 
     // ---- Canonicalize path (fail closed on traversal/smuggling) ----
     let raw_rel = format!("/{rest}");
-    let clean_rel = policy::canonicalize_action_path(&raw_rel)
-        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+    let clean_rel =
+        policy::canonicalize_action_path(&raw_rel).map_err(|msg| invalid(&ctx.request_id, msg))?;
     let full_path = if service.path_prefix.is_empty() {
         clean_rel.clone()
     } else if clean_rel == "/" {
@@ -330,7 +299,7 @@ pub async fn handle(
     let raw_query = uri.query().filter(|q| !q.is_empty());
 
     forward::refuse_overrides(&headers, raw_query, &Payload::Empty)
-        .map_err(|msg| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", msg))?;
+        .map_err(|msg| invalid(&ctx.request_id, msg))?;
 
     let call = Call {
         state: &state,
@@ -350,103 +319,91 @@ pub async fn handle(
     }
 }
 
-/// Decide one call: kill switch, policy, allowed upstreams, quotas, and
-/// any approval of this exact request.
-pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit, ApiError> {
-    let Call {
-        state,
-        ctx,
-        grant,
-        service,
-        headers,
-        ..
-    } = call;
+/// What policy says about one action.
+struct Judgement {
+    decision: policy::Decision,
+    grant_used: bool,
+    /// Why the upstream is not allowed, and the label for the receipt.
+    blocked: Option<(&'static str, &'static str)>,
+    /// The rule that asked for an approval.
+    approval: Option<ApprovalRuleMeta>,
+}
 
-    // ---- Kill switch ----
-    crate::access::ensure_principal_active(state, ctx, Some(&service.secret_ref)).await?;
+fn judge(call: Call<'_>, action: &Action) -> Judgement {
+    let (who, service) = (&call.ctx.principal, call.service);
+    let (secret, read, via) = (&service.secret_ref, Operation::Read, Some(Delivery::Proxy));
+    let eval = EvalContext::at(call.ctx.timestamp, call.ctx.source_ip)
+        .with_action(action.target.clone())
+        .with_payload(action.payload.clone());
+    let policies = call.state.policies.read().unwrap();
+    let (decision, grant_used) =
+        decision_with_grant(&policies, who, secret, read, via, &eval, call.grant);
 
-    // ---- Policy evaluation (secrets + delivery + actions + when.body + upstreams) ----
-    let (decision, grant_used, permitted, egress_permitted, approval_meta) = {
-        let eval = EvalContext::at(ctx.timestamp, ctx.source_ip)
-            .with_action(action.target.clone())
-            .with_payload(action.payload.clone());
-        let policies = state.policies.read().unwrap();
-        let (decision, grant_used) = decision_with_grant(
-            &policies,
-            &ctx.principal,
-            &service.secret_ref,
-            Operation::Read,
-            Some(Delivery::Proxy),
-            &eval,
-            grant,
-        );
-        let governing_effect = match decision.kind {
-            policy::DecisionKind::Allow if grant_used => policy::Effect::RequireApproval,
-            policy::DecisionKind::RequireApproval => policy::Effect::RequireApproval,
-            _ => policy::Effect::Allow,
-        };
-        let allowlist = policy::governing_upstreams(
-            &policies,
-            &ctx.principal,
-            &service.secret_ref,
-            Operation::Read,
-            Some(Delivery::Proxy),
-            &eval,
-            governing_effect,
-        );
-        let permitted = allowlist
-            .is_none_or(|list| policy::upstream_allowed(list, &service.host, service.port));
-        let egress_permitted = policy::global_egress_allowlist(&policies)
-            .is_none_or(|list| policy::upstream_allowed(&list, &service.host, service.port));
-
-        let approval_meta = if decision.kind == policy::DecisionKind::RequireApproval {
-            policy::matching_rule(
-                &policies,
-                &ctx.principal,
-                &service.secret_ref,
-                Operation::Read,
-                Some(Delivery::Proxy),
-                &eval,
-                policy::Effect::RequireApproval,
-            )
-            .map(|r| ApprovalRuleMeta {
-                exact_binding: r.access.is_exact_request_binding(),
-                approvers: r.access.approvers.clone(),
-                min_approvals: r.access.min_approvals.unwrap_or(1),
-                ttl_secs: r
-                    .access
-                    .ttl
-                    .as_deref()
-                    .and_then(policy::parse_duration_secs)
-                    .unwrap_or(DEFAULT_BOUND_TTL_SECS)
-                    .min(MAX_BOUND_TTL_SECS),
-            })
-        } else {
-            None
-        };
-        (
-            decision,
-            grant_used,
-            permitted,
-            egress_permitted,
-            approval_meta,
-        )
+    let needs_approval = decision.kind == policy::DecisionKind::RequireApproval;
+    // A grant stands in for the approval, so its rule's limits still apply.
+    let effect = if needs_approval || grant_used {
+        policy::Effect::RequireApproval
+    } else {
+        policy::Effect::Allow
     };
-
-    state
-        .metrics
-        .secret_request("proxy", crate::access::decision_label(&decision.kind));
-
-    if decision.kind == policy::DecisionKind::Deny {
-        return Err(refuse(call, action, &decision, "deny").await);
-    }
-    let blocked = if !permitted {
+    let reaches = |list: &[String]| policy::upstream_allowed(list, &service.host, service.port);
+    let rule_allows = policy::governing_upstreams(&policies, who, secret, read, via, &eval, effect)
+        .is_none_or(reaches);
+    let egress_allows =
+        policy::global_egress_allowlist(&policies).is_none_or(|list| reaches(&list));
+    let blocked = if !rule_allows {
         Some(("not permitted by policy upstreams", "deny_upstream"))
-    } else if !egress_permitted {
+    } else if !egress_allows {
         Some(("blocked by global egress policy", "deny_egress"))
     } else {
         None
     };
+
+    let approval = needs_approval
+        .then(|| policy::matching_rule(&policies, who, secret, read, via, &eval, effect))
+        .flatten()
+        .map(|rule| ApprovalRuleMeta::new(&rule.access));
+    Judgement {
+        decision,
+        grant_used,
+        blocked,
+        approval,
+    }
+}
+
+impl ApprovalRuleMeta {
+    fn new(access: &policy::Access) -> Self {
+        let ttl = access.ttl.as_deref().and_then(policy::parse_duration_secs);
+        Self {
+            exact_binding: access.is_exact_request_binding(),
+            approvers: access.approvers.clone(),
+            min_approvals: access.min_approvals.unwrap_or(1),
+            ttl_secs: ttl
+                .unwrap_or(DEFAULT_BOUND_TTL_SECS)
+                .min(MAX_BOUND_TTL_SECS),
+        }
+    }
+}
+
+/// Decide one call: kill switch, policy, allowed upstreams, quotas, and
+/// any approval of this exact request.
+pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit, ApiError> {
+    let (state, service) = (call.state, call.service);
+    let still_active =
+        || crate::access::ensure_principal_active(state, call.ctx, Some(&service.secret_ref));
+    still_active().await?;
+
+    let Judgement {
+        decision,
+        grant_used,
+        blocked,
+        approval: rule,
+    } = judge(call, action);
+    let label = crate::access::decision_label(&decision.kind);
+    state.metrics.secret_request("proxy", label);
+    if decision.kind == policy::DecisionKind::Deny {
+        return Err(refuse(call, action, &decision, "deny").await);
+    }
     if let Some((why, label)) = blocked {
         let decision = policy::Decision {
             kind: policy::DecisionKind::Deny,
@@ -456,77 +413,85 @@ pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit,
         return Err(refuse(call, action, &decision, label).await);
     }
 
-    // ---- Pre-check per-action quota before live approvals ----
+    let mut approval = None;
     if decision.kind == policy::DecisionKind::RequireApproval {
-        if let Some(q) = &decision.action_quota {
-            let key = crate::limits::action_quota_key(&ctx.principal.id, &decision, q);
-            if let Err(retry_after) = state.rate.lock().await.check(&key, q.max) {
-                return Err(quota_exceeded(call, action, &decision, q, retry_after).await);
-            }
-        }
+        // Do not ask a person about a call that is over its quota anyway.
+        check_quota(call, action, &decision, false).await?;
+        approval = Some(approved(call, action, rule, &decision).await?);
+        // The caller may have been disabled while someone decided.
+        still_active().await?;
     }
-
-    // ---- Live approval-on-the-wire (`approval_binding: exact_request`) ----
-    let mut approval: Option<Approved> = None;
-    if decision.kind == policy::DecisionKind::RequireApproval {
-        let Some(meta) = approval_meta.filter(|m| m.exact_binding) else {
-            audit_decision(
-                state,
-                ctx,
-                "secret.proxy.denied",
-                &service.secret_ref,
-                &decision,
-            )
-            .await;
-            return Err(api_error(
-                &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "APPROVAL_REQUIRED",
-                format!(
-                    "{} — request a grant via POST /v1/approvals",
-                    decision.reason
-                ),
-            ));
-        };
-
-        if let Some(provided_id) = headers
-            .get(APPROVAL_ID_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            approval = Some(
-                consume_bound_approval(
-                    state,
-                    ctx,
-                    &service.secret_ref,
-                    &action.request_hash,
-                    provided_id,
-                )
-                .await?,
-            );
-        } else {
-            approval = Some(request_approval(call, action, meta, &decision).await?);
-        }
-
-        // Re-check kill switch + secret quarantine right before forwarding.
-        crate::access::ensure_principal_active(state, ctx, Some(&service.secret_ref)).await?;
-    }
-
-    // ---- Per-action quota (access.action_quotas) ----
-    if let Some(q) = &decision.action_quota {
-        let key = crate::limits::action_quota_key(&ctx.principal.id, &decision, q);
-        let window = Duration::from_secs(q.window_secs);
-        if let Err(retry_after) = state.rate.lock().await.hit(&key, q.max, window) {
-            return Err(quota_exceeded(call, action, &decision, q, retry_after).await);
-        }
-    }
-
+    check_quota(call, action, &decision, true).await?;
     Ok(Permit {
         decision,
         grant_used,
         approval,
     })
+}
+
+/// Use the approval the caller names, or ask for one and wait.
+async fn approved(
+    call: Call<'_>,
+    action: &Action,
+    rule: Option<ApprovalRuleMeta>,
+    decision: &policy::Decision,
+) -> Result<Approved, ApiError> {
+    let Some(rule) = rule.filter(|r| r.exact_binding) else {
+        let secret_ref = &call.service.secret_ref;
+        audit_decision(
+            call.state,
+            call.ctx,
+            "secret.proxy.denied",
+            secret_ref,
+            decision,
+        )
+        .await;
+        return Err(api_error(
+            &call.ctx.request_id,
+            StatusCode::FORBIDDEN,
+            "APPROVAL_REQUIRED",
+            format!(
+                "{} — request a grant via POST /v1/approvals",
+                decision.reason
+            ),
+        ));
+    };
+    let named = call
+        .headers
+        .get(APPROVAL_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match named {
+        Some(id) => consume_bound_approval(call, &action.request_hash, id).await,
+        None => request_approval(call, action, rule, decision).await,
+    }
+}
+
+/// Enforce the rule's quota for this action, counting the call if `spend`.
+async fn check_quota(
+    call: Call<'_>,
+    action: &Action,
+    decision: &policy::Decision,
+    spend: bool,
+) -> Result<(), ApiError> {
+    let Some(quota) = &decision.action_quota else {
+        return Ok(());
+    };
+    let key = crate::limits::action_quota_key(&call.ctx.principal.id, decision, quota);
+    let result = {
+        let mut rate = call.state.rate.lock().await;
+        if spend {
+            let window = Duration::from_secs(quota.window_secs);
+            rate.hit(&key, quota.max, window).map(|_| ())
+        } else {
+            rate.check(&key, quota.max).map(|_| ())
+        }
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(retry_after) => Err(quota_exceeded(call, action, decision, quota, retry_after).await),
+    }
 }
 
 /// Build and send the request with the credential attached.
@@ -543,21 +508,15 @@ async fn dispatch(
         ..
     } = call;
     let url = build_service_url(service, call.path, call.query, &credential.query_param)
-        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+        .map_err(|e| invalid(&ctx.request_id, e))?;
 
     let client = service
         .custom_client
         .as_ref()
         .unwrap_or(&state.proxy_client);
     let mut req = client.request(
-        reqwest::Method::from_bytes(call.method.as_bytes()).map_err(|_| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
-                "bad method",
-            )
-        })?,
+        reqwest::Method::from_bytes(call.method.as_bytes())
+            .map_err(|_| invalid(&ctx.request_id, "bad method"))?,
         url,
     );
 
@@ -574,8 +533,8 @@ async fn dispatch(
     }
     req = req.header("accept-encoding", "identity");
     for (name, value) in injected.values() {
-        req = try_inject_header(req, name, value)
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+        req =
+            try_inject_header(req, name, value).map_err(|e| backend_failed(&ctx.request_id, e))?;
     }
     if !body.is_empty() {
         req = req.body(body.clone());
@@ -615,10 +574,8 @@ pub(crate) async fn send(call: Call<'_>, _permit: &Permit) -> Result<UpstreamExc
         .connectors
         .get(&service.secret_ref.backend)
         .ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", service.secret_ref.backend),
             )
         })?;
@@ -636,25 +593,14 @@ pub(crate) async fn send(call: Call<'_>, _permit: &Permit) -> Result<UpstreamExc
                 .fetch(ctx, &service.secret_ref)
                 .await
                 .map_err(|e| match e {
-                    ConnectorError::NotFound(m) => {
-                        api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
+                    ConnectorError::NotFound(m) => not_found(&ctx.request_id, m),
+                    ConnectorError::UnknownBackend(b) => {
+                        not_found(&ctx.request_id, format!("backend '{b}' not configured"))
                     }
-                    ConnectorError::UnknownBackend(b) => api_error(
-                        &ctx.request_id,
-                        StatusCode::NOT_FOUND,
-                        "NOT_FOUND",
-                        format!("backend '{b}' not configured"),
-                    ),
-                    other => api_error(
-                        &ctx.request_id,
-                        StatusCode::BAD_GATEWAY,
-                        "BACKEND_ERROR",
-                        other.to_string(),
-                    ),
+                    other => backend_failed(&ctx.request_id, other.to_string()),
                 })?;
-            let rendered = render_credential(other, &value).map_err(|e| {
-                api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e)
-            })?;
+            let rendered =
+                render_credential(other, &value).map_err(|e| backend_failed(&ctx.request_id, e))?;
             (value, rendered)
         }
     };
@@ -758,14 +704,7 @@ fn read_payload(
     raw_query: Option<&str>,
     body: &[u8],
 ) -> Result<Payload, ApiError> {
-    let bad = |message: String| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            message,
-        )
-    };
+    let bad = |message: String| invalid(&ctx.request_id, message);
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());

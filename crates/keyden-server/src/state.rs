@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::limits::{IdempotencyStore, RateLimiter};
 use crate::metrics::Metrics;
-use crate::{admin_api, audit_export, egress, mcp_gateway, oauth, services};
+use crate::{audit_export, egress, kill_switch, mcp_gateway, oauth, services};
 use keyden_connectors::ConnectorRegistry;
 use keyden_core::{approvals::ApprovalStore, audit_log::AuditLog, policy, token::TokenIssuer};
 use std::collections::HashMap;
@@ -35,10 +35,11 @@ pub(crate) struct AppState {
     /// Registered webhook endpoints (API.md §4).
     pub(crate) webhooks: Mutex<keyden_core::webhooks::WebhookStore>,
     /// Disabled principal ids — the kill switch (API.md §3).
-    pub(crate) disabled: Mutex<admin_api::DisabledStore>,
+    pub(crate) breakglass: std::sync::Mutex<crate::admin::breakglass::BreakglassStore>,
+    pub(crate) disabled: Mutex<kill_switch::DisabledStore>,
     /// Revoked secret refs + grant-token jtis (API.md §2.6).
     /// std Mutex — read synchronously inside `resolve_principal`.
-    pub(crate) revocations: std::sync::Mutex<admin_api::Revocations>,
+    pub(crate) revocations: std::sync::Mutex<kill_switch::Revocations>,
     /// Service alias registry for `/p/{service}/*`.
     pub(crate) services: std::sync::RwLock<services::ServiceRegistry>,
     /// Hot-reloadable per-operator RBAC policy for `/admin/v1/*`.
@@ -113,13 +114,14 @@ impl AppState {
                 &config.webhooks_file,
                 keyden_core::webhooks::WebhookStore::load(&config.webhooks_file),
             )?),
+            breakglass: Default::default(),
             disabled: Mutex::new(open(
                 &config.disabled_file,
-                admin_api::DisabledStore::load(&config.disabled_file),
+                kill_switch::DisabledStore::load(&config.disabled_file),
             )?),
             revocations: std::sync::Mutex::new(open(
                 &config.revocations_file,
-                admin_api::Revocations::load(&config.revocations_file),
+                kill_switch::Revocations::load(&config.revocations_file),
             )?),
             services: std::sync::RwLock::new(services),
             admin_rbac: std::sync::RwLock::new(admin_rbac),

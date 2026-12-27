@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Extension, Json,
 };
-use keyden_core::{audit::AuditEvent, home, policy, rbac::AdminPermission};
+use keyden_core::{home, policy, rbac::AdminPermission};
 use keyden_types::RequestContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -181,16 +181,12 @@ async fn change(
     }
     .map_err(|e| rejected(&ctx, e))?;
 
-    let mut ev = AuditEvent::new("policy.write");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
-    ev.extra.insert("file".into(), file.clone());
-    ev.extra.insert("action".into(), action.into());
+    let mut ev = grant.event(&ctx, "policy.write");
+    ev.set("file", file.clone());
+    ev.set("action", action);
     if let Some(text) = &content {
-        ev.extra
-            .insert("sha256".into(), crate::receipt::sha256_hex(text.as_bytes()));
+        ev.set("sha256", crate::receipt::sha256_hex(text.as_bytes()));
     }
-    grant.annotate_audit(&mut ev);
     crate::audit::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "policy_file_change",

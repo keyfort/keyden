@@ -20,7 +20,7 @@
 mod api;
 mod tokens;
 
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, backend_failed, internal, invalid, not_found, ApiError};
 use crate::services::Service;
 use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
@@ -271,28 +271,22 @@ impl OAuthBroker {
     ) -> Result<String, ApiError> {
         if let Some(var) = raw.strip_prefix("env:") {
             return std::env::var(var).map_err(|_| {
-                api_error(
+                invalid(
                     &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
                     format!("oauth {field}: env var '{var}' is not set"),
                 )
             });
         }
         if let Some(r) = raw.strip_prefix("secret:") {
             let secret_ref = SecretRef::parse(r).map_err(|e| {
-                api_error(
+                invalid(
                     &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
                     format!("oauth {field}: invalid secret ref: {e}"),
                 )
             })?;
             let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-                api_error(
+                invalid(
                     &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
                     format!(
                         "oauth {field}: backend '{}' not configured",
                         secret_ref.backend
@@ -300,18 +294,14 @@ impl OAuthBroker {
                 )
             })?;
             let v = connector.fetch(ctx, &secret_ref).await.map_err(|e| {
-                api_error(
+                backend_failed(
                     &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
                     format!("oauth {field}: cannot resolve secret ref: {e}"),
                 )
             })?;
             return v.expose_str().map(str::to_string).ok_or_else(|| {
-                api_error(
+                backend_failed(
                     &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
                     format!("oauth {field}: secret ref is not UTF-8"),
                 )
             });
@@ -405,19 +395,15 @@ impl OAuthBroker {
             }
         };
         let resp = req.send().await.map_err(|e| {
-            api_error(
+            backend_failed(
                 &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
                 format!("oauth token endpoint unreachable: {}", e.without_url()),
             )
         })?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| {
-            api_error(
+            backend_failed(
                 &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
                 format!("oauth token response read failed: {}", e.without_url()),
             )
         })?;
@@ -632,19 +618,15 @@ impl OAuthBroker {
         service: &Service,
     ) -> Result<crate::services::credential::RenderedCredential, ApiError> {
         let provider = service.oauth_provider().ok_or_else(|| {
-            api_error(
+            internal(
                 &ctx.request_id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
                 "service credential is oauth but no provider is configured",
             )
         })?;
         let secret_ref = service.secret_ref().clone();
         let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", secret_ref.backend),
             )
         })?;
@@ -660,21 +642,12 @@ impl OAuthBroker {
                     "OAUTH_RECONNECT",
                     format!("oauth service is not connected: {m}"),
                 ),
-                ConnectorError::UnknownBackend(b) => api_error(
-                    &ctx.request_id,
-                    StatusCode::NOT_FOUND,
-                    "NOT_FOUND",
-                    format!("backend '{b}' not configured"),
-                ),
-                other => api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    other.to_string(),
-                ),
+                ConnectorError::UnknownBackend(b) => {
+                    not_found(&ctx.request_id, format!("backend '{b}' not configured"))
+                }
+                other => backend_failed(&ctx.request_id, other.to_string()),
             })?;
-        let parsed = TokenSet::parse(&fetched)
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+        let parsed = TokenSet::parse(&fetched).map_err(|e| backend_failed(&ctx.request_id, e))?;
         if parsed.needs_reconnect {
             return Err(api_error(
                 &ctx.request_id,
@@ -706,30 +679,24 @@ impl OAuthBroker {
         let refreshed = match handle.await {
             Ok(Ok(set)) => set,
             Ok(Err(e)) => {
-                let mut ev = AuditEvent::new("oauth.refresh_failed");
-                ev.request_id = Some(ctx.request_id.clone());
-                ev.principal_id = Some(ctx.principal.id.clone());
+                let mut ev = AuditEvent::by(ctx, "oauth.refresh_failed");
                 ev.secret_ref = Some(secret_ref.as_full_with_version());
-                ev.extra.insert("provider".into(), provider.name.clone());
+                ev.set("provider", provider.name.clone());
                 crate::audit::record_audit(state, ev).await;
                 return Err(e);
             }
             Err(join_err) => {
-                return Err(api_error(
+                return Err(backend_failed(
                     &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
                     format!("oauth refresh task failed: {join_err}"),
                 ));
             }
         };
 
         // Audit: event + refs only, never token material.
-        let mut ev = AuditEvent::new("oauth.refresh");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
+        let mut ev = AuditEvent::by(ctx, "oauth.refresh");
         ev.secret_ref = Some(secret_ref.as_full_with_version());
-        ev.extra.insert("provider".into(), provider.name.clone());
+        ev.set("provider", provider.name.clone());
         crate::audit::record_audit(state, ev).await;
         {
             let mut st = oauth.status.lock().await;
@@ -762,10 +729,8 @@ impl OAuthBroker {
         rejected: &str,
     ) -> Result<crate::services::credential::RenderedCredential, ApiError> {
         let provider = service.oauth_provider().ok_or_else(|| {
-            api_error(
+            internal(
                 &ctx.request_id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
                 "service credential is oauth but no provider is configured",
             )
         })?;
@@ -773,23 +738,15 @@ impl OAuthBroker {
         let lock = oauth.lock_for(&secret_ref.as_full()).await;
         let _guard = lock.lock().await;
         let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", secret_ref.backend),
             )
         })?;
         let fetched = connector.fetch(ctx, &secret_ref).await.map_err(|e| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
-                format!("oauth token refetch failed: {e}"),
-            )
+            backend_failed(&ctx.request_id, format!("oauth token refetch failed: {e}"))
         })?;
-        let current = TokenSet::parse(&fetched)
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+        let current = TokenSet::parse(&fetched).map_err(|e| backend_failed(&ctx.request_id, e))?;
         if current.needs_reconnect {
             return Err(api_error(
                 &ctx.request_id,
@@ -810,24 +767,17 @@ impl OAuthBroker {
             .await?;
         let json = refreshed
             .to_json()
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+            .map_err(|e| backend_failed(&ctx.request_id, e))?;
         connector
             .store(ctx, &secret_ref, &SecretValue::new_str(json))
             .await
             .map_err(|e| {
-                api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    format!("oauth token store failed: {e}"),
-                )
+                backend_failed(&ctx.request_id, format!("oauth token store failed: {e}"))
             })?;
-        let mut ev = AuditEvent::new("oauth.refresh");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
+        let mut ev = AuditEvent::by(ctx, "oauth.refresh");
         ev.secret_ref = Some(secret_ref.as_full_with_version());
-        ev.extra.insert("provider".into(), provider.name.clone());
-        ev.extra.insert("reason".into(), "upstream_rejected".into());
+        ev.set("provider", provider.name.clone());
+        ev.set("reason", "upstream_rejected");
         crate::audit::record_audit(state, ev).await;
         let token = refreshed.access_token.clone().ok_or_else(|| {
             api_error(
@@ -854,23 +804,15 @@ impl OAuthBroker {
         let lock = self.lock_for(&secret_ref.as_full()).await;
         let _guard = lock.lock().await;
         let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", secret_ref.backend),
             )
         })?;
         let fetched = connector.fetch(&ctx, &secret_ref).await.map_err(|e| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
-                format!("oauth token refetch failed: {e}"),
-            )
+            backend_failed(&ctx.request_id, format!("oauth token refetch failed: {e}"))
         })?;
-        let current = TokenSet::parse(&fetched)
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+        let current = TokenSet::parse(&fetched).map_err(|e| backend_failed(&ctx.request_id, e))?;
         if current.needs_reconnect {
             return Err(api_error(
                 &ctx.request_id,
@@ -887,17 +829,12 @@ impl OAuthBroker {
             .await?;
         let json = refreshed
             .to_json()
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+            .map_err(|e| backend_failed(&ctx.request_id, e))?;
         connector
             .store(&ctx, &secret_ref, &SecretValue::new_str(json))
             .await
             .map_err(|e| {
-                api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    format!("oauth token store failed: {e}"),
-                )
+                backend_failed(&ctx.request_id, format!("oauth token store failed: {e}"))
             })?;
         Ok(refreshed)
     }

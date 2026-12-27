@@ -285,7 +285,7 @@ bindings:
   - name: carol-policy-admin
     match:
       principal_id: "oidc:acme.okta.com:carol@acme.com"
-    roles: ["policy_admin"]
+    roles: ["policy_admin", "security_responder"]
 "#,
     )
     .unwrap();
@@ -337,4 +337,50 @@ bindings:
         ev.event == "admin.rbac.reload"
             && ev.principal_id.as_deref() == Some("spiffe://acme.corp/human/alice")
     }));
+    // Break-glass takes two operators, each signed in as themself.
+    let ask = client
+        .post(format!("{base}/admin/v1/breakglass"))
+        .bearer_auth(&alice_tok)
+        .json(&json!({
+            "principal_id": "agent:oncall",
+            "secret_ref": "static/prod",
+            "justification": "INC-1",
+            "second_approver": "somebody-i-made-up",
+        }));
+    let resp = ask.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(resp.status(), 403, "policy denies this, so nobody can");
+    *state.policies.write().unwrap() = vec![serde_yaml::from_str(
+        r#"
+policyVersion: 1
+name: oncall
+rules:
+  - name: oncall
+    effect: require_approval
+    when: { principal: { type: workload } }
+    access: { secrets: ["static/prod"], operations: ["read"], approvers: ["role:lead"] }
+"#,
+    )
+    .unwrap()];
+    let asked: serde_json::Value = ask.send().await.unwrap().json().await.unwrap();
+    assert!(asked["grant_token"].is_null(), "{asked}");
+    let confirm = |token: &str| {
+        client
+            .post(format!(
+                "{base}/admin/v1/breakglass/{}/confirm",
+                asked["id"].as_str().unwrap()
+            ))
+            .bearer_auth(token)
+            .send()
+    };
+    assert_eq!(confirm(&alice_tok).await.unwrap().status(), 403);
+    assert_eq!(confirm(&bob_tok).await.unwrap().status(), 403);
+    let granted = confirm(&carol_tok).await.unwrap();
+    assert_eq!(granted.status(), 200);
+    let granted: serde_json::Value = granted.json().await.unwrap();
+    assert!(granted["grant_token"].is_string());
+    assert_eq!(
+        confirm(&carol_tok).await.unwrap().status(),
+        404,
+        "used once"
+    );
 }

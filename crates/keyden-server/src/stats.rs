@@ -4,30 +4,16 @@
 //! (Milestone 2). Protected by `AdminPermission::AuditRead`. Never exposes
 //! secret material, raw request payloads, or credential templates.
 
+use crate::authz::{perm, Admin};
 use crate::error::ApiError;
-use crate::state::AppState;
-use axum::{extract::State, http::HeaderMap, Extension, Json};
-use keyden_core::{approvals::ApprovalStatus, rbac::AdminPermission};
-use keyden_types::RequestContext;
+use axum::Json;
+use keyden_core::approvals::ApprovalStatus;
 use serde_json::json;
-use std::sync::Arc;
 
 /// `GET /admin/v1/stats` — Stripe-style typed operational summary.
 pub async fn admin_stats(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, .. }: Admin<perm::AuditRead>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        AdminPermission::AuditRead,
-    )
-    .await?;
-
     let (pending, approved, denied, expired) = {
         let store = state.approvals.lock().await;
         let all = store.list(None);

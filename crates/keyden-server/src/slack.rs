@@ -26,7 +26,7 @@ pub(crate) mod notify;
 
 use crate::approvals_api::decide_approval;
 use crate::clock::unix_now;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, invalid, not_found, ApiError};
 use crate::state::AppState;
 use axum::{
     body::Bytes,
@@ -232,10 +232,8 @@ pub async fn handle_interactions(
 ) -> Result<impl IntoResponse, ApiError> {
     let cfg = &state.config.slack;
     if !cfg.enabled() {
-        return Err(api_error(
+        return Err(not_found(
             "slack-not-configured",
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             "slack approvals are not configured",
         ));
     }
@@ -258,22 +256,10 @@ pub async fn handle_interactions(
     }
 
     let body_str = String::from_utf8_lossy(&body);
-    let payload_str = form_value(&body_str, "payload").ok_or_else(|| {
-        api_error(
-            "slack-interactions",
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "missing payload field",
-        )
-    })?;
-    let payload: SlackPayload = serde_json::from_str(&payload_str).map_err(|e| {
-        api_error(
-            "slack-interactions",
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            format!("invalid slack payload: {e}"),
-        )
-    })?;
+    let payload_str = form_value(&body_str, "payload")
+        .ok_or_else(|| invalid("slack-interactions", "missing payload field"))?;
+    let payload: SlackPayload = serde_json::from_str(&payload_str)
+        .map_err(|e| invalid("slack-interactions", format!("invalid slack payload: {e}")))?;
 
     if payload.kind != "block_actions" {
         return Ok(Json(json!({ "ok": true })));
@@ -388,6 +374,7 @@ fn slack_callback_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::forbidden;
 
     fn sign(secret: &str, ts: &str, body: &[u8]) -> String {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
@@ -459,12 +446,7 @@ mod tests {
     #[test]
     fn callback_payload_preserves_buttons_on_error_and_partial_quorum() {
         // Decision error must be ephemeral and MUST NOT destroy the card.
-        let err: Result<Json<Value>, ApiError> = Err(api_error(
-            "req-1",
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            "not an approver",
-        ));
+        let err: Result<Json<Value>, ApiError> = Err(forbidden("req-1", "not an approver"));
         let p_err = slack_callback_payload("apr_1", "approved", &err);
         assert_eq!(p_err["replace_original"], false);
         assert_eq!(p_err["response_type"], "ephemeral");

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- Break-glass needs two operators who are each signed in. One runs `keyden
+  breakglass request`, another `keyden breakglass confirm`. The request used to
+  take the second operator's name as text, so one person could do it alone
 - `POST /v1/proxy` is gone. It let a caller choose where a key was sent. Use a
   service: `/p/{service}/…`, or `call()` in the SDKs
 - GitHub sign-in is off until `KEYDEN_GITHUB_OWNERS` lists accounts, and its
@@ -64,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and both run in CI on Linux and macOS
 
 ### Security
+- The broker does not start if it cannot read its list of disabled callers,
+  revocations, approvals, or webhooks. It used to continue with an empty list
+- Approval and webhook files are private from the moment they are created
 - The session token, and a credential sent as a query parameter, no longer reach
   the API or an error message
 - `deny` and `require_approval` rules match percent-encoded and other spellings

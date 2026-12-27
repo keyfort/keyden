@@ -1,5 +1,7 @@
 //! Service aliases: `services.yaml` parsing, validation, and lookup.
 
+use crate::egress::EgressPolicy;
+use crate::services::credential::{valid_inject_header_name, valid_inject_header_value};
 use crate::services::gateway::host_without_port;
 use keyden_core::policy::{self};
 use keyden_types::SecretRef;
@@ -279,12 +281,195 @@ pub struct ServiceRegistry {
     pub(crate) oauth_providers: BTreeMap<String, Arc<crate::oauth::OAuthProviderConfig>>,
 }
 
+type Providers = BTreeMap<String, Arc<crate::oauth::OAuthProviderConfig>>;
+
+fn check_name(kind: &str, name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{kind} name '{name}' must match [a-zA-Z0-9._-]"))
+    }
+}
+
+fn load_providers(configs: &[crate::oauth::OAuthProviderConfig]) -> Result<Providers, String> {
+    let mut providers = Providers::new();
+    for config in configs {
+        let name = config.name.trim();
+        check_name("oauth provider", name)?;
+        config
+            .validate()
+            .map_err(|e| format!("oauth provider '{name}': {e}"))?;
+        if providers
+            .insert(name.to_string(), Arc::new(config.clone()))
+            .is_some()
+        {
+            return Err(format!("duplicate oauth provider '{name}'"));
+        }
+    }
+    Ok(providers)
+}
+
+/// Where a service sends calls. Checked once, when it is loaded.
+struct Upstream {
+    scheme: String,
+    host: String,
+    port: u16,
+    path_prefix: String,
+}
+
+impl Upstream {
+    fn parse(raw: &str, egress: EgressPolicy) -> Result<Self, String> {
+        let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid upstream '{raw}': {e}"))?;
+        if !["http", "https"].contains(&url.scheme()) {
+            return Err("upstream scheme must be http or https".into());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("upstream URL must not embed credentials".into());
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("upstream URL must not include query or fragment".into());
+        }
+        let host = url
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or("upstream has no host")?
+            .to_string();
+        crate::egress::check_host_literal(&host, egress)
+            .map_err(|reason| format!("upstream host '{host}' blocked: {reason}"))?;
+        let path_prefix = match url.path().trim_end_matches('/') {
+            "" => String::new(),
+            prefix => policy::canonicalize_action_path(prefix)
+                .map_err(|e| format!("invalid upstream path prefix: {e}"))?,
+        };
+        Ok(Self {
+            scheme: url.scheme().to_string(),
+            port: url.port_or_known_default().ok_or("unknown upstream port")?,
+            host,
+            path_prefix,
+        })
+    }
+}
+
+/// The client certificate for an API that asks for one.
+fn load_identity(
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<Option<reqwest::Identity>, String> {
+    let read = |what: &str, path: &str| {
+        std::fs::read(path).map_err(|e| format!("cannot read {what} '{path}': {e}"))
+    };
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => {
+            let mut pem = read("client_cert", cert)?;
+            pem.extend_from_slice(&read("client_key", key)?);
+            reqwest::Identity::from_pem(&pem)
+                .map(Some)
+                .map_err(|e| format!("invalid client cert/key PEM: {e}"))
+        }
+        _ => Err("client_cert and client_key must be set together".into()),
+    }
+}
+
+/// Fixed headers sent beside the credential. They may not replace it.
+fn check_extra_headers(config: &ServiceConfig) -> Result<Vec<(String, String)>, String> {
+    let reserved = config.credential.known_header_names();
+    let mut headers = BTreeMap::new();
+    for (name, value) in &config.extra_headers {
+        if !valid_inject_header_name(name) {
+            return Err(format!("invalid extra_headers name '{name}'"));
+        }
+        if !valid_inject_header_value(value) {
+            return Err(format!("invalid extra_headers value for '{name}'"));
+        }
+        let lower = name.to_ascii_lowercase();
+        if reserved.contains(&lower) {
+            return Err(format!(
+                "extra_headers '{name}' collides with the credential header"
+            ));
+        }
+        headers.entry(lower).or_insert_with(|| value.clone());
+    }
+    Ok(headers.into_iter().collect())
+}
+
+impl Service {
+    fn new(
+        name: &str,
+        config: ServiceConfig,
+        providers: &Providers,
+        default_egress: EgressPolicy,
+        read_timeout: Duration,
+    ) -> Result<Self, String> {
+        let egress = if config.allow_private_ip {
+            EgressPolicy::AllowPrivate
+        } else {
+            default_egress
+        };
+        let Upstream {
+            scheme,
+            host,
+            port,
+            path_prefix,
+        } = Upstream::parse(&config.upstream, egress)?;
+        let secret_ref =
+            SecretRef::parse(&config.secret_ref).map_err(|e| format!("invalid secret_ref: {e}"))?;
+
+        let identity = load_identity(config.client_cert.as_deref(), config.client_key.as_deref())?;
+        let has_mtls = identity.is_some();
+        // Always through `build_upstream_client`, which turns redirects off
+        // and pins DNS.
+        let custom_client = if has_mtls || egress != default_egress {
+            let client = crate::egress::build_upstream_client(egress, read_timeout, identity)
+                .map_err(|e| format!("cannot build upstream HTTP client: {e}"))?;
+            Some(client)
+        } else {
+            None
+        };
+
+        config.mcp.validate(name)?;
+        let (base_url_env, placeholders) = resolve_run_env(name, &config.env)?;
+        let oauth_provider = match &config.credential {
+            ServiceCredential::OAuth { provider } => {
+                let found = providers.get(provider).cloned().ok_or_else(|| {
+                    format!("oauth provider '{provider}' is not defined in oauth_providers")
+                })?;
+                Some(found)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            upstream_base: format!("{scheme}://{host}:{port}{path_prefix}"),
+            extra_headers: check_extra_headers(&config)?,
+            protocol: config.protocol,
+            scheme,
+            host,
+            port,
+            path_prefix,
+            secret_ref,
+            credential: config.credential,
+            oauth_provider,
+            approval_wait_secs: config.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
+            allow_private_ip: config.allow_private_ip,
+            has_mtls,
+            mcp: config.mcp,
+            base_url_env,
+            placeholders,
+            custom_client,
+        })
+    }
+}
+
 impl ServiceRegistry {
     /// Load + validate `KEYDEN_SERVICES_FILE`. `None` path → empty
     /// registry (feature disabled, `/p/*` 404s).
     pub fn load(
         path: Option<&std::path::Path>,
-        default_egress: crate::egress::EgressPolicy,
+        default_egress: EgressPolicy,
         read_timeout: Duration,
     ) -> Result<Self, String> {
         let Some(path) = path else {
@@ -300,211 +485,38 @@ impl ServiceRegistry {
     pub fn from_yaml(yaml: &str) -> Result<Self, String> {
         Self::from_yaml_with(
             yaml,
-            crate::egress::EgressPolicy::PublicOnly,
+            EgressPolicy::PublicOnly,
             Duration::from_secs(crate::egress::DEFAULT_PROXY_TIMEOUT_SECS),
         )
     }
 
     pub fn from_yaml_with(
         yaml: &str,
-        default_egress: crate::egress::EgressPolicy,
+        default_egress: EgressPolicy,
         read_timeout: Duration,
     ) -> Result<Self, String> {
         let file: ServicesFile =
             serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
-        let mut providers: BTreeMap<String, Arc<crate::oauth::OAuthProviderConfig>> =
-            BTreeMap::new();
-        for p in &file.oauth_providers {
-            let pname = p.name.trim();
-            if pname.is_empty()
-                || !pname
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(format!(
-                    "oauth provider name '{pname}' must match [a-zA-Z0-9._-]"
-                ));
-            }
-            p.validate()
-                .map_err(|e| format!("oauth provider '{}': {e}", p.name))?;
-            if providers
-                .insert(pname.to_string(), Arc::new(p.clone()))
-                .is_some()
-            {
-                return Err(format!("duplicate oauth provider '{pname}'"));
-            }
-        }
+        let oauth_providers = load_providers(&file.oauth_providers)?;
         let mut services = BTreeMap::new();
-        for cfg in file.services {
-            let name = cfg.name.trim().to_string();
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                return Err(format!("service name '{name}' must match [a-zA-Z0-9._-]"));
-            }
-            if services.contains_key(&name) {
+        for config in file.services {
+            let name = config.name.trim().to_string();
+            check_name("service", &name)?;
+            let service = Service::new(
+                &name,
+                config,
+                &oauth_providers,
+                default_egress,
+                read_timeout,
+            )
+            .map_err(|e| format!("service '{name}': {e}"))?;
+            if services.insert(name.clone(), Arc::new(service)).is_some() {
                 return Err(format!("duplicate service name '{name}'"));
             }
-            let upstream = reqwest::Url::parse(&cfg.upstream).map_err(|e| {
-                format!("service '{name}': invalid upstream '{}': {e}", cfg.upstream)
-            })?;
-            if !["http", "https"].contains(&upstream.scheme()) {
-                return Err(format!(
-                    "service '{name}': upstream scheme must be http or https"
-                ));
-            }
-            if !upstream.username().is_empty() || upstream.password().is_some() {
-                return Err(format!(
-                    "service '{name}': upstream URL must not embed credentials"
-                ));
-            }
-            if upstream.query().is_some() || upstream.fragment().is_some() {
-                return Err(format!(
-                    "service '{name}': upstream URL must not include query or fragment"
-                ));
-            }
-            let host = upstream.host_str().unwrap_or("").to_string();
-            if host.is_empty() {
-                return Err(format!("service '{name}': upstream has no host"));
-            }
-            let eff_egress = if cfg.allow_private_ip {
-                crate::egress::EgressPolicy::AllowPrivate
-            } else {
-                default_egress
-            };
-            if let Err(reason) = crate::egress::check_host_literal(&host, eff_egress) {
-                return Err(format!(
-                    "service '{name}': upstream host '{host}' blocked: {reason}"
-                ));
-            }
-            let port = upstream
-                .port_or_known_default()
-                .ok_or_else(|| format!("service '{name}': unknown upstream port"))?;
-            let secret_ref = SecretRef::parse(&cfg.secret_ref)
-                .map_err(|e| format!("service '{name}': invalid secret_ref: {e}"))?;
-            let raw_prefix = upstream.path().trim_end_matches('/');
-            let path_prefix = if raw_prefix.is_empty() {
-                String::new()
-            } else {
-                policy::canonicalize_action_path(raw_prefix)
-                    .map_err(|e| format!("service '{name}': invalid upstream path prefix: {e}"))?
-            };
-            let scheme = upstream.scheme().to_string();
-            let upstream_base = format!("{scheme}://{host}:{port}{path_prefix}");
-
-            // Optional upstream mTLS: PEM cert + key file paths.
-            // Every client (mTLS or custom egress) is built through
-            // `egress::build_upstream_client` so redirects are ALWAYS
-            // disabled and DNS-pinning SSRF protection is ALWAYS active.
-            let identity = match (&cfg.client_cert, &cfg.client_key) {
-                (Some(cert_path), Some(key_path)) => {
-                    let cert_pem = std::fs::read(cert_path).map_err(|e| {
-                        format!("service '{name}': cannot read client_cert '{cert_path}': {e}")
-                    })?;
-                    let key_pem = std::fs::read(key_path).map_err(|e| {
-                        format!("service '{name}': cannot read client_key '{key_path}': {e}")
-                    })?;
-                    let mut pem = cert_pem;
-                    pem.extend_from_slice(&key_pem);
-                    Some(reqwest::Identity::from_pem(&pem).map_err(|e| {
-                        format!("service '{name}': invalid client cert/key PEM: {e}")
-                    })?)
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(format!(
-                        "service '{name}': client_cert and client_key must be set together"
-                    ))
-                }
-            };
-            let has_mtls = identity.is_some();
-            let needs_custom_client = has_mtls || eff_egress != default_egress;
-            let custom_client = if needs_custom_client {
-                Some(
-                    crate::egress::build_upstream_client(eff_egress, read_timeout, identity)
-                        .map_err(|e| {
-                            format!("service '{name}': cannot build upstream HTTP client: {e}")
-                        })?,
-                )
-            } else {
-                None
-            };
-
-            cfg.mcp.validate(&name)?;
-            let (base_url_env, placeholders) = resolve_run_env(&name, &cfg.env)?;
-
-            // OAuth provider resolution (RFC-0005): `type: oauth`
-            // requires a matching `oauth_providers` entry.
-            let oauth_provider = match &cfg.credential {
-                ServiceCredential::OAuth { provider } => Some(
-                    providers.get(provider).cloned().ok_or_else(|| {
-                        format!(
-                            "service '{name}': oauth provider '{provider}' is not defined in oauth_providers"
-                        )
-                    })?,
-                ),
-                _ => None,
-            };
-
-            // Static extra headers (RFC-0004): valid names, no
-            // hop-by-hop/control headers, no collision with the
-            // credential's statically known header name.
-            let mut extra_headers: Vec<(String, String)> = Vec::new();
-            for (hname, hval) in &cfg.extra_headers {
-                if !crate::services::credential::valid_inject_header_name(hname) {
-                    return Err(format!(
-                        "service '{name}': invalid extra_headers name '{hname}'"
-                    ));
-                }
-                if !crate::services::credential::valid_inject_header_value(hval) {
-                    return Err(format!(
-                        "service '{name}': invalid extra_headers value for '{hname}'"
-                    ));
-                }
-                let lower = hname.to_ascii_lowercase();
-                if cfg
-                    .credential
-                    .known_header_names()
-                    .iter()
-                    .any(|c| c == &lower)
-                {
-                    return Err(format!(
-                        "service '{name}': extra_headers '{hname}' collides with the credential header"
-                    ));
-                }
-                extra_headers.push((lower, hval.clone()));
-            }
-            extra_headers.sort();
-            extra_headers.dedup_by(|a, b| a.0 == b.0);
-
-            services.insert(
-                name,
-                Arc::new(Service {
-                    protocol: cfg.protocol,
-                    scheme,
-                    upstream_base,
-                    host,
-                    port,
-                    path_prefix,
-                    secret_ref,
-                    credential: cfg.credential,
-                    oauth_provider,
-                    extra_headers,
-                    approval_wait_secs: cfg.approval_wait_secs.map(|s| s.min(MAX_WAIT_SECS)),
-                    allow_private_ip: cfg.allow_private_ip,
-                    has_mtls,
-                    mcp: cfg.mcp,
-                    base_url_env,
-                    placeholders,
-                    custom_client,
-                }),
-            );
         }
         Ok(Self {
             services,
-            oauth_providers: providers,
+            oauth_providers,
         })
     }
 
