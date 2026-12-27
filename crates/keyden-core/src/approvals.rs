@@ -403,10 +403,7 @@ impl ApprovalStore {
     /// Load existing approvals; a missing file starts empty.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ApprovalError> {
         let path = path.into();
-        let approvals = match std::fs::read_to_string(&path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
-            _ => Vec::new(),
-        };
+        let approvals = crate::json_file::load(&path)?;
         Ok(Self { path, approvals })
     }
 
@@ -452,16 +449,7 @@ impl ApprovalStore {
                 }
             }
         }
-        let tmp = self.path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(&self.approvals)?;
-        std::fs::write(&tmp, text)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        Ok(crate::json_file::save(&self.path, &self.approvals)?)
     }
 
     /// Mark a pending approval expired if its window passed.

@@ -1,7 +1,7 @@
 //! Shared access checks: kill switch, policy gate, and grant scope.
 
 use crate::audit::record_audit;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, backend_failed, forbidden, not_found, ApiError};
 use crate::state::AppState;
 use axum::http::StatusCode;
 use keyden_connectors::ConnectorError;
@@ -31,11 +31,9 @@ pub(crate) async fn ensure_principal_active(
                 audit_decision(state, ctx, "access.denied", r, &decision).await;
             }
             None => {
-                let mut ev = AuditEvent::new("access.denied");
-                ev.request_id = Some(ctx.request_id.clone());
-                ev.principal_id = Some(ctx.principal.id.clone());
+                let mut ev = AuditEvent::by(ctx, "access.denied");
                 ev.decision = Some("deny".into());
-                ev.extra.insert("reason".into(), reason.clone());
+                ev.set("reason", reason.clone());
                 record_audit(state, ev).await;
             }
         }
@@ -86,12 +84,7 @@ pub(crate) fn decision_gate(d: &policy::Decision, request_id: &str) -> Option<Ap
             "APPROVAL_REQUIRED",
             format!("{} — request a grant via POST /v1/approvals", d.reason),
         )),
-        policy::DecisionKind::Deny => Some(api_error(
-            request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
-            d.reason.clone(),
-        )),
+        policy::DecisionKind::Deny => Some(forbidden(request_id, d.reason.clone())),
     }
 }
 
@@ -153,19 +146,11 @@ pub(crate) fn cnf_matches(v: &keyden_core::token::VerifiedToken, thumbprint: Opt
 
 pub(crate) fn connector_err(e: ConnectorError, request_id: &str) -> ApiError {
     match e {
-        ConnectorError::NotFound(m) => api_error(request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m),
-        ConnectorError::UnknownBackend(b) => api_error(
-            request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("backend '{b}' not configured"),
-        ),
-        other => api_error(
-            request_id,
-            StatusCode::BAD_GATEWAY,
-            "BACKEND_ERROR",
-            other.to_string(),
-        ),
+        ConnectorError::NotFound(m) => not_found(request_id, m),
+        ConnectorError::UnknownBackend(b) => {
+            not_found(request_id, format!("backend '{b}' not configured"))
+        }
+        other => backend_failed(request_id, other.to_string()),
     }
 }
 
@@ -181,24 +166,17 @@ pub(crate) async fn audit_decision(
     secret_ref: &SecretRef,
     decision: &policy::Decision,
 ) -> Option<keyden_core::audit::AuditEvent> {
-    let mut event = keyden_core::audit::AuditEvent::new(event_type);
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
-    event
-        .extra
-        .insert("secret_ref".into(), secret_ref.as_full_with_version());
-    event
-        .extra
-        .insert("decision".into(), format!("{:?}", decision.kind));
+    let mut event = AuditEvent::by(ctx, event_type);
+    event.set("secret_ref", secret_ref.as_full_with_version());
+    event.set("decision", format!("{:?}", decision.kind));
     if let Some(r) = &decision.matched_rule {
-        event.extra.insert("matched_rule".into(), r.clone());
+        event.set("matched_rule", r.clone());
     }
     if let Some(f) = &decision.policy_file {
-        event.extra.insert("policy_file".into(), f.clone());
+        event.set("policy_file", f.clone());
     }
     if let Some(ip) = ctx.source_ip {
-        event.extra.insert("source_ip".into(), ip.to_string());
+        event.set("source_ip", ip.to_string());
     }
     let sealed = record_audit(state, event).await;
 

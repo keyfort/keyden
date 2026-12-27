@@ -15,6 +15,7 @@ import {
   type AgentItem,
   type BreakglassResponse,
   type KeydenClient,
+  type PendingBreakglass,
   type RbacResponse,
   type RevocationsResponse,
 } from "../api/client";
@@ -26,6 +27,7 @@ import { TableSkeleton } from "../components/ui/list-state";
 import { ModalDialog } from "../components/ui/dialog";
 import { SelectField } from "../components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { revealHidden } from "../lib/display";
 import { Tooltip } from "../components/ui/tooltip";
 
 export type AccessTab = "agents" | "response" | "rbac";
@@ -98,7 +100,7 @@ export function AgentsRbacPage({
   const [bgSecretRef, setBgSecretRef] = useState("");
   const [bgDelivery, setBgDelivery] = useState<"both" | "proxy" | "inject">("proxy");
   const [bgTtl, setBgTtl] = useState("3600");
-  const [bgSecondApprover, setBgSecondApprover] = useState("");
+  const [bgPending, setBgPending] = useState<PendingBreakglass[]>([]);
   const [bgJustification, setBgJustification] = useState("");
   const [bgIssued, setBgIssued] = useState<BreakglassResponse | null>(null);
 
@@ -114,7 +116,7 @@ export function AgentsRbacPage({
     setLoading(true);
     setRevocationsErr(null);
     try {
-      const [agentsResult, rbacRes, revRes] = await Promise.all([
+      const [agentsResult, rbacRes, revRes, pending] = await Promise.all([
         client
           .listAgents()
           .then((res) => ({ items: res.data, disabledOnly: false }))
@@ -138,7 +140,9 @@ export function AgentsRbacPage({
           setRevocationsErr(err instanceof Error ? err.message : "Unable to load revocations");
           return null;
         }),
+        client.listBreakglass().catch(() => ({ data: [] })),
       ]);
+      setBgPending(pending.data);
       setAgents(agentsResult.items);
       setDisabledOnlyMode(agentsResult.disabledOnly);
       if (rbacRes) setLocalRbac(rbacRes);
@@ -218,31 +222,42 @@ export function AgentsRbacPage({
 
   async function handleBreakglassSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!bgPrincipalId.trim() || !bgSecretRef.trim() || !bgSecondApprover.trim() || !bgJustification.trim()) {
+    if (!bgPrincipalId.trim() || !bgSecretRef.trim() || !bgJustification.trim()) {
       return;
     }
     setBusy(true);
     setBanner(null);
     try {
-      const res = await client.issueBreakglass({
+      const res = await client.requestBreakglass({
         principal_id: bgPrincipalId.trim(),
         principal_type: bgPrincipalType,
         secret_ref: bgSecretRef.trim(),
         delivery_mode: bgDelivery === "both" ? undefined : bgDelivery,
         ttl_secs: Number(bgTtl),
-        second_approver: bgSecondApprover.trim(),
         justification: bgJustification.trim(),
       });
-      setBgIssued(res);
       setBgOpen(false);
       setBgJustification("");
       setBanner({
         tone: "allow",
-        text: `Issued break-glass grant for '${res.principal_id}' on '${res.secret_ref}' (TTL ${res.ttl_secs}s). Recorded in SHA-256 audit chain.`,
+        text: `Requested emergency access to ${res.secret_ref}. A different operator has 15 minutes to confirm it.`,
       });
-      await onStatsChanged();
+      await Promise.all([load(), onStatsChanged()]);
     } catch (err) {
-      setBanner({ tone: "deny", text: err instanceof Error ? err.message : "Break-glass issuance failed" });
+      setBanner({ tone: "deny", text: err instanceof Error ? err.message : "The request failed" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleBreakglassConfirm(id: string) {
+    setBusy(true);
+    setBanner(null);
+    try {
+      setBgIssued(await client.confirmBreakglass(id));
+      await Promise.all([load(), onStatsChanged()]);
+    } catch (err) {
+      setBanner({ tone: "deny", text: err instanceof Error ? err.message : "Confirming failed" });
     } finally {
       setBusy(false);
     }
@@ -310,7 +325,7 @@ export function AgentsRbacPage({
               <Tooltip
                 label={
                   canIssueBreakglass
-                    ? "Issue a dual-approved, time-boxed emergency grant"
+                    ? "Ask for emergency access. Another operator has to confirm it"
                     : "Requires breakglass:issue permission"
                 }
               >
@@ -321,7 +336,7 @@ export function AgentsRbacPage({
                     disabled={!canIssueBreakglass}
                     onClick={() => setBgOpen(true)}
                   >
-                    <Flame size={13} /> Issue Break-Glass
+                    <Flame size={13} /> Request emergency access
                   </button>
                 </span>
               </Tooltip>
@@ -566,15 +581,33 @@ export function AgentsRbacPage({
                 <div>
                   <h2 className="card-title">Break-glass emergency access</h2>
                   <p className="card-desc">
-                    Mint a dual-approved, time-boxed (max 4h), non-renewable emergency grant for a single <span className="mono">secret_ref</span>. Explicit <span className="mono">deny</span> policies remain absolute and can never be bypassed.
+                    A grant of at most 4 hours for a single <span className="mono">secret_ref</span>. Explicit <span className="mono">deny</span> policies remain absolute and can never be bypassed.
                   </p>
                 </div>
               </div>
-              <div className="card-body">
+              <div className="card-body stack-md">
+                {bgPending.map((p) => (
+                  <div key={p.id} className="banner banner-warn" style={{ justifyContent: "space-between" }}>
+                    <span>
+                      <strong>{revealHidden(p.requested_by)}</strong> asks for{" "}
+                      <span className="mono">{revealHidden(p.secret_ref)}</span> for{" "}
+                      <span className="mono">{revealHidden(p.principal_id)}</span>: {revealHidden(p.justification)}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || p.requested_by === rbac?.caller.principal_id}
+                      title={p.requested_by === rbac?.caller.principal_id ? "A different operator has to confirm this" : undefined}
+                      onClick={() => void handleBreakglassConfirm(p.id)}
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                ))}
                 <div className="kv-list">
-                  <div className="kv-key">Dual approval</div>
+                  <div className="kv-key">Two operators</div>
                   <div className="kv-val">
-                    Requires a distinct <span className="mono-pill">second_approver</span> identity alongside the active operator (<span className="mono">{rbac?.caller.principal_id ?? "current session"}</span>).
+                    One operator asks and a different one confirms, each signed in as themselves. You are <span className="mono">{rbac?.caller.principal_id ?? "signed in"}</span>.
                   </div>
                   <div className="kv-key">Audit &amp; alerting</div>
                   <div className="kv-val">
@@ -777,8 +810,8 @@ export function AgentsRbacPage({
       <ModalDialog
         open={bgOpen}
         onOpenChange={setBgOpen}
-        title="Issue break-glass emergency grant"
-        description="Mint a dual-approved, time-boxed grant for a single secret_ref. Recorded in the SHA-256 audit chain and dispatched to webhooks."
+        title="Request emergency access"
+        description="A different operator has to confirm this within 15 minutes. Both of you are recorded in the audit log."
         icon={<Flame size={18} color="var(--warn-fg)" />}
         footer={
           <>
@@ -793,11 +826,10 @@ export function AgentsRbacPage({
                 busy ||
                 !bgPrincipalId.trim() ||
                 !bgSecretRef.trim() ||
-                !bgSecondApprover.trim() ||
                 !bgJustification.trim()
               }
             >
-              {busy ? "Issuing…" : "Mint Break-Glass Grant"}
+              {busy ? "Requesting…" : "Request access"}
             </button>
           </>
         }
@@ -861,18 +893,6 @@ export function AgentsRbacPage({
                 onValueChange={setBgTtl}
               />
             </div>
-          </div>
-
-          <div className="field">
-            <label htmlFor="bg-second-approver">Second approver (distinct admin identity)</label>
-            <input
-              id="bg-second-approver"
-              className="input mono"
-              required
-              placeholder="secops-lead@acme.com"
-              value={bgSecondApprover}
-              onChange={(e) => setBgSecondApprover(e.target.value)}
-            />
           </div>
 
           <div className="field">

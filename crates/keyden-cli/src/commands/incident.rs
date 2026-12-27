@@ -1,23 +1,23 @@
 //! Incident response: explain, break-glass, revoke, and kill switch.
 
-use crate::cli::{BreakglassArgs, PrincipalCmd};
-use crate::client::BrokerClient;
+use crate::cli::{BreakglassCmd, ExplainArgs, PrincipalCmd};
+use crate::client::{urlencode, BrokerClient};
 use crate::output;
+use serde_json::{json, Value};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn explain(
-    url: Option<&str>,
-    principal_id: &str,
-    secret_ref: &str,
-    principal_type: &str,
-    attrs: &[String],
-    op: &str,
-    delivery: Option<&str>,
-    action: Option<&str>,
-) -> anyhow::Result<()> {
+pub(crate) async fn explain(url: Option<&str>, args: ExplainArgs) -> anyhow::Result<()> {
+    let ExplainArgs {
+        principal_id,
+        secret_ref,
+        principal_type,
+        attrs,
+        op,
+        delivery,
+        action,
+    } = args;
     let client = BrokerClient::operator(url)?;
     let mut attributes = serde_json::Map::new();
-    for a in attrs {
+    for a in &attrs {
         let (k, v) = a
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("--attr must be key=value"))?;
@@ -68,63 +68,82 @@ pub(crate) async fn explain(
     Ok(())
 }
 
-pub(crate) async fn breakglass(url: Option<&str>, a: BreakglassArgs) -> anyhow::Result<()> {
+pub(crate) async fn breakglass(url: Option<&str>, cmd: BreakglassCmd) -> anyhow::Result<()> {
     let client = BrokerClient::operator(url)?;
-    let ttl_secs = a
-        .ttl
-        .as_deref()
-        .map(|t| {
-            keyden_core::policy::parse_duration_secs(t)
-                .ok_or_else(|| anyhow::anyhow!("--ttl must look like 30m, 1h, 2h"))
-        })
-        .transpose()?;
-    let mut body = serde_json::json!({
-        "principal_id": a.principal_id,
-        "principal_type": a.principal_type,
-        "secret_ref": a.secret_ref,
-        "justification": a.justification,
-        "second_approver": a.second_approver,
-    });
-    if let Some(d) = &a.delivery {
-        body["delivery_mode"] = serde_json::json!(d);
+    match cmd {
+        BreakglassCmd::Request(args) => {
+            let ttl = args
+                .ttl
+                .as_deref()
+                .map(|t| {
+                    keyden_core::policy::parse_duration_secs(t)
+                        .ok_or_else(|| anyhow::anyhow!("--ttl must look like 30m, 1h, 2h"))
+                })
+                .transpose()?;
+            let body = json!({
+                "principal_id": args.principal_id,
+                "principal_type": args.principal_type,
+                "secret_ref": args.secret_ref,
+                "justification": args.justification,
+                "delivery_mode": args.delivery,
+                "ttl_secs": ttl,
+            });
+            let resp = client.post("/admin/v1/breakglass", body).await?;
+            if output::json_mode() {
+                return output::print_json(&resp);
+            }
+            output::done("Requested. Another operator has 15 minutes to confirm it");
+            let id = resp["id"].as_str().unwrap_or("?");
+            output::next_steps(&[(
+                &format!("keyden breakglass confirm {id}"),
+                "for the other operator to run",
+            )]);
+        }
+        BreakglassCmd::List => {
+            let resp = client.get("/admin/v1/breakglass").await?;
+            if output::json_mode() {
+                return output::print_json(&resp);
+            }
+            let text = |row: &Value, field: &str| row[field].as_str().unwrap_or("?").to_string();
+            let rows: Vec<Vec<String>> = resp["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    [
+                        "id",
+                        "requested_by",
+                        "principal_id",
+                        "secret_ref",
+                        "justification",
+                    ]
+                    .map(|f| text(r, f))
+                    .to_vec()
+                })
+                .collect();
+            if rows.is_empty() {
+                println!("No emergency request is waiting.");
+            } else {
+                output::table(&["id", "asked by", "for", "secret", "reason"], &rows);
+            }
+        }
+        BreakglassCmd::Confirm { id } => {
+            let path = format!("/admin/v1/breakglass/{}/confirm", urlencode(&id));
+            let resp = client.post(&path, json!({})).await?;
+            if output::json_mode() {
+                return output::print_json(&resp);
+            }
+            let text = |field: &str| output::clean(resp[field].as_str().unwrap_or("?"));
+            eprintln!(
+                "Emergency grant for {} on {}, valid for {} seconds. Pass it on privately:",
+                text("principal_id"),
+                text("secret_ref"),
+                resp["ttl_secs"]
+            );
+            println!("{}", text("grant_token"));
+            output::note("they use it as KEYDEN_TOKEN=<grant> keyden get <secret_ref>");
+        }
     }
-    if let Some(s) = ttl_secs {
-        body["ttl_secs"] = serde_json::json!(s);
-    }
-    let resp = client.post("/admin/v1/breakglass", body).await?;
-    if output::json_mode() {
-        return output::print_json(&resp);
-    }
-    println!("break-glass grant issued");
-    println!(
-        "  principal:   {}",
-        resp["principal_id"].as_str().unwrap_or("?")
-    );
-    println!(
-        "  secret_ref:  {}",
-        resp["secret_ref"].as_str().unwrap_or("?")
-    );
-    println!(
-        "  deliveries:  {}",
-        resp["delivery_modes"]
-            .as_array()
-            .map(|a| a
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join(", "))
-            .unwrap_or_default()
-    );
-    println!("  ttl_secs:    {}", resp["ttl_secs"].as_u64().unwrap_or(0));
-    println!(
-        "  expires_at:  {}",
-        resp["expires_at"].as_u64().unwrap_or(0)
-    );
-    println!(
-        "grant_token: {}",
-        resp["grant_token"].as_str().unwrap_or("?")
-    );
-    eprintln!("use as: KEYDEN_TOKEN=<grant_token> keyden get <secret_ref>");
     Ok(())
 }
 

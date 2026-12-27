@@ -53,6 +53,22 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
+    /// An event caused by the caller of `ctx`.
+    #[must_use]
+    pub fn by(ctx: &keyden_types::RequestContext, event: impl Into<String>) -> Self {
+        let mut ev = Self::new(event);
+        ev.request_id = Some(ctx.request_id.clone());
+        ev.principal_id = Some(ctx.principal.id.clone());
+        ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+        ev
+    }
+
+    /// Attach a detail. Never a secret value.
+    pub fn set(&mut self, name: &str, value: impl Into<String>) -> &mut Self {
+        self.extra.insert(name.to_string(), value.into());
+        self
+    }
+
     pub fn new(event: impl Into<String>) -> Self {
         Self {
             ts: OffsetDateTime::now_utc()

@@ -1,7 +1,7 @@
 //! Caller authentication: mTLS, broker JWTs, and session tokens.
 
 use crate::access::cnf_matches;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, forbidden, ApiError};
 use crate::sessions_api;
 use crate::state::AppState;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -110,10 +110,7 @@ pub(crate) fn verify_session(
     request_id: &str,
 ) -> Result<(Principal, sessions_api::SessionScope), ApiError> {
     if !sessions_api::session_token_allowed_on(method, path) {
-        return Err(api_error(
-            request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
+        return Err(forbidden(request_id,
             "session tokens can only call /p/{service}, /r/{host}, GET /v1/sessions/me, GET /v1/sessions/me/services, DELETE /v1/sessions/me, and POST /v1/check",
         ));
     }

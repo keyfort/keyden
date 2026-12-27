@@ -6,7 +6,7 @@
 //! (`/v1/approvals`, `/admin/v1/approvals`).
 
 mod access;
-mod admin_api;
+mod admin;
 mod app_catalog;
 mod approvals_api;
 mod audit;
@@ -20,6 +20,7 @@ mod egress;
 mod error;
 mod explain;
 mod health;
+mod kill_switch;
 mod limits;
 mod local_auth;
 mod mcp_gateway;

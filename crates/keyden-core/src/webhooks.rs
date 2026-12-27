@@ -14,7 +14,9 @@ pub const KNOWN_EVENTS: &[&str] = &[
     "approval.requested",
     "approval.decided",
     "access.denied",
+    "breakglass.requested",
     "access.breakglass",
+    "mcp.schema_drift",
     "webhook.test",
 ];
 
@@ -69,10 +71,7 @@ pub struct WebhookStore {
 impl WebhookStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, WebhookError> {
         let path = path.into();
-        let endpoints = match std::fs::read_to_string(&path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
-            _ => Vec::new(),
-        };
+        let endpoints = crate::json_file::load(&path)?;
         Ok(Self { path, endpoints })
     }
 
@@ -112,18 +111,8 @@ impl WebhookStore {
         Ok(true)
     }
 
-    /// Atomic write: temp file in the same directory, then rename.
-    /// 0600 — the file holds HMAC signing secrets.
     pub fn save(&self) -> Result<(), WebhookError> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&self.endpoints)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        Ok(crate::json_file::save(&self.path, &self.endpoints)?)
     }
 }
 

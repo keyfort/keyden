@@ -1,21 +1,18 @@
 //! Live approvals bound to one exact request.
 
 use crate::access::audit_decision;
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, internal, ApiError};
 use crate::services::call::{Action, Approved, Call};
 use crate::services::gateway::ApprovalRuleMeta;
 use crate::services::registry::{APPROVAL_ID_HEADER, DEFAULT_WAIT_SECS, MAX_WAIT_SECS, WAIT_POLL};
-use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
 use keyden_core::{
-    approvals::{unix_now, Approval, ApprovalStatus, BodyPreview, BoundRequest},
+    approvals::{unix_now, Approval, ApprovalStatus, ApprovalStore, BodyPreview, BoundRequest},
     audit::AuditEvent,
     policy::{self},
 };
-use keyden_types::{RequestContext, SecretRef};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) fn approval_receipt_entry(a: &Approval) -> serde_json::Value {
@@ -37,60 +34,53 @@ pub(crate) fn approval_receipt_entry(a: &Approval) -> serde_json::Value {
     })
 }
 
-/// Replay path: atomically validate and burn a single-use bound approval
-/// supplied via `X-Keyden-Approval-Id`.
-pub(crate) async fn consume_bound_approval(
-    state: &Arc<AppState>,
-    ctx: &RequestContext,
-    secret_ref: &SecretRef,
+/// Use up an approved request. This happens once, and only for the caller,
+/// secret, and request it was approved for.
+fn consume(
+    store: &mut ApprovalStore,
+    call: Call<'_>,
     request_hash: &str,
     approval_id: &str,
 ) -> Result<Approved, ApiError> {
-    let mut store = state.approvals.lock().await;
-    store.expire_if_needed(approval_id).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("approval store error: {e}"),
-        )
-    })?;
-    let approval = store.get_mut(approval_id).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "APPROVAL_INVALID",
-            "approval not found",
-        )
-    })?;
+    let id = &call.ctx.request_id;
+    let invalid = |reason: String| api_error(id, StatusCode::FORBIDDEN, "APPROVAL_INVALID", reason);
+    let approval = store
+        .get_mut(approval_id)
+        .ok_or_else(|| invalid("approval not found".into()))?;
     approval
         .try_consume_bound(
-            &ctx.principal.id,
-            &secret_ref.as_full(),
+            &call.ctx.principal.id,
+            &call.service.secret_ref.as_full(),
             request_hash,
             unix_now(),
         )
-        .map_err(|reason| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "APPROVAL_INVALID",
-                reason,
-            )
-        })?;
+        .map_err(|reason| invalid(reason.to_string()))?;
     let receipt_entry = approval_receipt_entry(approval);
-    store.save().map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("failed to persist approval consumption: {e}"),
-        )
-    })?;
+    store
+        .save()
+        .map_err(|e| internal(id, format!("failed to persist approval consumption: {e}")))?;
     Ok(Approved {
         approval_id: approval_id.to_string(),
         receipt_entry,
     })
+}
+
+/// The caller sends the request again with `X-Keyden-Approval-Id`.
+pub(crate) async fn consume_bound_approval(
+    call: Call<'_>,
+    request_hash: &str,
+    approval_id: &str,
+) -> Result<Approved, ApiError> {
+    let mut store = call.state.approvals.lock().await;
+    expire(&mut store, call, approval_id)?;
+    consume(&mut store, call, request_hash, approval_id)
+}
+
+fn expire(store: &mut ApprovalStore, call: Call<'_>, approval_id: &str) -> Result<(), ApiError> {
+    store
+        .expire_if_needed(approval_id)
+        .map(|_| ())
+        .map_err(|e| internal(&call.ctx.request_id, format!("approval store error: {e}")))
 }
 
 /// Live pause-and-approve path: create a single-use bound approval,
@@ -113,10 +103,8 @@ pub(crate) async fn request_approval(
     } = call;
     let request_hash = action.request_hash.as_str();
     if meta.approvers.is_empty() {
-        return Err(api_error(
+        return Err(internal(
             &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
             "matched approval rule has no approvers (lint should have caught this)",
         ));
     }
@@ -174,26 +162,19 @@ pub(crate) async fn request_approval(
     let expires_at = approval.expires_at;
 
     state.approvals.lock().await.insert(approval).map_err(|e| {
-        api_error(
+        internal(
             &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
             format!("cannot persist bound approval: {e}"),
         )
     })?;
     state.metrics.inc("keyden_approvals_requested_total", &[]);
 
-    let mut ev = AuditEvent::new("approval.requested");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
-    ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+    let mut ev = AuditEvent::by(ctx, "approval.requested");
     ev.secret_ref = Some(service.secret_ref.as_full());
     ev.approval_id = Some(approval_id.clone());
-    ev.extra
-        .insert("approval_binding".into(), "exact_request".into());
-    ev.extra
-        .insert("request_hash".into(), request_hash.to_string());
-    ev.extra.insert("service".into(), service_name.to_string());
+    ev.set("approval_binding", "exact_request");
+    ev.set("request_hash", request_hash.to_string());
+    ev.set("service", service_name.to_string());
     crate::audit::record_audit(state, ev).await;
 
     crate::notify::emit(
@@ -220,169 +201,93 @@ pub(crate) async fn request_approval(
     wait_for_decision(call, &approval_id, request_hash, decision).await
 }
 
-/// Shared live-wait loop for bound approvals: holds the request until
-/// quorum approves (consumes the single-use grant), an approver denies,
-/// the approval expires, the principal/secret is revoked, or the wait
-/// deadline / semaphore pool elapses — then returns the actionable
-/// `APPROVAL_REQUIRED` error carrying the approval id for replay.
+enum Progress {
+    Approved(Approved),
+    Denied,
+    Expired,
+    Pending,
+}
+
+async fn progress(
+    call: Call<'_>,
+    request_hash: &str,
+    approval_id: &str,
+) -> Result<Progress, ApiError> {
+    let mut store = call.state.approvals.lock().await;
+    expire(&mut store, call, approval_id)?;
+    let status = store
+        .get(approval_id)
+        .map(|a| a.effective_status(unix_now()));
+    Ok(match status {
+        Some(ApprovalStatus::Approved) => {
+            Progress::Approved(consume(&mut store, call, request_hash, approval_id)?)
+        }
+        Some(ApprovalStatus::Pending) => Progress::Pending,
+        Some(ApprovalStatus::Expired) => Progress::Expired,
+        Some(ApprovalStatus::Denied) | None => Progress::Denied,
+    })
+}
+
+/// Hold the call until someone decides, the approval expires, the caller is
+/// disabled, or the wait is over.
 async fn wait_for_decision(
     call: Call<'_>,
     approval_id: &str,
     request_hash: &str,
     decision: &policy::Decision,
 ) -> Result<Approved, ApiError> {
-    let Call {
-        state,
-        ctx,
-        service,
-        headers,
-        ..
-    } = call;
-    let wait_secs = parse_prefer_wait(headers)
-        .unwrap_or_else(|| service.approval_wait_secs.unwrap_or(DEFAULT_WAIT_SECS))
+    let state = call.state;
+    let wait_secs = parse_prefer_wait(call.headers)
+        .or(call.service.approval_wait_secs)
+        .unwrap_or(DEFAULT_WAIT_SECS)
         .min(MAX_WAIT_SECS);
+    // Only so many calls can be held at once. The rest return right away.
+    let slot = state.approval_wait_sem.clone().try_acquire_owned();
+    if wait_secs > 0 && slot.is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            // Listen before looking, so a decision in between is not missed.
+            let notified = state.approval_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-    if wait_secs > 0 {
-        if let Ok(_permit) = state.approval_wait_sem.clone().try_acquire_owned() {
-            let deadline = Instant::now() + Duration::from_secs(wait_secs);
-            loop {
-                // Register waiter BEFORE inspecting state so no wakeup
-                // between check and sleep can ever be missed.
-                let notified = state.approval_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-
-                // Abort immediately if principal was disabled or secret quarantined mid-wait.
-                crate::access::ensure_principal_active(state, ctx, Some(&service.secret_ref))
-                    .await?;
-
-                enum WaitOutcome {
-                    Consumed(Approved),
-                    Denied,
-                    Expired,
-                    Pending,
+            crate::access::ensure_principal_active(state, call.ctx, Some(&call.service.secret_ref))
+                .await?;
+            let refused = match progress(call, request_hash, approval_id).await? {
+                Progress::Approved(approved) => return Ok(approved),
+                Progress::Denied => Some(("APPROVAL_DENIED", "was denied")),
+                Progress::Expired => {
+                    state.metrics.inc("keyden_approvals_expired_total", &[]);
+                    Some(("APPROVAL_EXPIRED", "expired"))
                 }
-                let outcome = {
-                    let mut store = state.approvals.lock().await;
-                    store.expire_if_needed(approval_id).map_err(|e| {
-                        api_error(
-                            &ctx.request_id,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "INTERNAL",
-                            format!("approval store error: {e}"),
-                        )
-                    })?;
-                    match store.get_mut(approval_id) {
-                        Some(a) => match a.effective_status(unix_now()) {
-                            ApprovalStatus::Approved => {
-                                a.try_consume_bound(
-                                    &ctx.principal.id,
-                                    &service.secret_ref.as_full(),
-                                    request_hash,
-                                    unix_now(),
-                                )
-                                .map_err(|reason| {
-                                    api_error(
-                                        &ctx.request_id,
-                                        StatusCode::FORBIDDEN,
-                                        "APPROVAL_INVALID",
-                                        reason,
-                                    )
-                                })?;
-                                let entry = approval_receipt_entry(a);
-                                store.save().map_err(|e| {
-                                    api_error(
-                                        &ctx.request_id,
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        "INTERNAL",
-                                        format!("failed to persist approval consumption: {e}"),
-                                    )
-                                })?;
-                                WaitOutcome::Consumed(Approved {
-                                    approval_id: approval_id.to_string(),
-                                    receipt_entry: entry,
-                                })
-                            }
-                            ApprovalStatus::Denied => WaitOutcome::Denied,
-                            ApprovalStatus::Expired => WaitOutcome::Expired,
-                            ApprovalStatus::Pending => WaitOutcome::Pending,
-                        },
-                        None => WaitOutcome::Denied,
-                    }
-                };
-
-                match outcome {
-                    WaitOutcome::Consumed(rec) => return Ok(rec),
-                    WaitOutcome::Denied => {
-                        audit_decision(
-                            state,
-                            ctx,
-                            "secret.proxy.denied",
-                            &service.secret_ref,
-                            decision,
-                        )
-                        .await;
-                        return Err(api_error(
-                            &ctx.request_id,
-                            StatusCode::FORBIDDEN,
-                            "APPROVAL_DENIED",
-                            format!("approval '{approval_id}' was denied"),
-                        )
+                Progress::Pending => None,
+            };
+            if let Some((code, what)) = refused {
+                record_denial(call, decision).await;
+                let message = format!("approval '{approval_id}' {what}");
+                return Err(
+                    api_error(&call.ctx.request_id, StatusCode::FORBIDDEN, code, message)
                         .with_details(json!({
                             "approval_id": approval_id,
                             "request_hash": request_hash,
-                        })));
-                    }
-                    WaitOutcome::Expired => {
-                        state.metrics.inc("keyden_approvals_expired_total", &[]);
-                        audit_decision(
-                            state,
-                            ctx,
-                            "secret.proxy.denied",
-                            &service.secret_ref,
-                            decision,
-                        )
-                        .await;
-                        return Err(api_error(
-                            &ctx.request_id,
-                            StatusCode::FORBIDDEN,
-                            "APPROVAL_EXPIRED",
-                            format!("approval '{approval_id}' expired"),
-                        )
-                        .with_details(json!({
-                            "approval_id": approval_id,
-                            "request_hash": request_hash,
-                        })));
-                    }
-                    WaitOutcome::Pending => {}
-                }
+                        })),
+                );
+            }
 
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let step = (deadline - now).min(WAIT_POLL);
-                tokio::select! {
-                    _ = notified => {}
-                    _ = tokio::time::sleep(step) => {}
-                }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(left.min(WAIT_POLL)) => {}
             }
         }
     }
 
-    // Timeout / Prefer: wait=0 / live-wait pool full → return actionable
-    // 403 with the approval_id so the caller can replay the exact request
-    // with `X-Keyden-Approval-Id` once approved.
-    audit_decision(
-        state,
-        ctx,
-        "secret.proxy.denied",
-        &service.secret_ref,
-        decision,
-    )
-    .await;
+    record_denial(call, decision).await;
     Err(api_error(
-        &ctx.request_id,
+        &call.ctx.request_id,
         StatusCode::FORBIDDEN,
         "APPROVAL_REQUIRED",
         format!(
@@ -396,6 +301,18 @@ async fn wait_for_decision(
         "retry_header": APPROVAL_ID_HEADER,
         "poll_url": format!("/v1/approvals/{approval_id}"),
     })))
+}
+
+async fn record_denial(call: Call<'_>, decision: &policy::Decision) {
+    let secret_ref = &call.service.secret_ref;
+    audit_decision(
+        call.state,
+        call.ctx,
+        "secret.proxy.denied",
+        secret_ref,
+        decision,
+    )
+    .await;
 }
 
 /// Parse RFC 7240 `Prefer: wait=N` (supports multiple tokens/headers).

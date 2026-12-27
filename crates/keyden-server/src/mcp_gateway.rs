@@ -367,21 +367,15 @@ pub(crate) async fn filter_discovery_response(
 
     for drift in &report.drift_events {
         state.metrics.inc("keyden_mcp_schema_drift_total", &[]);
-        let mut ev = AuditEvent::new("mcp.schema_drift");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
-        ev.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+        let mut ev = AuditEvent::by(ctx, "mcp.schema_drift");
         ev.secret_ref = Some(secret_ref.as_full_with_version());
         ev.decision = Some("deny".to_string());
-        ev.extra.insert("service".into(), service_name.to_string());
-        ev.extra.insert("mcp_tool".into(), drift.tool_name.clone());
-        ev.extra
-            .insert("pin_mode".into(), drift.mode.as_str().to_string());
-        ev.extra
-            .insert("actual_schema_sha256".into(), drift.actual.clone());
+        ev.set("service", service_name.to_string());
+        ev.set("mcp_tool", drift.tool_name.clone());
+        ev.set("pin_mode", drift.mode.as_str().to_string());
+        ev.set("actual_schema_sha256", drift.actual.clone());
         if let Some(exp) = &drift.expected {
-            ev.extra
-                .insert("expected_schema_sha256".into(), exp.clone());
+            ev.set("expected_schema_sha256", exp.clone());
         }
         crate::audit::record_audit(state, ev).await;
         crate::notify::emit(

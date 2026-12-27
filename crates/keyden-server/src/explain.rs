@@ -1,25 +1,18 @@
 //! `POST /admin/v1/explain`: dry-run policy evaluation.
 
 use crate::audit::record_audit;
-use crate::authn::CallerAuth;
-use crate::authz;
-use crate::error::{api_error, ApiError};
-use crate::state::AppState;
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    Json,
-};
+use crate::authz::{perm, Admin};
+use crate::error::{invalid, ApiError};
+use axum::Json;
 use keyden_core::{
     audit::AuditEvent,
     policy,
     policy::{Delivery, EvalContext},
 };
-use keyden_types::{Operation, Principal, PrincipalType, RequestContext, SecretRef};
+use keyden_types::{Operation, Principal, PrincipalType, SecretRef};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 #[derive(Deserialize)]
 pub(crate) struct ExplainRequest {
@@ -51,54 +44,28 @@ pub(crate) fn default_read_op() -> String {
 /// per-rule trace (API.md §3: "why was this denied?"). The principal
 /// is synthetic — callers describe the identity they want to test.
 pub(crate) async fn explain_access(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::PoliciesRead>,
     Json(body): Json<ExplainRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::PoliciesRead,
-    )
-    .await?;
-
-    let secret_ref = SecretRef::parse(&body.secret_ref).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            e.to_string(),
-        )
-    })?;
+    let secret_ref =
+        SecretRef::parse(&body.secret_ref).map_err(|e| invalid(&ctx.request_id, e.to_string()))?;
     let operation = Operation::parse(&body.operation).ok_or_else(|| {
-        api_error(
+        invalid(
             &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             format!("unknown operation '{}'", body.operation),
         )
     })?;
     let delivery = match body.delivery_mode.as_deref() {
-        Some(m) => Some(Delivery::parse(m).ok_or_else(|| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
-                format!("unknown delivery mode '{m}'"),
-            )
-        })?),
+        Some(m) => Some(
+            Delivery::parse(m)
+                .ok_or_else(|| invalid(&ctx.request_id, format!("unknown delivery mode '{m}'")))?,
+        ),
         None => None,
     };
     let action = match body.action.as_deref() {
         Some(raw) => Some(policy::parse_action(raw).ok_or_else(|| {
-            api_error(
+            invalid(
                 &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 format!("invalid action '{raw}' — expected 'METHOD host/path'"),
             )
         })?),
@@ -124,18 +91,10 @@ pub(crate) async fn explain_access(
         )
     };
 
-    let mut event = AuditEvent::new("policy.explain");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event
-        .extra
-        .insert("explain_principal".into(), principal.id.clone());
-    event
-        .extra
-        .insert("secret_ref".into(), secret_ref.as_full());
-    event
-        .extra
-        .insert("decision".into(), format!("{:?}", decision.kind));
+    let mut event = AuditEvent::by(&ctx, "policy.explain");
+    event.set("explain_principal", principal.id.clone());
+    event.set("secret_ref", secret_ref.as_full());
+    event.set("decision", format!("{:?}", decision.kind));
     record_audit(&state, event).await;
 
     fn kind_str(k: &policy::DecisionKind) -> &'static str {

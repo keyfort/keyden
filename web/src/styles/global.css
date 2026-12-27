@@ -122,10 +122,6 @@ textarea {
   border: 0;
 }
 
-.spin {
-  animation: kd-spin 0.8s linear infinite;
-}
-
 /* ---------- Application Shell (HashiCorp Vault / Helios Proportions) ---------- */
 .shell {
   display: flex;
@@ -1956,7 +1952,6 @@ pre.code-block {
 
 @media (prefers-reduced-motion: reduce) {
   .skeleton-bar,
-  .spin,
   .drawer-panel {
     animation: none;
   }
@@ -2076,32 +2071,6 @@ pre.code-block {
 }
 
 /* ---------- Integrations app catalog ---------- */
-.app-provider-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 16px;
-  padding-bottom: 0;
-}
-
-.app-provider-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
-  font-size: 12.5px;
-  color: var(--ink-secondary);
-}
-
-.app-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 12px;
-  padding: 20px;
-}
 
 .app-card {
   display: flex;
@@ -2112,14 +2081,6 @@ pre.code-block {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
   background: var(--bg-surface);
-}
-
-.app-card-muted {
-  background: var(--bg-subtle);
-}
-
-.app-card-skeleton {
-  justify-content: center;
 }
 
 .app-card-head {
@@ -2164,7 +2125,6 @@ pre.code-block {
 
 .app-card-meta,
 .app-card-summary,
-.app-card-hint,
 .app-card-error {
   margin: 0;
   font-size: 12.5px;
@@ -2173,31 +2133,6 @@ pre.code-block {
 
 .app-card-error {
   color: var(--deny-fg);
-}
-
-.app-card-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.app-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: auto;
-}
-
-.app-card-button {
-  width: 100%;
-  text-align: left;
-  cursor: pointer;
-}
-
-.app-card-button:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-hover);
 }
 
 .app-picker-grid {
@@ -2230,12 +2165,6 @@ pre.code-block {
   cursor: default;
 }
 
-@media (max-width: 860px) {
-  .app-grid {
-    grid-template-columns: 1fr;
-    padding: 16px;
-  }
-}
 
 /* ---------- First run, sign-in command, policy editor ---------- */
 .first-steps {

@@ -1,19 +1,11 @@
 //! Audit events and signed receipts for calls to services.
 
 use crate::access::audit_decision;
-use crate::error::{api_error, ApiError};
+use crate::error::{forbidden, rate_limited, ApiError};
 use crate::services::call::{Action, Call, Permit};
 use crate::services::gateway::UpstreamExchange;
-use axum::http::StatusCode;
-use keyden_core::{audit::AuditEvent, policy, token::GrantKind};
+use keyden_core::{audit::AuditEvent, policy};
 use serde_json::json;
-
-fn grant_kind(kind: GrantKind) -> &'static str {
-    match kind {
-        GrantKind::Approval => "approval",
-        GrantKind::Breakglass => "breakglass",
-    }
-}
 
 /// Record a call that was sent, and sign a receipt for it.
 pub(crate) async fn record_call(
@@ -28,12 +20,9 @@ pub(crate) async fn record_call(
     let grant = call
         .grant
         .filter(|_| permit.grant_used)
-        .map(|g| grant_kind(g.kind));
+        .map(|g| g.kind.as_str());
 
-    let mut event = AuditEvent::new("secret.proxy");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event.principal_type = Some(format!("{:?}", ctx.principal.principal_type));
+    let mut event = AuditEvent::by(ctx, "secret.proxy");
     event.secret_ref = Some(service.secret_ref.as_full_with_version());
     event.delivery_mode = Some("proxy".into());
     event.upstream = Some(format!(
@@ -108,13 +97,8 @@ pub(crate) async fn refuse(
         sealed.as_ref(),
         Sent::default(),
     );
-    api_error(
-        &call.ctx.request_id,
-        StatusCode::FORBIDDEN,
-        "PERMISSION_DENIED",
-        decision.reason.clone(),
-    )
-    .with_details(json!({ "receipt": receipt }))
+    forbidden(&call.ctx.request_id, decision.reason.clone())
+        .with_details(json!({ "receipt": receipt }))
 }
 
 pub(crate) async fn quota_exceeded(
@@ -125,16 +109,12 @@ pub(crate) async fn quota_exceeded(
     retry_after: u64,
 ) -> ApiError {
     let ctx = call.ctx;
-    let mut event = AuditEvent::new("rate_limit.exceeded");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
+    let mut event = AuditEvent::by(ctx, "rate_limit.exceeded");
     event.secret_ref = Some(call.service.secret_ref.as_full_with_version());
     event.decision = Some("quota_exceeded".into());
     event.matched_rule = decision.matched_rule.clone();
     event.policy_file = decision.policy_file.clone();
-    event
-        .extra
-        .insert("action_quota".into(), quota.pattern.clone());
+    event.set("action_quota", quota.pattern.clone());
     let sealed = crate::audit::record_audit(call.state, event).await;
     let receipt = issue(
         call,
@@ -144,10 +124,8 @@ pub(crate) async fn quota_exceeded(
         sealed.as_ref(),
         Sent::default(),
     );
-    api_error(
+    rate_limited(
         &ctx.request_id,
-        StatusCode::TOO_MANY_REQUESTS,
-        "RATE_LIMITED",
         format!(
             "action quota exceeded: '{}' allows {} per {}s",
             quota.pattern, quota.max, quota.window_secs

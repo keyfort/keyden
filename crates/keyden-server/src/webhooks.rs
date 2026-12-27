@@ -13,17 +13,14 @@
 //! Endpoint URLs are admin-registered; HTTPS is required except for
 //! loopback hosts (local dev receivers).
 
+use crate::authz::{perm, Admin};
 use crate::clock::{rfc3339, unix_now};
-use crate::error::{api_error, ApiError};
+use crate::error::{internal, invalid, not_found, ApiError};
 use crate::notify::emit;
 use crate::state::AppState;
-use axum::{
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    Json,
-};
+use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
 use hmac::{Hmac, Mac};
+use keyden_core::audit::AuditEvent;
 use keyden_core::webhooks::WebhookEndpoint;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -131,11 +128,11 @@ pub(crate) async fn deliver(state: &Arc<AppState>, endpoint: WebhookEndpoint, bo
         .metrics
         .inc("keyden_webhook_deliveries_total", &[("result", "failed")]);
     let mut event = keyden_core::audit::AuditEvent::new("webhook.delivery_failed");
-    event.extra.insert("webhook_id".into(), endpoint.id.clone());
-    event.extra.insert("url".into(), endpoint.url.clone());
-    event.extra.insert("error".into(), last_err);
-    event.extra.insert(
-        "event_type".into(),
+    event.set("webhook_id", endpoint.id.clone());
+    event.set("url", endpoint.url.clone());
+    event.set("error", last_err);
+    event.set(
+        "event_type",
         body["type"].as_str().unwrap_or("").to_string(),
     );
     crate::audit::record_audit(state, event).await;
@@ -160,19 +157,8 @@ fn endpoint_json(e: &WebhookEndpoint, include_secret: bool) -> Value {
 
 /// GET /admin/v1/webhooks — list registered endpoints (secrets hidden).
 pub async fn list_webhooks(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, .. }: Admin<perm::WebhooksRead>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::WebhooksRead,
-    )
-    .await?;
     let store = state.webhooks.lock().await;
     let data: Vec<Value> = store
         .list()
@@ -195,22 +181,11 @@ pub struct CreateWebhook {
 /// POST /admin/v1/webhooks — register an endpoint. Returns the signing
 /// secret exactly once; it is required to verify `X-Broker-Signature`.
 pub async fn create_webhook(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::WebhooksWrite>,
     Json(body): Json<CreateWebhook>,
 ) -> Result<axum::response::Response, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::WebhooksWrite,
-    )
-    .await?;
     let url = validate_url(&body.url, state.config.egress_policy())
-        .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_REQUEST, "VALIDATION", e))?;
+        .map_err(|e| invalid(&ctx.request_id, e))?;
     let events = if body.events.is_empty() {
         keyden_core::webhooks::KNOWN_EVENTS
             .iter()
@@ -219,12 +194,7 @@ pub async fn create_webhook(
     } else {
         for ev in &body.events {
             if ev != "*" && !keyden_core::webhooks::KNOWN_EVENTS.contains(&ev.as_str()) {
-                return Err(api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
-                    format!("unknown event '{ev}'"),
-                ));
+                return Err(invalid(&ctx.request_id, format!("unknown event '{ev}'")));
             }
         }
         body.events
@@ -245,19 +215,10 @@ pub async fn create_webhook(
         .lock()
         .await
         .insert(endpoint.clone())
-        .map_err(|e| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
-                format!("cannot persist webhook: {e}"),
-            )
-        })?;
+        .map_err(|e| internal(&ctx.request_id, format!("cannot persist webhook: {e}")))?;
 
-    let mut event = keyden_core::audit::AuditEvent::new("webhook.registered");
-    event.request_id = Some(ctx.request_id.clone());
-    event.principal_id = Some(ctx.principal.id.clone());
-    event.extra.insert("webhook_id".into(), id.clone());
+    let mut event = AuditEvent::by(&ctx, "webhook.registered");
+    event.set("webhook_id", id.clone());
     crate::audit::record_audit(&state, event).await;
 
     // Verification challenge: fire a signed `webhook.test` event so
@@ -286,35 +247,17 @@ pub async fn create_webhook(
 
 /// DELETE /admin/v1/webhooks/{id}
 pub async fn delete_webhook(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::WebhooksWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::WebhooksWrite,
-    )
-    .await?;
-    let removed = state.webhooks.lock().await.remove(&id).map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL",
-            format!("cannot update webhooks: {e}"),
-        )
-    })?;
+    let removed = state
+        .webhooks
+        .lock()
+        .await
+        .remove(&id)
+        .map_err(|e| internal(&ctx.request_id, format!("cannot update webhooks: {e}")))?;
     if !removed {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "webhook endpoint not found",
-        ));
+        return Err(not_found(&ctx.request_id, "webhook endpoint not found"));
     }
     Ok(Json(
         json!({"object": "webhook_endpoint", "id": id, "deleted": true}),
@@ -323,29 +266,13 @@ pub async fn delete_webhook(
 
 /// POST /admin/v1/webhooks/{id}/test — send a signed test event.
 pub async fn test_webhook(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Extension(ctx): axum::extract::Extension<keyden_types::RequestContext>,
-    axum::extract::Extension(caller_auth): axum::extract::Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::WebhooksWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::WebhooksWrite,
-    )
-    .await?;
     {
         let store = state.webhooks.lock().await;
         if store.get(&id).is_none() {
-            return Err(api_error(
-                &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                "webhook endpoint not found",
-            ));
+            return Err(not_found(&ctx.request_id, "webhook endpoint not found"));
         }
     }
     emit(

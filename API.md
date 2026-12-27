@@ -378,7 +378,8 @@ Base path `/admin/v1/`, auth: OIDC bearer token (SSO), MFA-required for mutation
 | `/admin/v1/webhooks` | GET/POST | List/register webhook endpoints (secret shown once) |
 | `/admin/v1/webhooks/{id}` | DELETE | Remove a webhook endpoint |
 | `/admin/v1/webhooks/{id}/test` | POST | Send a signed `webhook.test` event |
-| `/admin/v1/breakglass` | POST | Time-boxed emergency access (see §9) |
+| `/admin/v1/breakglass` | GET, POST | List or make emergency requests (see §10) |
+| `/admin/v1/breakglass/{id}/confirm` | POST | Confirm as a second operator |
 
 **Pagination**: all list endpoints use cursor pagination — `?limit=50&cursor=<opaque>` → response includes `next_cursor`. Never offset pagination (unstable under concurrent writes).
 
@@ -487,7 +488,7 @@ All rate-limit events audited.
 
 Emergency access when normal authN/policy is broken (IdP outage, broker bug). Specified here because it was referenced but undefined:
 
-- `POST /admin/v1/breakglass` requires **two distinct admin approvals** (like `min_approvals: 2`) and a written justification.
+- One operator asks with `POST /admin/v1/breakglass` and a written justification. A **different** operator confirms with `POST /admin/v1/breakglass/{id}/confirm` within 15 minutes and receives the grant. `GET /admin/v1/breakglass` lists what is waiting. Both must be signed in as themselves, so the shared admin token is refused, and a local install with one operator cannot use it.
 - Grants a time-boxed (≤4h, non-renewable) token scoped to an explicit secret list.
 - Every use emits `access.breakglass` audit events at `verbose` level + triggers webhook `access.denied`-class alert to all registered endpoints.
 - Break-glass grants are listed on a dedicated admin dashboard section and reviewed in the next on-call retro — no exceptions.

@@ -1,29 +1,152 @@
 //! Operator endpoints and the browser consent flow.
 
 use super::*;
+use crate::authz::{perm, Admin};
 use axum::{
     extract::{Query, State},
     response::{Html, IntoResponse, Redirect, Response},
-    Extension, Json,
+    Json,
 };
 use std::time::SystemTime;
+
+/// A callback whose signed state and cookie have been checked.
+struct Consent {
+    code: String,
+    raw_state: String,
+    service_name: String,
+    secret_ref: SecretRef,
+    provider: Arc<OAuthProviderConfig>,
+    redirect_uri: Option<String>,
+    actor: String,
+}
+
+/// Accept a callback only if this broker started it, in this browser, for
+/// a service that still uses the same provider.
+fn verify_callback(
+    state: &AppState,
+    params: CallbackParams,
+    headers: &HeaderMap,
+) -> Result<Consent, String> {
+    if let Some(e) = params.error {
+        return Err(format!("provider returned error '{e}'"));
+    }
+    let (Some(code), Some(raw_state)) = (params.code, params.state) else {
+        return Err("missing code or state".into());
+    };
+    let payload = state
+        .oauth
+        .verify_state(&raw_state)
+        .ok_or("invalid or expired state")?;
+    let same_browser = cookie_value(headers, STATE_COOKIE)
+        .is_some_and(|got| crate::authz::ct_eq(got.as_bytes(), raw_state.as_bytes()));
+    if !same_browser {
+        return Err("missing or mismatched oauth state cookie".into());
+    }
+    let field = |name: &str| payload[name].as_str().map(str::to_string);
+    let service_name = field("service").unwrap_or_default();
+    let (secret_ref, provider) = {
+        let services = state.services.read().unwrap();
+        let service = services
+            .service(&service_name)
+            .ok_or("unknown service in state")?;
+        let provider = service
+            .oauth_provider()
+            .ok_or("service is not an oauth service")?;
+        (service.secret_ref().clone(), Arc::clone(provider))
+    };
+    if field("provider").as_deref() != Some(provider.name.as_str()) {
+        return Err("state provider does not match this service".into());
+    }
+    Ok(Consent {
+        code,
+        raw_state,
+        service_name,
+        secret_ref,
+        provider,
+        redirect_uri: field("redirect_uri"),
+        actor: field("principal").unwrap_or_else(|| "oauth-callback".into()),
+    })
+}
+
+/// Trade the code for tokens and store them. An error comes with what the
+/// person at the browser may see.
+async fn connect(
+    state: &AppState,
+    ctx: &RequestContext,
+    consent: &Consent,
+) -> Result<(), (&'static str, ApiError)> {
+    let verifier = consent
+        .provider
+        .pkce
+        .then(|| state.oauth.pkce_verifier(&consent.raw_state));
+    let set = state
+        .oauth
+        .exchange_code(
+            state,
+            ctx,
+            &consent.provider,
+            &consent.code,
+            verifier.as_deref(),
+            consent.redirect_uri.as_deref(),
+        )
+        .await
+        .map_err(|e| ("token exchange failed", e))?;
+
+    // A refresh of the old tokens may be running. This must be stored last.
+    let key = consent.secret_ref.as_full();
+    let lock = state.oauth.lock_for(&key).await;
+    let _guard = lock.lock().await;
+    store_tokens(state, ctx, &consent.secret_ref, &set)
+        .await
+        .map_err(|e| ("token storage failed", e))?;
+    state.oauth.status.lock().await.insert(
+        key,
+        ConnectionStatus {
+            needs_reconnect: false,
+            expires_at: set.expires_at,
+            last_refresh_at: Some(now_secs()),
+            last_error: None,
+        },
+    );
+    Ok(())
+}
+
+async fn store_tokens(
+    state: &AppState,
+    ctx: &RequestContext,
+    secret_ref: &SecretRef,
+    set: &TokenSet,
+) -> Result<(), ApiError> {
+    let id = &ctx.request_id;
+    let backend = &secret_ref.backend;
+    let connector = state
+        .connectors
+        .get(backend)
+        .ok_or_else(|| not_found(id, format!("backend '{backend}' not configured")))?;
+    let json = set.to_json().map_err(|e| backend_failed(id, e))?;
+    connector
+        .store(ctx, secret_ref, &SecretValue::new_str(json))
+        .await
+        .map_err(|e| backend_failed(id, format!("oauth token store failed: {e}")))
+}
+
+fn callback_failed(reason: &str, service: &str) -> Response {
+    html_page(
+        StatusCode::BAD_REQUEST,
+        "OAuth connection failed",
+        &format!(
+            "Keyden could not complete the OAuth flow: {}. You can close this window and retry from the console.",
+            html_escape(reason)
+        ),
+        Some((false, service)),
+    )
+}
 
 impl OAuthBroker {
     /// `GET /admin/v1/oauth/providers` — configured providers without secrets.
     pub async fn list_providers(
-        State(state): State<Arc<AppState>>,
-        Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-        headers: HeaderMap,
+        Admin { state, ctx, .. }: Admin<perm::ServicesRead>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        crate::authz::require_admin(
-            &state,
-            &ctx,
-            caller_auth,
-            &headers,
-            keyden_core::rbac::AdminPermission::ServicesRead,
-        )
-        .await?;
         let providers = state.services.read().unwrap().oauth_providers();
         let mut data = Vec::new();
         for provider in providers {
@@ -49,19 +172,8 @@ impl OAuthBroker {
 
     /// `GET /admin/v1/oauth` — connection status for every oauth service.
     pub async fn list_connections(
-        State(state): State<Arc<AppState>>,
-        Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-        headers: HeaderMap,
+        Admin { state, ctx, .. }: Admin<perm::ServicesRead>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        crate::authz::require_admin(
-            &state,
-            &ctx,
-            caller_auth,
-            &headers,
-            keyden_core::rbac::AdminPermission::ServicesRead,
-        )
-        .await?;
         let services = state.services.read().unwrap().all();
         let mut data = Vec::new();
         for (name, svc) in services {
@@ -82,26 +194,14 @@ impl OAuthBroker {
 
     /// `GET /admin/v1/oauth/{service}/authorize` — mint the consent URL.
     pub async fn authorize(
-        State(state): State<Arc<AppState>>,
-        Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
+        Admin { state, ctx, .. }: Admin<perm::ServicesWrite>,
         headers: HeaderMap,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        crate::authz::require_admin(
-            &state,
-            &ctx,
-            caller_auth,
-            &headers,
-            keyden_core::rbac::AdminPermission::ServicesWrite,
-        )
-        .await?;
         let service = oauth_service(&state, &ctx, &service_name)?;
         let provider = service.oauth_provider().cloned().ok_or_else(|| {
-            api_error(
+            invalid(
                 &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 format!("service '{service_name}' is not an oauth service"),
             )
         })?;
@@ -132,10 +232,8 @@ impl OAuthBroker {
         };
 
         let mut url = reqwest::Url::parse(&provider.authorize_url).map_err(|e| {
-            api_error(
+            internal(
                 &ctx.request_id,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
                 format!(
                     "oauth provider '{}': invalid authorize_url: {e}",
                     provider.name
@@ -267,27 +365,19 @@ impl OAuthBroker {
     /// `DELETE /admin/v1/oauth/{service}` — disconnect: delete the
     /// stored token set and clear connection status.
     pub async fn disconnect(
-        State(state): State<Arc<AppState>>,
-        Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-        headers: HeaderMap,
+        Admin {
+            state,
+            ctx,
+            grant: admin,
+            ..
+        }: Admin<perm::ServicesWrite>,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        let admin = crate::authz::require_admin(
-            &state,
-            &ctx,
-            caller_auth,
-            &headers,
-            keyden_core::rbac::AdminPermission::ServicesWrite,
-        )
-        .await?;
         let service = oauth_service(&state, &ctx, &service_name)?;
         let secret_ref = service.secret_ref().clone();
         let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", secret_ref.backend),
             )
         })?;
@@ -299,15 +389,10 @@ impl OAuthBroker {
             .delete(&ctx, &secret_ref)
             .await
             .map_err(|e| match e {
-                ConnectorError::NotFound(m) => {
-                    api_error(&ctx.request_id, StatusCode::NOT_FOUND, "NOT_FOUND", m)
+                ConnectorError::NotFound(m) => not_found(&ctx.request_id, m),
+                other => {
+                    backend_failed(&ctx.request_id, format!("oauth disconnect failed: {other}"))
                 }
-                other => api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    format!("oauth disconnect failed: {other}"),
-                ),
             })?;
         state
             .oauth
@@ -315,11 +400,8 @@ impl OAuthBroker {
             .lock()
             .await
             .remove(&secret_ref.as_full());
-        let mut ev = AuditEvent::new("oauth.disconnect");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
+        let mut ev = admin.event(&ctx, "oauth.disconnect");
         ev.secret_ref = Some(secret_ref.as_full_with_version());
-        admin.annotate_audit(&mut ev);
         crate::audit::record_audit(&state, ev).await;
         Ok(Json(json!({
             "object": "oauth_disconnect",
@@ -331,38 +413,23 @@ impl OAuthBroker {
     /// `POST /admin/v1/oauth/{service}/refresh` — operator-triggered
     /// refresh (ops recovery, testing).
     pub async fn refresh_now(
-        State(state): State<Arc<AppState>>,
-        Extension(ctx): Extension<RequestContext>,
-        Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-        headers: HeaderMap,
+        Admin { state, ctx, .. }: Admin<perm::ServicesWrite>,
         axum::extract::Path(service_name): axum::extract::Path<String>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
-        crate::authz::require_admin(
-            &state,
-            &ctx,
-            caller_auth,
-            &headers,
-            keyden_core::rbac::AdminPermission::ServicesWrite,
-        )
-        .await?;
         let service = oauth_service(&state, &ctx, &service_name)?;
         // Force refresh by expiring the stored set's usable window:
         // render_credential refreshes only when unusable, so do the
         // refresh path explicitly here.
         let provider = service.oauth_provider().cloned().ok_or_else(|| {
-            api_error(
+            invalid(
                 &ctx.request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 format!("service '{service_name}' is not an oauth service"),
             )
         })?;
         let secret_ref = service.secret_ref().clone();
         let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-            api_error(
+            not_found(
                 &ctx.request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
                 format!("backend '{}' not configured", secret_ref.backend),
             )
         })?;
@@ -371,15 +438,9 @@ impl OAuthBroker {
         // Re-read inside the lock: a concurrent /p refresh may already
         // have spent a rotating refresh token.
         let fetched = connector.fetch(&ctx, &secret_ref).await.map_err(|e| {
-            api_error(
-                &ctx.request_id,
-                StatusCode::BAD_GATEWAY,
-                "BACKEND_ERROR",
-                format!("oauth token fetch failed: {e}"),
-            )
+            backend_failed(&ctx.request_id, format!("oauth token fetch failed: {e}"))
         })?;
-        let current = TokenSet::parse(&fetched)
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+        let current = TokenSet::parse(&fetched).map_err(|e| backend_failed(&ctx.request_id, e))?;
         if current.needs_reconnect {
             return Err(api_error(
                 &ctx.request_id,
@@ -395,36 +456,27 @@ impl OAuthBroker {
         {
             Ok(set) => set,
             Err(e) => {
-                let mut ev = AuditEvent::new("oauth.refresh_failed");
-                ev.request_id = Some(ctx.request_id.clone());
-                ev.principal_id = Some(ctx.principal.id.clone());
+                let mut ev = AuditEvent::by(&ctx, "oauth.refresh_failed");
                 ev.secret_ref = Some(secret_ref.as_full_with_version());
-                ev.extra.insert("provider".into(), provider.name.clone());
-                ev.extra.insert("manual".into(), "true".into());
+                ev.set("provider", provider.name.clone());
+                ev.set("manual", "true");
                 crate::audit::record_audit(&state, ev).await;
                 return Err(e);
             }
         };
         let json = refreshed
             .to_json()
-            .map_err(|e| api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e))?;
+            .map_err(|e| backend_failed(&ctx.request_id, e))?;
         connector
             .store(&ctx, &secret_ref, &SecretValue::new_str(json))
             .await
             .map_err(|e| {
-                api_error(
-                    &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
-                    format!("oauth token store failed: {e}"),
-                )
+                backend_failed(&ctx.request_id, format!("oauth token store failed: {e}"))
             })?;
-        let mut ev = AuditEvent::new("oauth.refresh");
-        ev.request_id = Some(ctx.request_id.clone());
-        ev.principal_id = Some(ctx.principal.id.clone());
+        let mut ev = AuditEvent::by(&ctx, "oauth.refresh");
         ev.secret_ref = Some(secret_ref.as_full_with_version());
-        ev.extra.insert("provider".into(), provider.name.clone());
-        ev.extra.insert("manual".into(), "true".into());
+        ev.set("provider", provider.name.clone());
+        ev.set("manual", "true");
         crate::audit::record_audit(&state, ev).await;
         Ok(Json(json!({
             "object": "oauth_refresh",
@@ -446,204 +498,61 @@ impl OAuthBroker {
         Self::callback_inner(state, params, headers).await
     }
 
+    /// Finish a sign-in that `authorize` started.
     async fn callback_inner(
         state: Arc<AppState>,
         params: CallbackParams,
         headers: HeaderMap,
     ) -> Response {
-        let fail = |reason: &str| {
-            html_page(
-                StatusCode::BAD_REQUEST,
-                "OAuth connection failed",
-                &format!(
-                    "Keyden could not complete the OAuth flow: {}. You can close this window and retry from the console.",
-                    html_escape(reason)
-                ),
-                Some((false, "")),
-            )
+        let consent = match verify_callback(&state, params, &headers) {
+            Ok(consent) => consent,
+            Err(reason) => return callback_failed(&reason, ""),
         };
-        if let Some(err) = &params.error {
-            return fail(&format!("provider returned error '{err}'"));
-        }
-        let (Some(code), Some(raw_state)) = (params.code, params.state) else {
-            return fail("missing code or state");
-        };
-        let Some(payload) = state.oauth.verify_state(&raw_state) else {
-            return fail("invalid or expired state");
-        };
-        let cookie_state = cookie_value(&headers, STATE_COOKIE);
-        if cookie_state
-            .as_deref()
-            .is_none_or(|got| !crate::authz::ct_eq(got.as_bytes(), raw_state.as_bytes()))
-        {
-            return fail("missing or mismatched oauth state cookie");
-        }
-        let service_name = payload
-            .get("service")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let signed_provider = payload
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let signed_redirect = payload
-            .get("redirect_uri")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let actor = payload
-            .get("principal")
-            .and_then(Value::as_str)
-            .unwrap_or("oauth-callback")
-            .to_string();
-
-        // Extract only what the flow needs — never hold `Arc<Service>`
-        // inside this future.
-        let found = {
-            let registry = state.services.read().unwrap();
-            registry
-                .service(&service_name)
-                .map(|s| (s.secret_ref().clone(), s.oauth_provider().cloned()))
-        };
-        let Some((secret_ref, provider)) = found else {
-            return fail("unknown service in state");
-        };
-        let Some(provider) = provider else {
-            return fail("service is not an oauth service");
-        };
-        if signed_provider != provider.name {
-            return fail("state provider does not match this service");
-        }
-
-        // Callback has no admin session. The operator who started
-        // authorize is in the signed state (OneCLI posture).
+        let (service, provider) = (&consent.service_name, &consent.provider.name);
+        // There is no operator session here. Whoever started this is named
+        // in the signed state.
         let ctx = RequestContext {
             request_id: uuid::Uuid::now_v7().to_string(),
             principal: keyden_types::Principal {
-                id: actor,
+                id: consent.actor.clone(),
                 principal_type: keyden_types::PrincipalType::Human,
                 attributes: BTreeMap::new(),
             },
             source_ip: None,
             timestamp: SystemTime::now(),
         };
-
-        let code_verifier = if provider.pkce {
-            Some(state.oauth.pkce_verifier(&raw_state))
-        } else {
-            None
+        let record = |event: &str, error: Option<&str>| {
+            let mut ev = AuditEvent::by(&ctx, event);
+            ev.secret_ref = Some(consent.secret_ref.as_full_with_version());
+            ev.set("provider", provider).set("service", service);
+            if let Some(error) = error {
+                ev.set("error", error);
+            }
+            ev
         };
 
-        match state
-            .oauth
-            .exchange_code(
-                &state,
-                &ctx,
-                &provider,
-                &code,
-                code_verifier.as_deref(),
-                signed_redirect.as_deref(),
-            )
-            .await
-        {
-            Ok(set) => {
-                // Serialize with in-flight refreshes: whoever stores
-                // last must be this fresh connect, never a stale
-                // refresh of the previous token set.
-                let refresh_lock = state.oauth.lock_for(&secret_ref.as_full()).await;
-                let _refresh_guard = refresh_lock.lock().await;
-                let store_result = async {
-                    let connector = state.connectors.get(&secret_ref.backend).ok_or_else(|| {
-                        api_error(
-                            &ctx.request_id,
-                            StatusCode::NOT_FOUND,
-                            "NOT_FOUND",
-                            format!("backend '{}' not configured", secret_ref.backend),
-                        )
-                    })?;
-                    let json = set.to_json().map_err(|e| {
-                        api_error(&ctx.request_id, StatusCode::BAD_GATEWAY, "BACKEND_ERROR", e)
-                    })?;
-                    connector
-                        .store(&ctx, &secret_ref, &SecretValue::new_str(json))
-                        .await
-                        .map_err(|e| {
-                            api_error(
-                                &ctx.request_id,
-                                StatusCode::BAD_GATEWAY,
-                                "BACKEND_ERROR",
-                                format!("oauth token store failed: {e}"),
-                            )
-                        })
-                }
-                .await;
-                match store_result {
-                    Ok(()) => {
-                        let mut ev = AuditEvent::new("oauth.connect");
-                        ev.request_id = Some(ctx.request_id.clone());
-                        ev.principal_id = Some(ctx.principal.id.clone());
-                        ev.secret_ref = Some(secret_ref.as_full_with_version());
-                        ev.extra.insert("provider".into(), provider.name.clone());
-                        ev.extra.insert("service".into(), service_name.clone());
-                        crate::audit::record_audit(&state, ev).await;
-                        let mut resp_headers = HeaderMap::new();
-                        if let Ok(value) = axum::http::HeaderValue::from_str(&clear_state_cookie())
-                        {
-                            resp_headers.insert(axum::http::header::SET_COOKIE, value);
-                        }
-                        state.oauth.status.lock().await.insert(
-                            secret_ref.as_full(),
-                            ConnectionStatus {
-                                needs_reconnect: false,
-                                expires_at: set.expires_at,
-                                last_refresh_at: Some(now_secs()),
-                                last_error: None,
-                            },
-                        );
-                        let mut resp = html_page(
-                            StatusCode::OK,
-                            "OAuth connected",
-                            &format!(
-                                "<strong>{}</strong> ({}) is connected. You can close this window and return to the Keyden console.",
-                                html_escape(&service_name),
-                                html_escape(&provider.name)
-                            ),
-                            Some((true, &service_name)),
-                        );
-                        resp.headers_mut().extend(resp_headers);
-                        resp
-                    }
-                    Err(e) => {
-                        let mut ev = AuditEvent::new("oauth.connect_failed");
-                        ev.request_id = Some(ctx.request_id.clone());
-                        ev.secret_ref = Some(secret_ref.as_full_with_version());
-                        ev.extra.insert("provider".into(), provider.name.clone());
-                        ev.extra.insert("service".into(), service_name.clone());
-                        ev.principal_id = Some(ctx.principal.id.clone());
-                        ev.extra.insert("error".into(), e.message.clone());
-                        crate::audit::record_audit(&state, ev).await;
-                        html_page(
-                            StatusCode::BAD_REQUEST,
-                            "OAuth connection failed",
-                            "Keyden could not complete the OAuth flow: token storage failed. You can close this window and retry from the console.",
-                            Some((false, &service_name)),
-                        )
-                    }
-                }
-            }
-            Err(e) => {
-                let mut ev = AuditEvent::new("oauth.connect_failed");
-                ev.request_id = Some(ctx.request_id.clone());
-                ev.secret_ref = Some(secret_ref.as_full_with_version());
-                ev.extra.insert("provider".into(), provider.name.clone());
-                ev.extra.insert("service".into(), service_name.clone());
-                ev.principal_id = Some(ctx.principal.id.clone());
-                ev.extra.insert("error".into(), e.message.clone());
-                crate::audit::record_audit(&state, ev).await;
-                fail("token exchange failed")
-            }
+        if let Err((reason, e)) = connect(&state, &ctx, &consent).await {
+            let ev = record("oauth.connect_failed", Some(&e.message));
+            crate::audit::record_audit(&state, ev).await;
+            return callback_failed(reason, service);
         }
+        crate::audit::record_audit(&state, record("oauth.connect", None)).await;
+
+        let mut resp = html_page(
+            StatusCode::OK,
+            "OAuth connected",
+            &format!(
+                "<strong>{}</strong> ({}) is connected. You can close this window and return to the Keyden console.",
+                html_escape(service),
+                html_escape(provider)
+            ),
+            Some((true, service)),
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(&clear_state_cookie()) {
+            resp.headers_mut()
+                .insert(axum::http::header::SET_COOKIE, value);
+        }
+        resp
     }
 }
 
@@ -748,14 +657,12 @@ fn oauth_service(
     ctx: &RequestContext,
     name: &str,
 ) -> Result<Arc<Service>, ApiError> {
-    state.services.read().unwrap().service(name).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("unknown service '{name}'"),
-        )
-    })
+    state
+        .services
+        .read()
+        .unwrap()
+        .service(name)
+        .ok_or_else(|| not_found(&ctx.request_id, format!("unknown service '{name}'")))
 }
 
 fn html_escape(s: &str) -> String {

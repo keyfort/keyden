@@ -162,7 +162,7 @@ async fn rotate_one(state: &Arc<AppState>, locks: &Arc<RotationLocks>, job: &Rot
         }
         Err(e) => {
             event.decision = Some("error".into());
-            event.extra.insert("error".into(), e.to_string());
+            event.set("error", e.to_string());
             tracing::warn!(secret = %job.secret_ref, error = %e, "scheduled rotation failed");
         }
     }

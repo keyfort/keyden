@@ -7,7 +7,7 @@
 //! console token that lives in memory and dies with the broker.
 
 use crate::authn::{AuthMethod, CallerAuth};
-use crate::error::{api_error, ApiError};
+use crate::error::{api_error, forbidden, invalid, rate_limited, ApiError};
 use crate::state::AppState;
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use keyden_core::audit::AuditEvent;
@@ -127,10 +127,8 @@ impl LocalAuth {
 }
 
 fn busy(request_id: &str) -> ApiError {
-    api_error(
+    rate_limited(
         request_id,
-        StatusCode::TOO_MANY_REQUESTS,
-        "RATE_LIMITED",
         "too many open console sign-ins; try again in a minute",
     )
 }
@@ -142,10 +140,8 @@ pub(crate) async fn create_code(
     Extension(caller): Extension<CallerAuth>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if caller.method != AuthMethod::LocalOperator {
-        return Err(api_error(
+        return Err(forbidden(
             &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
             "only the local operator can open the console this way",
         ));
     }
@@ -215,10 +211,8 @@ pub(crate) async fn prove(
         })
         .filter(|_| (16..=128).contains(&body.nonce.len()))
         .ok_or_else(|| {
-            api_error(
+            invalid(
                 &request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
                 "this broker has no such local credential, or the nonce is not 16 to 128 bytes",
             )
         })?;

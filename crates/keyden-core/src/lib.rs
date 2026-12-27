@@ -6,6 +6,7 @@ pub mod github;
 pub mod graphql;
 pub mod home;
 pub mod identity;
+pub mod json_file;
 pub mod mcp;
 pub mod oidc;
 pub mod payload;

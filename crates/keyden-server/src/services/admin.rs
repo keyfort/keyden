@@ -1,15 +1,12 @@
 //! Admin API for services: list, add, remove, set key, reload.
 
-use crate::error::{api_error, ApiError};
+use crate::authz::{perm, Admin};
+use crate::error::{backend_failed, internal, invalid, not_found, ApiError};
 use crate::services::registry::{Service, ServiceRegistry};
 use crate::state::AppState;
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    Extension, Json,
-};
+use axum::{http::HeaderMap, Json};
 use keyden_connectors::{Connector, ConnectorError};
-use keyden_core::{audit::AuditEvent, home, rbac::AdminPermission, starter_policy};
+use keyden_core::{home, rbac::AdminPermission, starter_policy};
 use keyden_types::{RequestContext, SecretRef, SecretValue};
 use serde::Deserialize;
 use serde_json::json;
@@ -25,19 +22,8 @@ pub struct ListServicesQuery {
 
 /// `GET /admin/v1/services/catalog`: apps that need no upstream or header.
 pub async fn admin_service_catalog(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { .. }: Admin<perm::ServicesRead>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        AdminPermission::ServicesRead,
-    )
-    .await?;
     let data: Vec<_> = crate::app_catalog::APPS
         .iter()
         .map(|app| {
@@ -54,20 +40,9 @@ pub async fn admin_service_catalog(
 
 /// `GET /admin/v1/services` — list configured `/p/{service}` aliases.
 pub async fn admin_list_services(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::ServicesRead>,
     axum::extract::Query(query): axum::extract::Query<ListServicesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::ServicesRead,
-    )
-    .await?;
     let mut data = state.services.read().unwrap().describe();
     if query.verify {
         for row in &mut data {
@@ -89,40 +64,24 @@ pub async fn admin_list_services(
 /// `POST /admin/v1/services/reload` — re-read `KEYDEN_SERVICES_FILE`
 /// and atomically swap the registry (hot-reload, no restart).
 pub async fn admin_reload_services(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state,
+        ctx,
+        grant: admin_grant,
+        ..
+    }: Admin<perm::ServicesWrite>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::ServicesWrite,
-    )
-    .await?;
-    let path = state.config.services_file.clone().ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "KEYDEN_SERVICES_FILE is not configured",
-        )
-    })?;
+    let path = state
+        .config
+        .services_file
+        .clone()
+        .ok_or_else(|| invalid(&ctx.request_id, "KEYDEN_SERVICES_FILE is not configured"))?;
     let registry = ServiceRegistry::load(
         Some(&path),
         state.config.egress_policy(),
         state.config.proxy_timeout,
     )
-    .map_err(|e| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            format!("services reload failed: {e}"),
-        )
-    })?;
+    .map_err(|e| invalid(&ctx.request_id, format!("services reload failed: {e}")))?;
     let names = registry
         .names()
         .iter()
@@ -136,11 +95,8 @@ pub async fn admin_reload_services(
             pins.clear_service(n);
         }
     }
-    let mut ev = AuditEvent::new("services.reload");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
-    ev.extra.insert("count".into(), names.len().to_string());
-    admin_grant.annotate_audit(&mut ev);
+    let mut ev = admin_grant.event(&ctx, "services.reload");
+    ev.set("count", names.len().to_string());
     crate::audit::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_reload",
@@ -460,28 +416,10 @@ pub(crate) fn apply_create_to_yaml(
 /// tokio Mutex so the guard is Send across the handler's awaits.
 pub(crate) static CONFIG_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn invalid(ctx: &RequestContext, message: impl Into<String>) -> ApiError {
-    api_error(
-        &ctx.request_id,
-        StatusCode::BAD_REQUEST,
-        "VALIDATION",
-        message,
-    )
-}
-
-fn internal(ctx: &RequestContext, message: impl Into<String>) -> ApiError {
-    api_error(
-        &ctx.request_id,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "INTERNAL",
-        message,
-    )
-}
-
 fn services_path(state: &AppState, ctx: &RequestContext) -> Result<PathBuf, ApiError> {
     state.config.services_file.clone().ok_or_else(|| {
         invalid(
-            ctx,
+            &ctx.request_id,
             "this broker has no services file; run `keyden init` or set KEYDEN_SERVICES_FILE",
         )
     })
@@ -491,7 +429,10 @@ fn read_services(path: &Path, ctx: &RequestContext) -> Result<String, ApiError> 
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(invalid(ctx, format!("cannot read {}: {e}", path.display()))),
+        Err(e) => Err(invalid(
+            &ctx.request_id,
+            format!("cannot read {}: {e}", path.display()),
+        )),
     }
 }
 
@@ -505,7 +446,7 @@ fn parse_registry(
         state.config.egress_policy(),
         state.config.proxy_timeout,
     )
-    .map_err(|e| invalid(ctx, format!("services update failed: {e}")))
+    .map_err(|e| invalid(&ctx.request_id, format!("services update failed: {e}")))
 }
 
 /// Swap in a registry and forget MCP schema pins, which belong to the
@@ -544,17 +485,13 @@ fn is_plain_ref(r: &SecretRef) -> bool {
 
 fn store_error(ctx: &RequestContext, r: &SecretRef, e: ConnectorError) -> ApiError {
     match e {
-        ConnectorError::Unimplemented(_) => invalid(
-            ctx,
+        ConnectorError::Unimplemented(_) => invalid(&ctx.request_id,
             format!(
                 "the {} backend is read-only here; store the key there yourself and pass its secret_ref",
                 r.backend
             ),
         ),
-        other => api_error(
-            &ctx.request_id,
-            StatusCode::BAD_GATEWAY,
-            "BACKEND_ERROR",
+        other => backend_failed(&ctx.request_id,
             format!("could not store the key at {}: {other}", r.as_full()),
         ),
     }
@@ -568,7 +505,7 @@ fn connector<'a>(
     state.connectors.get(&r.backend).ok_or_else(|| {
         let available: Vec<&str> = state.connectors.iter().map(|c| c.name()).collect();
         invalid(
-            ctx,
+            &ctx.request_id,
             format!(
                 "secret backend '{}' is not configured; available: {}",
                 r.backend,
@@ -582,20 +519,16 @@ fn connector<'a>(
 /// service, optionally with its key and a starter policy. Everything is
 /// validated before anything is written.
 pub async fn admin_create_service(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
+    Admin {
+        state,
+        ctx,
+        grant: admin_grant,
+        caller: caller_auth,
+        ..
+    }: Admin<perm::ServicesWrite>,
     headers: HeaderMap,
     Json(req): Json<CreateServiceRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        AdminPermission::ServicesWrite,
-    )
-    .await?;
     if req.starter_policy {
         crate::authz::require_admin(
             &state,
@@ -615,18 +548,17 @@ pub async fn admin_create_service(
     };
     let redirect = default_oauth_redirect(state.config.bind);
     let (name, rendered) = apply_create_to_yaml(&original, &req, &redirect, &existing)
-        .map_err(|e| invalid(&ctx, e))?;
+        .map_err(|e| invalid(&ctx.request_id, e))?;
     let registry = parse_registry(&state, &ctx, &rendered)?;
     let service = registry
         .service(&name)
-        .ok_or_else(|| internal(&ctx, "the new service did not load"))?;
+        .ok_or_else(|| internal(&ctx.request_id, "the new service did not load"))?;
     let secret_ref = service.secret_ref().clone();
     let backend = connector(&state, &ctx, &secret_ref)?;
 
     let policy = if req.starter_policy {
         if !is_plain_ref(&secret_ref) {
-            return Err(invalid(
-                &ctx,
+            return Err(invalid(&ctx.request_id,
                 "secret_ref has characters a starter policy cannot use; add the service without one",
             ));
         }
@@ -675,28 +607,32 @@ pub async fn admin_create_service(
         }
         None => secret_status(&state, &ctx, &service).await,
     };
-    home::write_private_atomic(&path, rendered.as_bytes())
-        .map_err(|e| internal(&ctx, format!("cannot write {}: {e}", path.display())))?;
+    home::write_private_atomic(&path, rendered.as_bytes()).map_err(|e| {
+        internal(
+            &ctx.request_id,
+            format!("cannot write {}: {e}", path.display()),
+        )
+    })?;
     if let Some((file, content, false)) = &policy {
         if let Err(e) = crate::policy_files::save(&state, file, content) {
             // Leave no half-added service behind.
             let _ = home::write_private_atomic(&path, original.as_bytes());
-            return Err(internal(&ctx, format!("cannot write the policy: {e}")));
+            return Err(internal(
+                &ctx.request_id,
+                format!("cannot write the policy: {e}"),
+            ));
         }
     }
     let created = describe(&registry);
     let names: Vec<String> = registry.names().iter().map(|s| s.to_string()).collect();
     install_registry(&state, registry);
 
-    let mut ev = AuditEvent::new("services.create");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
-    ev.extra.insert("service".into(), name.clone());
-    ev.extra.insert("secret".into(), secret_status.into());
+    let mut ev = admin_grant.event(&ctx, "services.create");
+    ev.set("service", name.clone());
+    ev.set("secret", secret_status);
     if let Some((file, _, false)) = &policy {
-        ev.extra.insert("policy_file".into(), file.clone());
+        ev.set("policy_file", file.clone());
     }
-    admin_grant.annotate_audit(&mut ev);
     crate::audit::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_create",
@@ -717,33 +653,27 @@ pub struct RemoveServiceQuery {
 /// `DELETE /admin/v1/services/{name}`: remove a service. Its starter
 /// policy goes too, unless someone edited it.
 pub async fn admin_remove_service(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state,
+        ctx,
+        grant: admin_grant,
+        ..
+    }: Admin<perm::ServicesWrite>,
     axum::extract::Path(name): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<RemoveServiceQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        AdminPermission::ServicesWrite,
-    )
-    .await?;
     let path = services_path(&state, &ctx)?;
     let _write_guard = CONFIG_WRITE_LOCK.lock().await;
     let service = find_service(&state, &ctx, &name)?;
     let original = read_services(&path, &ctx)?;
-    let mut doc: serde_yaml::Value =
-        serde_yaml::from_str(&original).map_err(|e| invalid(&ctx, format!("invalid YAML: {e}")))?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&original)
+        .map_err(|e| invalid(&ctx.request_id, format!("invalid YAML: {e}")))?;
     let list = yaml_mapping_mut(&mut doc)
         .and_then(|map| yaml_seq_mut(map, "services"))
-        .map_err(|e| invalid(&ctx, e))?;
+        .map_err(|e| invalid(&ctx.request_id, e))?;
     list.retain(|item| item.get("name").and_then(serde_yaml::Value::as_str) != Some(&name));
     let rendered = serde_yaml::to_string(&doc)
-        .map_err(|e| internal(&ctx, format!("cannot write YAML: {e}")))?;
+        .map_err(|e| internal(&ctx.request_id, format!("cannot write YAML: {e}")))?;
     let registry = parse_registry(&state, &ctx, &rendered)?;
 
     let secret_deleted = if query.delete_secret {
@@ -754,10 +684,8 @@ pub async fn admin_remove_service(
             Ok(()) => true,
             Err(ConnectorError::NotFound(_)) => false,
             Err(e) => {
-                return Err(api_error(
+                return Err(backend_failed(
                     &ctx.request_id,
-                    StatusCode::BAD_GATEWAY,
-                    "BACKEND_ERROR",
                     format!("could not delete the key: {e}"),
                 ))
             }
@@ -765,8 +693,12 @@ pub async fn admin_remove_service(
     } else {
         false
     };
-    home::write_private_atomic(&path, rendered.as_bytes())
-        .map_err(|e| internal(&ctx, format!("cannot write {}: {e}", path.display())))?;
+    home::write_private_atomic(&path, rendered.as_bytes()).map_err(|e| {
+        internal(
+            &ctx.request_id,
+            format!("cannot write {}: {e}", path.display()),
+        )
+    })?;
     install_registry(&state, registry);
 
     let file = starter_policy::file_name(&name);
@@ -780,14 +712,10 @@ pub async fn admin_remove_service(
         }
         Ok(_) => "kept",
     };
-    let mut ev = AuditEvent::new("services.remove");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
-    ev.extra.insert("service".into(), name.clone());
-    ev.extra
-        .insert("secret_deleted".into(), secret_deleted.to_string());
-    ev.extra.insert("policy".into(), policy_status.into());
-    admin_grant.annotate_audit(&mut ev);
+    let mut ev = admin_grant.event(&ctx, "services.remove");
+    ev.set("service", name.clone());
+    ev.set("secret_deleted", secret_deleted.to_string());
+    ev.set("policy", policy_status);
     crate::audit::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_remove",
@@ -806,25 +734,19 @@ pub struct SetSecretRequest {
 
 /// `PUT /admin/v1/services/{name}/secret`: replace a service's key.
 pub async fn admin_set_secret(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<crate::authn::CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state,
+        ctx,
+        grant: admin_grant,
+        ..
+    }: Admin<perm::ServicesWrite>,
     axum::extract::Path(name): axum::extract::Path<String>,
     Json(req): Json<SetSecretRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let admin_grant = crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        AdminPermission::ServicesWrite,
-    )
-    .await?;
     let service = find_service(&state, &ctx, &name)?;
     if service.oauth_provider().is_some() {
         return Err(invalid(
-            &ctx,
+            &ctx.request_id,
             format!("{name} uses OAuth; run `keyden oauth connect {name}` instead"),
         ));
     }
@@ -833,12 +755,9 @@ pub async fn admin_set_secret(
         .store(&ctx, secret_ref, &req.value.0)
         .await
         .map_err(|e| store_error(&ctx, secret_ref, e))?;
-    let mut ev = AuditEvent::new("services.set_secret");
-    ev.request_id = Some(ctx.request_id.clone());
-    ev.principal_id = Some(ctx.principal.id.clone());
+    let mut ev = admin_grant.event(&ctx, "services.set_secret");
     ev.secret_ref = Some(secret_ref.as_full());
-    ev.extra.insert("service".into(), name.clone());
-    admin_grant.annotate_audit(&mut ev);
+    ev.set("service", name.clone());
     crate::audit::record_audit(&state, ev).await;
     Ok(Json(json!({
         "object": "service_secret",
@@ -852,12 +771,10 @@ fn find_service(
     ctx: &RequestContext,
     name: &str,
 ) -> Result<Arc<Service>, ApiError> {
-    state.services.read().unwrap().service(name).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("no service named '{name}'"),
-        )
-    })
+    state
+        .services
+        .read()
+        .unwrap()
+        .service(name)
+        .ok_or_else(|| not_found(&ctx.request_id, format!("no service named '{name}'")))
 }

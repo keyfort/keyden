@@ -5,7 +5,8 @@
 //! They may describe themselves, list their services, and end themselves.
 
 use crate::authn::CallerAuth;
-use crate::error::{api_error, ApiError};
+use crate::authz::{perm, Admin};
+use crate::error::{api_error, conflict, forbidden, invalid, not_found, ApiError};
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -145,14 +146,10 @@ fn list_sessions_json(
         .filter(|s| filter(s) && session_matches(s, query))
         .collect();
     if let Some(cursor) = query.starting_after.as_deref().filter(|s| !s.is_empty()) {
-        let pos = matched.iter().position(|s| s.id == cursor).ok_or_else(|| {
-            api_error(
-                request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
-                "unknown starting_after cursor",
-            )
-        })?;
+        let pos = matched
+            .iter()
+            .position(|s| s.id == cursor)
+            .ok_or_else(|| invalid(request_id, "unknown starting_after cursor"))?;
         matched = matched.into_iter().skip(pos + 1).collect();
     }
     let has_more = matched.len() > limit;
@@ -198,30 +195,21 @@ fn map_session_error(request_id: &str, err: SessionError) -> ApiError {
             "TOKEN_EXPIRED",
             err.to_string(),
         ),
-        SessionError::NotFound(id) => api_error(
-            request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("session not found: {id}"),
-        ),
+        SessionError::NotFound(id) => not_found(request_id, format!("session not found: {id}")),
         SessionError::Full => api_error(
             request_id,
             StatusCode::SERVICE_UNAVAILABLE,
             "UNAVAILABLE",
             err.to_string(),
         ),
-        SessionError::Validation(m) => {
-            api_error(request_id, StatusCode::BAD_REQUEST, "VALIDATION", m)
-        }
+        SessionError::Validation(m) => invalid(request_id, m),
     }
 }
 
 fn reject_session_caller(request_id: &str, caller: CallerAuth) -> Result<(), ApiError> {
     if caller.method == crate::authn::AuthMethod::Session {
-        return Err(api_error(
+        return Err(forbidden(
             request_id,
-            StatusCode::FORBIDDEN,
-            "PERMISSION_DENIED",
             "session tokens cannot manage sessions",
         ));
     }
@@ -237,29 +225,16 @@ fn parse_ttl_value(
     let ttl = if let Some(secs) = ttl_seconds {
         secs
     } else if let Some(raw) = ttl {
-        keyden_core::policy::parse_duration_secs(raw).ok_or_else(|| {
-            api_error(
-                request_id,
-                StatusCode::BAD_REQUEST,
-                "VALIDATION",
-                "ttl must look like 30m, 1h, 2h",
-            )
-        })?
+        keyden_core::policy::parse_duration_secs(raw)
+            .ok_or_else(|| invalid(request_id, "ttl must look like 30m, 1h, 2h"))?
     } else if let Some(default) = default {
         default
     } else {
-        return Err(api_error(
-            request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "ttl or ttl_seconds is required",
-        ));
+        return Err(invalid(request_id, "ttl or ttl_seconds is required"));
     };
     if ttl == 0 || ttl > MAX_TTL_SECS {
-        return Err(api_error(
+        return Err(invalid(
             request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             format!("ttl must be between 1s and {MAX_TTL_SECS}s"),
         ));
     }
@@ -281,21 +256,14 @@ fn require_own_session(
     principal_id: &str,
     id: &str,
 ) -> Result<Session, ApiError> {
-    let session = state.sessions.lock().unwrap().get(id).ok_or_else(|| {
-        api_error(
-            request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("session not found: {id}"),
-        )
-    })?;
+    let session = state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(id)
+        .ok_or_else(|| not_found(request_id, format!("session not found: {id}")))?;
     if session.principal.id != principal_id {
-        return Err(api_error(
-            request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("session not found: {id}"),
-        ));
+        return Err(not_found(request_id, format!("session not found: {id}")));
     }
     Ok(session)
 }
@@ -303,12 +271,7 @@ fn require_own_session(
 fn patch_expires_at(body: &PatchSessionRequest, request_id: &str) -> Result<Option<u64>, ApiError> {
     let ttl_set = body.ttl.is_some() || body.ttl_seconds.is_some();
     if body.expires_at.is_some() && ttl_set {
-        return Err(api_error(
-            request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "send expires_at or ttl, not both",
-        ));
+        return Err(invalid(request_id, "send expires_at or ttl, not both"));
     }
     if let Some(expires_at) = body.expires_at {
         return Ok(Some(expires_at));
@@ -331,7 +294,7 @@ async fn audit_session(
     let mut ev = AuditEvent::new(event);
     ev.request_id = Some(request_id.to_string());
     ev.principal_id = Some(principal_id.to_string());
-    ev.extra.insert("session_id".into(), session_id.to_string());
+    ev.set("session_id", session_id.to_string());
     for (key, value) in extra {
         ev.extra.insert((*key).into(), value.clone());
     }
@@ -349,10 +312,8 @@ fn apply_patch(
         && body.ttl_seconds.is_none()
         && body.expires_at.is_none()
     {
-        return Err(api_error(
+        return Err(invalid(
             request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
             "patch must include label, ttl, or expires_at",
         ));
     }
@@ -363,14 +324,9 @@ fn apply_patch(
             .rename(id, Some(label))
             .map_err(|e| map_session_error(request_id, e))?
     } else {
-        store.get(id).ok_or_else(|| {
-            api_error(
-                request_id,
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                format!("session not found: {id}"),
-            )
-        })?
+        store
+            .get(id)
+            .ok_or_else(|| not_found(request_id, format!("session not found: {id}")))?
     };
     if let Some(expires_at) = expires_at {
         session = store
@@ -397,10 +353,8 @@ pub async fn create_session(
     {
         let mut store = state.idempotency.lock().await;
         if store.get(&ctx.principal.id, &idem_key).is_some() {
-            return Err(api_error(
+            return Err(conflict(
                 &ctx.request_id,
-                StatusCode::CONFLICT,
-                "CONFLICT",
                 "session token is shown once; this Idempotency-Key was already used",
             ));
         }
@@ -437,12 +391,7 @@ pub async fn create_session(
             .lock()
             .await
             .remove(&ctx.principal.id, &idem_key);
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::BAD_REQUEST,
-            "VALIDATION",
-            "no /p services are configured",
-        ));
+        return Err(invalid(&ctx.request_id, "no /p services are configured"));
     }
     let services = if body.services.is_empty() {
         registered
@@ -455,10 +404,8 @@ pub async fn create_session(
                     .lock()
                     .await
                     .remove(&ctx.principal.id, &idem_key);
-                return Err(api_error(
+                return Err(invalid(
                     &ctx.request_id,
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION",
                     format!("unknown service '{name}'"),
                 ));
             }
@@ -785,20 +732,9 @@ pub async fn remove_own_service(
 
 /// `GET /admin/v1/sessions` — operator list of agent sessions.
 pub async fn admin_list_sessions(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::SessionsRead>,
     Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::SessionsRead,
-    )
-    .await?;
     Ok(Json(list_sessions_json(
         &state,
         &ctx.request_id,
@@ -809,47 +745,25 @@ pub async fn admin_list_sessions(
 
 /// `GET /admin/v1/sessions/{id}` — operator session detail. No token.
 pub async fn admin_get_session(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin { state, ctx, .. }: Admin<perm::SessionsRead>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::SessionsRead,
-    )
-    .await?;
-    let session = state.sessions.lock().unwrap().get(&id).ok_or_else(|| {
-        api_error(
-            &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("session not found: {id}"),
-        )
-    })?;
+    let session = state
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&id)
+        .ok_or_else(|| not_found(&ctx.request_id, format!("session not found: {id}")))?;
     Ok(Json(session_json(&session)))
 }
 
 /// `DELETE /admin/v1/sessions/{id}` — operator kill switch for one session.
 pub async fn admin_end_session(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state, ctx, grant, ..
+    }: Admin<perm::SessionsWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let grant = crate::authz::require_admin(
-        &state,
-        &ctx,
-        caller_auth,
-        &headers,
-        keyden_core::rbac::AdminPermission::SessionsWrite,
-    )
-    .await?;
     let ended = state
         .sessions
         .lock()
@@ -870,37 +784,17 @@ pub async fn admin_end_session(
     Ok(Json(session_json(&ended)))
 }
 
-async fn require_sessions_write(
-    state: &AppState,
-    ctx: &RequestContext,
-    caller_auth: CallerAuth,
-    headers: &HeaderMap,
-) -> Result<crate::authz::AdminGrant, ApiError> {
-    crate::authz::require_admin(
-        state,
-        ctx,
-        caller_auth,
-        headers,
-        keyden_core::rbac::AdminPermission::SessionsWrite,
-    )
-    .await
-}
-
 /// `PATCH /admin/v1/sessions/{id}` — operator rename or change end.
 pub async fn admin_patch_session(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state, ctx, grant, ..
+    }: Admin<perm::SessionsWrite>,
     Path(id): Path<String>,
     Json(body): Json<PatchSessionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let grant = require_sessions_write(&state, &ctx, caller_auth, &headers).await?;
     if state.sessions.lock().unwrap().get(&id).is_none() {
-        return Err(api_error(
+        return Err(not_found(
             &ctx.request_id,
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
             format!("session not found: {id}"),
         ));
     }
@@ -918,14 +812,13 @@ pub async fn admin_patch_session(
 }
 
 async fn admin_pause_resume(
-    state: Arc<AppState>,
-    ctx: RequestContext,
-    caller_auth: CallerAuth,
-    headers: HeaderMap,
+    admin: Admin<perm::SessionsWrite>,
     id: String,
     pause: bool,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let grant = require_sessions_write(&state, &ctx, caller_auth, &headers).await?;
+    let Admin {
+        state, ctx, grant, ..
+    } = admin;
     let session = {
         let mut store = state.sessions.lock().unwrap();
         if pause {
@@ -956,35 +849,27 @@ async fn admin_pause_resume(
 
 /// `POST /admin/v1/sessions/{id}/pause`
 pub async fn admin_pause_session(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    admin: Admin<perm::SessionsWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_pause_resume(state, ctx, caller_auth, headers, id, true).await
+    admin_pause_resume(admin, id, true).await
 }
 
 /// `POST /admin/v1/sessions/{id}/resume`
 pub async fn admin_resume_session(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    admin: Admin<perm::SessionsWrite>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_pause_resume(state, ctx, caller_auth, headers, id, false).await
+    admin_pause_resume(admin, id, false).await
 }
 
 /// `DELETE /admin/v1/sessions/{id}/services/{service}`
 pub async fn admin_remove_service(
-    State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
-    Extension(caller_auth): Extension<CallerAuth>,
-    headers: HeaderMap,
+    Admin {
+        state, ctx, grant, ..
+    }: Admin<perm::SessionsWrite>,
     Path((id, service)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let grant = require_sessions_write(&state, &ctx, caller_auth, &headers).await?;
     let session = state
         .sessions
         .lock()
