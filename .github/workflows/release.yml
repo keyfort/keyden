@@ -133,7 +133,8 @@ jobs:
         run: |
           cargo cyclonedx --manifest-path crates/keyden-server/Cargo.toml \
             --format json --override-filename keyden-sbom
-          cp crates/keyden-server/keyden-sbom.cdx.json install.sh dist/
+          cp crates/keyden-server/keyden-sbom.json dist/keyden-sbom.cdx.json
+          cp install.sh dist/
           (cd dist && sha256sum -- * > ../SHA256SUMS)
           mv SHA256SUMS dist/
           ./scripts/formula.sh "$VERSION" dist/SHA256SUMS > dist/keyden.rb
