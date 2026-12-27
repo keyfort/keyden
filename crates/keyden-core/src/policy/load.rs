@@ -1,6 +1,7 @@
 //! Reading policy files and checking them for mistakes.
 
 use super::*;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -68,7 +69,21 @@ pub fn lint(policies: &[PolicyFile]) -> Vec<String> {
         if !p.globals.is_empty() {
             errors.push(format!("policy '{}': globals are not yet enforced", p.name));
         }
+        if !p.principals.is_empty() {
+            errors.push(format!(
+                "policy '{}': 'principals' does not limit a policy; \
+                 set when.principal on each rule",
+                p.name
+            ));
+        }
+        let mut names = BTreeSet::new();
         for rule in &p.rules {
+            if !names.insert(rule.name.as_str()) {
+                errors.push(format!(
+                    "policy '{}': two rules are named '{}'",
+                    p.name, rule.name
+                ));
+            }
             if rule.effect == Effect::RequireApproval
                 && (rule.access.approvers.is_empty()
                     || rule.access.min_approvals.unwrap_or(1) as usize

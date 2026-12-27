@@ -46,6 +46,7 @@ const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Optional `mcp:` configuration block inside `ServiceConfig` (`KEYDEN_SERVICES_FILE`).
 #[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServiceConfig {
     /// Tool schema pinning mode: `"off"` (default, audit digests only),
     /// `"tofu"` (pin first-seen digest per tool), or `"strict"` (require

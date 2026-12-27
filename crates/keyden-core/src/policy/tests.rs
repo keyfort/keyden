@@ -1010,3 +1010,77 @@ rules:
         &EvalContext::now()
     ));
 }
+
+fn parse_error(yaml: &str) -> String {
+    serde_yaml::from_str::<PolicyFile>(yaml)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn unknown_fields_are_refused_at_every_level() {
+    let whole = |top: &str, rule: &str, when: &str, principal: &str, access: &str| {
+        format!(
+            "policyVersion: 1\nname: p\n{top}\nrules:\n  - name: r\n    effect: allow\n    {rule}\n    \
+             when: {{ {when} principal: {{ type: agent {principal} }} }}\n    \
+             access: {{ secrets: [\"static/x\"], operations: [\"read\"] {access} }}\n"
+        )
+    };
+    assert!(serde_yaml::from_str::<PolicyFile>(&whole("", "", "", "", "")).is_ok());
+    for (yaml, field) in [
+        (whole("egres: {}", "", "", "", ""), "egres"),
+        (whole("egress: { alow: [] }", "", "", "", ""), "alow"),
+        (whole("", "wen: {}", "", "", ""), "wen"),
+        (whole("", "", "source_cdir: [],", "", ""), "source_cdir"),
+        (whole("", "", "", ", attribute: {}", ""), "attribute"),
+        (
+            whole("", "", "", "", ", action: [\"GET a.test/ok\"]"),
+            "action",
+        ),
+    ] {
+        let e = parse_error(&yaml);
+        assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+        // The message says what would have been right.
+        assert!(e.contains("expected"), "{e}");
+    }
+}
+
+#[test]
+fn lint_rejects_duplicate_rule_names_and_principals() {
+    let rule = "  - { name: r, effect: deny, access: { secrets: [\"*\"], operations: [\"*\"] } }\n";
+    let p: PolicyFile = serde_yaml::from_str(&format!(
+        "policyVersion: 1\nname: p\nprincipals: [{{ type: agent }}]\nrules:\n{rule}{rule}"
+    ))
+    .unwrap();
+    let errors = lint(&[p]);
+    assert!(errors.iter().any(|e| e.contains("two rules are named 'r'")));
+    assert!(errors.iter().any(|e| e.contains("when.principal")));
+    assert_eq!(errors.len(), 2, "{errors:?}");
+}
+
+/// Everything in `POLICY.md` and the policies in the repository work as shown.
+#[test]
+fn documented_policies_are_valid() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let doc = std::fs::read_to_string(root.join("POLICY.md")).unwrap();
+    let blocks: Vec<&str> = doc
+        .split("```yaml\n")
+        .skip(1)
+        .map(|b| b.split("```").next().unwrap())
+        .collect();
+    assert!(blocks.len() >= 3);
+    for block in blocks {
+        let yaml = if block.starts_with("policyVersion") {
+            block.to_string()
+        } else {
+            format!("policyVersion: 1\nname: doc\nrules:\n{block}")
+        };
+        let p: PolicyFile = serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("{e}\n{yaml}"));
+        assert_eq!(lint(&[p]), Vec::<String>::new(), "{yaml}");
+    }
+    for dir in ["examples/policies", "deploy/test-policies"] {
+        let files = load_policies(&root.join(dir)).unwrap();
+        assert!(!files.is_empty());
+        assert_eq!(lint(&files), Vec::<String>::new(), "{dir}");
+    }
+}

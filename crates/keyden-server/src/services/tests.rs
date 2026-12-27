@@ -277,3 +277,46 @@ fn anthropic_uses_its_own_key_header() {
         ServiceCredential::Header { name, .. } if name == "x-api-key"
     ));
 }
+
+#[test]
+fn unknown_service_fields_are_refused() {
+    let file = |top: &str, service: &str, credential: &str| {
+        format!(
+            "{top}\nservices:\n  - name: a\n    upstream: https://a.example.com\n    \
+             secret_ref: static/a\n    {service}\n    credential: {{ {credential} }}\n"
+        )
+    };
+    let basic = "type: basic";
+    assert!(ServiceRegistry::from_yaml(&file("", "", basic)).is_ok());
+    for (yaml, field) in [
+        (file("oauth_provider: []", "", basic), "oauth_provider"),
+        (file("", "approval_wait: 5", basic), "approval_wait"),
+        (file("", "mcp: { pin_schema: strict }", basic), "pin_schema"),
+        (file("", "env: { base_urls: [] }", basic), "base_urls"),
+        (file("", "", "type: header, name: X-Key, tmpl: x"), "tmpl"),
+        (file("", "", "type: basic, name: X-Key"), "name"),
+        (file("", "", "type: cookie, name: X-Key"), "name"),
+        (file("", "", "type: headers, name: X-Key"), "name"),
+    ] {
+        let Err(e) = ServiceRegistry::from_yaml(&yaml) else {
+            panic!("{field} was accepted");
+        };
+        assert!(e.contains(&format!("unknown field `{field}`")), "{e}");
+    }
+}
+
+/// The service files in the repository load. `examples/services.yaml` names
+/// certificates that do not exist here, so only its fields are checked.
+#[test]
+fn service_files_in_the_repository_have_known_fields() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "examples/services.yaml",
+        "examples/oauth-providers.yaml",
+        "deploy/test-services.yaml",
+    ] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        serde_yaml::from_str::<super::registry::ServicesFile>(&text)
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+}
