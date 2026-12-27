@@ -1,12 +1,12 @@
 #!/bin/sh
 # Keyden installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/keyfort/keyden/main/install.sh | sh
+#   curl -fsSL https://keyden.io/install.sh | sh
 #
 # Downloads the release for this machine from GitHub, checks it against the
 # release's SHA256SUMS, and installs `keyden` and `keyden-server`.
 #
-#   KEYDEN_VERSION      release to install, such as 0.2.0 (default: latest)
+#   KEYDEN_VERSION      release to install, such as 0.1.0 (default: latest)
 #   KEYDEN_INSTALL_DIR  where to install (default: /usr/local/bin if writable,
 #                       otherwise ~/.local/bin)
 #   KEYDEN_BASE_URL     where to download from, for mirrors
@@ -60,7 +60,7 @@ main() {
   fi
   version="${version#v}"
   case "$version" in
-    *[!0-9A-Za-z.-]* | "") fail "KEYDEN_VERSION should look like 0.2.0" ;;
+    *[!0-9A-Za-z.-]* | "") fail "KEYDEN_VERSION should look like 0.1.0" ;;
   esac
 
   name="keyden-$version-$os-$arch"

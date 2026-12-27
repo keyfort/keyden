@@ -58,6 +58,26 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some(arg) = std::env::args().nth(1) {
+        return match arg.as_str() {
+            "--version" | "-V" => {
+                println!("keyden-server {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+            "--help" | "-h" => {
+                println!(
+                    "keyden-server {}\n\nThe Keyden broker. `keyden start` runs it for you.\n\
+                     On a server, set its KEYDEN_* environment variables:\n\
+                     https://docs.keyden.io/docs/configuration",
+                    env!("CARGO_PKG_VERSION")
+                );
+                Ok(())
+            }
+            other => {
+                anyhow::bail!("unknown argument '{other}'; settings are environment variables")
+            }
+        };
+    }
     let env_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     // KEYDEN_LOG_FORMAT=json emits one JSON object per line for
