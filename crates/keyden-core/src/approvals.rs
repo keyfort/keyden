@@ -122,6 +122,19 @@ pub struct BoundRequest {
     /// The body itself, until the approval is decided or expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<BodyPreview>,
+    /// What the request does, in words. Made from the body, so it goes when
+    /// the body does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl BoundRequest {
+    /// Forget what the agent sent, and keep only what identifies it.
+    pub fn drop_content(&mut self) {
+        self.body = None;
+        self.summary = None;
+        self.headers.clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,22 +247,10 @@ impl Approval {
         self.request_hash.is_some()
     }
 
-    /// Burn one use of a bound approval. Returns false when the
-    /// approval is not approved or `max_uses` is exhausted — callers
-    /// must treat that as "needs a fresh approval".
-    pub fn try_consume(&mut self) -> bool {
-        if self.status != ApprovalStatus::Approved || self.uses >= self.max_uses {
-            return false;
-        }
-        self.uses += 1;
-        true
-    }
-
-    /// Atomically verify and consume one use of an `exact_request`
-    /// approval. Enforces requester, secret_ref, request_hash, TTL
-    /// since approval, and single-use `max_uses`.
-    pub fn try_consume_bound(
-        &mut self,
+    /// Whether this approval lets `requester_id` send this request now:
+    /// same requester, secret, and request, approved, in time, and unused.
+    pub fn check_bound(
+        &self,
         requester_id: &str,
         secret_ref: &str,
         request_hash: &str,
@@ -277,9 +278,22 @@ impl Approval {
         if now > grant_deadline {
             return Err("approved grant has expired");
         }
-        if !self.try_consume() {
+        if self.uses >= self.max_uses {
             return Err("approval has already been consumed");
         }
+        Ok(())
+    }
+
+    /// [`Self::check_bound`], and use the approval up.
+    pub fn try_consume_bound(
+        &mut self,
+        requester_id: &str,
+        secret_ref: &str,
+        request_hash: &str,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        self.check_bound(requester_id, secret_ref, request_hash, now)?;
+        self.uses += 1;
         Ok(())
     }
 
@@ -444,8 +458,7 @@ impl ApprovalStore {
         for a in &mut self.approvals {
             if a.effective_status(now) != ApprovalStatus::Pending {
                 if let Some(bound) = &mut a.bound_request {
-                    bound.body = None;
-                    bound.headers.clear();
+                    bound.drop_content();
                 }
             }
         }
@@ -621,11 +634,14 @@ mod tests {
                 body_sha256: "cafe".into(),
                 headers: BTreeMap::new(),
                 body: None,
+                summary: None,
             },
         );
         let now = unix_now();
         // Pending approvals can't be consumed.
-        assert!(!a.try_consume());
+        assert!(a
+            .try_consume_bound("agent:x", "aws-sm/prod/key", "deadbeef", now)
+            .is_err());
         let lead = principal("h", &[("role", "lead")]);
         assert!(a.record_decision(&lead, true, None, now).unwrap());
         // Mismatched requester, secret, or digest all fail closed without burning uses.
@@ -682,6 +698,7 @@ mod tests {
             body_sha256: "x".into(),
             headers: BTreeMap::new(),
             body: BodyPreview::new(br#"{"amount":4200}"#, Some("application/json")),
+            summary: None,
         });
         let id = a.id.clone();
         store.insert(a).unwrap();

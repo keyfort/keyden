@@ -32,15 +32,17 @@ you can check later.
 $ keyden run -- claude
 
 $ keyden approvals
-POST api.stripe.com/v1/refunds  pending
-  id 6f1a53fa  from agent:local  at 2026-12-27T06:17:22Z
+Refund 4200 (in the smallest currency unit) of ch_3Nx  pending
+  POST api.stripe.com/v1/refunds
+  id 6f1a53fa  from agent:local#claude  at 2026-12-27T06:17:22Z
     {
       "amount": 4200,
       "charge": "ch_3Nx"
     }
 
 $ keyden approve
-✓ Approved. This exact request runs once
+✓ Approved POST api.stripe.com/v1/refunds (6f1a53fa)
+  This exact request runs once
 ```
 
 ## See it work

@@ -232,7 +232,11 @@ Prefer: wait=30                     # hold for up to N seconds (default and max 
 
 The approval covers the method, host, path, query, body, and every header that can change what the request does, such as `Stripe-Account`. Tracing, caching, and client-identification headers and `Idempotency-Key` are left out, so an SDK can retry.
 
-The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. An approved call's response carries `X-Keyden-Approval-Id`, and the approval works once. `412` = approval denied/expired; `429` = wait cap or queue full.
+The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. An approved call's response carries `X-Keyden-Approval-Id`, and the approval works once.
+
+If nobody decides while the call waits, it returns `403` with `APPROVAL_REQUIRED`. The request stays with the approvers for 24 hours. Send exactly the same request again to use the approval once it is given, within the rule's `ttl`. Naming it in `X-Keyden-Approval-Id` works too. A denied or expired request returns `403` with `APPROVAL_DENIED` or `APPROVAL_EXPIRED`.
+
+For requests that Keyden knows, such as Stripe refunds, `bound_request.summary` says in words what the request does. It names every field that the words leave out, and it goes when the approval is decided.
 
 **Receipts**: `X-Keyden-Receipt` is a compact JWS that says who called, what exactly was sent, which rule and which people allowed it, and what became of it. It holds hashes, never values. [RFC-0006](docs/rfc/0006-approvals-and-receipts.md) defines it, with test vectors.
 

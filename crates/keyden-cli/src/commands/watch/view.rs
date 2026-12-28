@@ -148,7 +148,9 @@ fn row_line<'a>(panel: Panel, row: &'a Value, theme: &Theme) -> Line<'a> {
     match panel {
         Panel::Approvals => {
             let bound = &row["bound_request"];
-            if bound.is_object() {
+            if let Some(summary) = bound["summary"].as_str() {
+                Line::from(clean(summary))
+            } else if bound.is_object() {
                 Line::from(vec![
                     Span::styled(clean(text(bound, "/method")), theme.fg(Color::Yellow)),
                     Span::raw(format!(" {}", clean(text(bound, "/path")))),
@@ -208,6 +210,10 @@ fn field(name: &str, value: &str, theme: &Theme) -> Line<'static> {
 fn request_lines(row: &Value, theme: &Theme) -> Vec<Line<'static>> {
     let bound = &row["bound_request"];
     let mut lines = Vec::new();
+    if let Some(summary) = bound["summary"].as_str() {
+        lines.push(Line::styled(clean(summary), theme.bold()));
+        lines.push(Line::default());
+    }
     if bound.is_object() {
         lines.push(Line::styled(
             clean(&format!(

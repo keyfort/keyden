@@ -389,3 +389,31 @@ async fn each_agent_has_its_own_identity() {
     let operator = t.creds.operator.expose_str().unwrap().to_string();
     assert_eq!(start(operator, "claude").await.unwrap().status(), 400);
 }
+
+#[tokio::test]
+async fn an_approved_request_runs_once_when_it_is_sent_again() {
+    let rules = rule("w", "require_approval", "POST 127.0.0.1/*", "");
+    let t = Target::start(&rules, BEARER, true).await;
+    let send = |body: &'static str| t.agent("POST", "/pay").body(body).send();
+
+    // Nobody decided while the agent was connected.
+    let held: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(held["error"]["code"], "APPROVAL_REQUIRED");
+    let id = held["error"]["details"]["approval_id"].as_str().unwrap();
+    let again: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(again["error"]["details"]["approval_id"], id);
+
+    t.operator("POST", &format!("/admin/v1/approvals/{id}/decision"))
+        .json(&json!({"decision": "approved"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send("a=2").await.unwrap().status(), 403, "another request");
+    let sent = send("a=1").await.unwrap();
+    assert_eq!(sent.status(), 200);
+    assert_eq!(sent.headers()["x-keyden-approval-id"], id);
+    // The approval is used up, so this asks for a new one.
+    let third: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(third["error"]["code"], "APPROVAL_REQUIRED");
+    assert_ne!(third["error"]["details"]["approval_id"], id);
+}

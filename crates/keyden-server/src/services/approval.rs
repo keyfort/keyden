@@ -6,13 +6,13 @@ use crate::services::gateway::ApprovalRuleMeta;
 use crate::services::receipts::record_refusal;
 use crate::services::registry::{APPROVAL_ID_HEADER, DEFAULT_WAIT_SECS, MAX_WAIT_SECS, WAIT_POLL};
 use axum::http::{HeaderMap, StatusCode};
+use keyden_core::describe::{describe, Request};
 use keyden_core::{
     approvals::{unix_now, Approval, ApprovalStatus, ApprovalStore, BodyPreview, BoundRequest},
     audit::AuditEvent,
     policy::{self},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub(crate) fn approval_receipt_entry(a: &Approval) -> serde_json::Value {
@@ -124,25 +124,45 @@ pub(crate) async fn request_approval(
                 .get(axum::http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
         ),
+        summary: describe(Request {
+            method: &action.method,
+            host: &service.host,
+            path: &action.path,
+            query: call.query,
+            headers: &action.headers,
+            payload: &action.payload,
+        }),
     };
     let justification = format!("{} /p/{service_name}{}", action.method, action.path);
 
-    // Dedup: reuse an existing pending bound approval for the same
-    // principal + secret + request hash instead of spamming approvers.
-    let existing_id = {
-        let store = state.approvals.lock().await;
+    // Sending the same request again is how an agent asks what became of it.
+    // If someone has approved it since, it goes ahead. If it is still
+    // waiting, keep waiting for the same decision.
+    let secret_ref = service.secret_ref.as_full();
+    let pending = {
+        let mut store = state.approvals.lock().await;
+        let ready = store
+            .list(Some(ApprovalStatus::Approved))
+            .into_iter()
+            .find(|a| {
+                a.check_bound(&ctx.principal.id, &secret_ref, request_hash, unix_now())
+                    .is_ok()
+            })
+            .map(|a| a.id.clone());
+        if let Some(id) = ready {
+            return consume(&mut store, call, request_hash, &id);
+        }
         store
             .list(Some(ApprovalStatus::Pending))
             .into_iter()
             .find(|a| {
                 a.requester.id == ctx.principal.id
-                    && a.secret_ref == service.secret_ref.as_full()
+                    && a.secret_ref == secret_ref
                     && a.request_hash.as_deref() == Some(request_hash)
-                    && a.bound_request.is_some()
             })
             .map(|a| a.id.clone())
     };
-    if let Some(id) = existing_id {
+    if let Some(id) = pending {
         return wait_for_decision(call, action, &id, decision).await;
     }
     // Only a new request counts: retrying one costs approvers nothing.
@@ -158,6 +178,9 @@ pub(crate) async fn request_approval(
         meta.ttl_secs,
     )
     .bound_to(request_hash.to_string(), bound.clone());
+    // Webhooks and chat leave this machine, so they get the hash only.
+    let mut identified = bound;
+    identified.drop_content();
     let approval_id = approval.id.clone();
     let expires_at = approval.expires_at;
 
@@ -188,8 +211,7 @@ pub(crate) async fn request_approval(
             "secret_ref": service.secret_ref.as_full(),
             "service": service_name,
             "request_hash": request_hash,
-            // Webhooks and chat leave this machine, so they get the hash only.
-            "bound_request": BoundRequest { body: None, headers: BTreeMap::new(), ..bound },
+            "bound_request": identified,
             "justification": justification,
             "requester": {
                 "id": ctx.principal.id,
@@ -294,7 +316,7 @@ async fn wait_for_decision(
         StatusCode::FORBIDDEN,
         "APPROVAL_REQUIRED",
         format!(
-            "approval '{approval_id}' pending for exact request — once approved, replay with header {APPROVAL_ID_HEADER}: {approval_id}"
+            "approval '{approval_id}' is waiting for a person. Once it is approved, send exactly the same request again"
         ),
     )
     .with_details(json!({

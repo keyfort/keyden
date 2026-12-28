@@ -216,6 +216,8 @@ export interface BoundRequest {
   body_sha256: string;
   /** Headers the approval covers. Only while it is pending. */
   headers?: Record<string, string>;
+  /** What the request does, in words. Only while it is pending. */
+  summary?: string;
   /** Only while the approval is pending. */
   body?: {
     content_type: string | null;

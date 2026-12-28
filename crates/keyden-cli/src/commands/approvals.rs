@@ -92,7 +92,15 @@ fn print_request(a: &Value) {
         other => dim(other),
     };
     let bound = &a["bound_request"];
-    println!("{}  {status}", bold(&title(a)));
+    match bound["summary"].as_str() {
+        // Words help, but they are the broker's reading of what the agent
+        // sent. The request itself always follows.
+        Some(summary) => {
+            println!("{}  {status}", bold(&output::clean(summary)));
+            println!("  {}", title(a));
+        }
+        None => println!("{}  {status}", bold(&title(a))),
+    }
     println!(
         "  {}",
         dim(&output::clean(&format!(

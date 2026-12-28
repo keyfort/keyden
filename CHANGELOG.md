@@ -30,6 +30,11 @@ Before 1.0, a minor version can contain breaking changes.
   that arrived after you looked
 
 ### Added
+- Approvals say what a request does, such as `Charge 42.00 USD`, for common
+  Stripe, GitHub, and Slack calls. The words name every field they leave out,
+  and the request itself is always shown too
+- An agent that lost its connection sends the same request again to use an
+  approval given since. It no longer needs the approval's id
 - Each agent has an identity of its own, such as `agent:local#claude`, from the
   command's name or `keyden run --agent NAME`. Rules can match it with the
   attribute `agent`, and `keyden principal disable` can stop one agent.
@@ -41,6 +46,7 @@ Before 1.0, a minor version can contain breaking changes.
 - `keyden run` names the credentials it hid from the command
 
 ### Changed
+- Starter policies give an approved request 15 minutes to run, up from 5
 - `keyden audit query` prints a table that says what was called and why it was
   refused. Plain HTTP requests, and the entry written before each call, need
   `--all`. This applies to `--json` too

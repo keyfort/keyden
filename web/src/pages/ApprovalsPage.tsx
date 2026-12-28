@@ -25,6 +25,7 @@ function RequestPreview({ request }: { request: BoundRequest }) {
   const headers = Object.entries(request.headers ?? {});
   return (
     <section aria-label="Request to approve" className="stack-sm">
+      {request.summary && <strong>{revealHidden(request.summary)}</strong>}
       <pre className="code-block code-block-wrap">
         {revealHidden(`${request.method} ${request.host}${request.path}`)}
         {headers.map(([name, value]) => `\n${revealHidden(`${name}: ${value}`)}`)}
@@ -211,7 +212,8 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                   const target = item.bound_request
                     ? revealHidden(`${item.bound_request.method} ${item.bound_request.host}${item.bound_request.path}`)
                     : item.secret_ref;
-                  const preview = bodyPreview(item.bound_request);
+                  const summary = item.bound_request?.summary;
+                  const detail = summary ? target : (bodyPreview(item.bound_request) ?? item.secret_ref);
                   return (
                     <tr
                       key={item.id}
@@ -236,8 +238,8 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                       </td>
                       <td className="mono text-primary">{item.requester.id}</td>
                       <td>
-                        <div className="cell-primary">{target}</div>
-                        <div className="cell-secondary mono">{preview ?? item.secret_ref}</div>
+                        <div className="cell-primary">{summary ? revealHidden(summary) : target}</div>
+                        <div className="cell-secondary mono">{detail}</div>
                       </td>
                       <td className="mono tabular text-right">{formatShortTime(item.created_at)}</td>
                     </tr>

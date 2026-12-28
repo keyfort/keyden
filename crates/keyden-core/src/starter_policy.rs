@@ -94,7 +94,7 @@ pub fn render(
                         "require_approval",
                         &writes,
                         &format!(
-                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: 5m\n      approval_binding: exact_request\n"
+                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: 15m\n      approval_binding: exact_request\n"
                         ),
                     ),
                     deny,

@@ -33,9 +33,8 @@ call may do.
   and why. Do not retry or look for another way around it.
 - APPROVAL_REQUIRED: a person has to approve this exact request. The call waits
   up to two minutes for them, so do not time out sooner. If it still returns
-  this error, ask the person to run `keyden approvals`, then send the same
-  request again with the header `X-Keyden-Approval-Id` set to the approval_id in
-  the error. Changing anything in the request needs a new approval.
+  this error, ask the person to run `keyden approvals`, then send exactly the
+  same request again. It runs once. Changing anything in it needs a new approval.
 ";
 
 pub(crate) fn run() -> anyhow::Result<()> {

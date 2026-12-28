@@ -589,8 +589,9 @@ pub(crate) async fn decide_approval(
     // stays on this machine.
     let mut for_requester = approval_json(approval, &approval.requester);
     if let Some(bound) = for_requester["bound_request"].as_object_mut() {
-        bound.remove("body");
-        bound.remove("headers");
+        for content in ["body", "headers", "summary"] {
+            bound.remove(content);
+        }
     }
     let mut for_approver = approval_json(approval, &ctx.principal);
     for_approver["grant_token"] = serde_json::json!(approval.grant_token);
