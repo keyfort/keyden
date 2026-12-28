@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-connectors"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-pki"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rcgen",
  "thiserror 2.0.21",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "keyden-types",
  "reqwest",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "keyden-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "secrecy",
  "serde",

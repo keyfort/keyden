@@ -12,9 +12,9 @@ name = "keyden"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../keyden-types", version = "0.1.0" }
-keyden-core = { path = "../keyden-core", version = "0.1.0" }
-keyden-pki = { path = "../keyden-pki", version = "0.1.0" }
+keyden-types = { path = "../keyden-types", version = "0.2.0" }
+keyden-core = { path = "../keyden-core", version = "0.2.0" }
+keyden-pki = { path = "../keyden-pki", version = "0.2.0" }
 clap.workspace = true
 clap_complete = "4"
 rpassword = "7"
