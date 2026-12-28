@@ -587,8 +587,8 @@ pub struct SchemaDriftEvent {
     pub mode: PinMode,
 }
 
-/// Bounded in-memory TOFU schema digest store keyed by `(service, tool_name)`.
-#[derive(Debug, Default)]
+/// Accepted tool definitions, as digests by service and tool.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaPinStore {
     tofu: HashMap<String, BTreeMap<String, String>>,
     /// Tools whose latest definition is not the pinned one, by service.

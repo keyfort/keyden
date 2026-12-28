@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::Config;
-use crate::limits::{IdempotencyStore, RateLimiter};
+use crate::limits::{IdempotencyStore, QuotaStore, RateLimiter};
 use crate::router::build_router;
 use crate::state::AppState;
 use crate::{egress, receipt, services};

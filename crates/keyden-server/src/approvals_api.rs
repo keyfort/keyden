@@ -46,12 +46,15 @@ pub(crate) async fn check_approval_limit(
     ctx: &RequestContext,
 ) -> Result<(), ApiError> {
     let key = format!("apr:{}", ctx.principal.id);
-    match state.rate.lock().await.hit(
-        &key,
-        APPROVALS_PER_DAY,
-        std::time::Duration::from_secs(86_400),
-    ) {
-        Ok(_) => Ok(()),
+    let day = std::time::Duration::from_secs(86_400);
+    let counted = state
+        .quotas
+        .lock()
+        .await
+        .hit(&key, APPROVALS_PER_DAY, day)
+        .map_err(|e| internal(&ctx.request_id, format!("cannot record a quota: {e}")))?;
+    match counted {
+        Ok(()) => Ok(()),
         Err(retry_after) => {
             let mut event = AuditEvent::by(ctx, "rate_limit.exceeded");
             event.set("scope", "approvals_per_day");

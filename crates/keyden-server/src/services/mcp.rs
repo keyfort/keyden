@@ -249,15 +249,16 @@ fn pinned_schema(call: Call<'_>, request: &McpRequest) -> Result<Option<String>,
         return Ok(None);
     };
     let config = &call.service.mcp;
-    let pins = call.state.mcp.pins.lock().unwrap();
-    pins.resolve_call_pin(
-        call.service_name,
-        tool,
-        config.pin_schemas,
-        &config.pinned_tools,
-        request.id.as_ref(),
-    )
-    .inspect_err(|_| {
+    let resolved = call.state.mcp.read_pins(|pins| {
+        pins.resolve_call_pin(
+            call.service_name,
+            tool,
+            config.pin_schemas,
+            &config.pinned_tools,
+            request.id.as_ref(),
+        )
+    });
+    resolved.inspect_err(|_| {
         call.state.metrics.inc("keyden_mcp_schema_drift_total", &[]);
     })
 }

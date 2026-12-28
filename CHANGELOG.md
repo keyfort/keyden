@@ -22,6 +22,8 @@ Before 1.0, a minor version can contain breaking changes.
   waits for approval whatever the HTTP method, and everything else is refused
 - The keychain no longer goes through `zbus` (RUSTSEC-2026-0724). Stored keys
   stay where they are
+- Quotas, the daily limit on approval requests, and accepted MCP tools survive a
+  restart. Adding a service no longer accepts changed tools of the others
 - The Helm chart sets a seccomp profile, mounts no Kubernetes token, and can
   create a NetworkPolicy
 - `keyden approve --yes` needs the id of the request, so it cannot approve one

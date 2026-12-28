@@ -1,7 +1,9 @@
 //! The `/p/{service}` data path: authorize, inject, dispatch, stream.
 
 use crate::access::decision_with_grant;
-use crate::error::{api_error, backend_failed, conflict, forbidden, invalid, not_found, ApiError};
+use crate::error::{
+    api_error, backend_failed, conflict, forbidden, internal, invalid, not_found, ApiError,
+};
 use crate::services::approval::{consume_bound_approval, request_approval};
 use crate::services::call::{Action, Approved, Call, Permit};
 use crate::services::credential::{
@@ -403,7 +405,7 @@ async fn preview(call: Call<'_>, action: &Action) -> policy::Decision {
     }
     if let Some(quota) = &decision.action_quota {
         let key = crate::limits::action_quota_key(&call.ctx.principal.id, &decision, quota);
-        if state.rate.lock().await.check(&key, quota.max).is_err() {
+        if state.quotas.lock().await.check(&key, quota.max).is_err() {
             let reason = format!(
                 "over the limit for '{}': {} per {}s",
                 quota.pattern, quota.max, quota.window_secs
@@ -515,12 +517,17 @@ async fn check_quota(
     };
     let key = crate::limits::action_quota_key(&call.ctx.principal.id, decision, quota);
     let result = {
-        let mut rate = call.state.rate.lock().await;
+        let mut quotas = call.state.quotas.lock().await;
         if spend {
             let window = Duration::from_secs(quota.window_secs);
-            rate.hit(&key, quota.max, window).map(|_| ())
+            quotas.hit(&key, quota.max, window).map_err(|e| {
+                internal(
+                    &call.ctx.request_id,
+                    format!("cannot record a quota, so the call was not sent: {e}"),
+                )
+            })?
         } else {
-            rate.check(&key, quota.max).map(|_| ())
+            quotas.check(&key, quota.max)
         }
     };
     match result {

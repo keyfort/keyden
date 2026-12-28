@@ -119,7 +119,7 @@ such as an attribute that the caller does not have, does not match.
 | `access.delivery` | `proxy` to call a service, `inject` to hand out the secret, or `any` |
 | `access.upstreams` | Hosts that a call may go to, as `host` or `host:port` patterns. Empty means any |
 | `access.actions` | `"METHOD host/path"`, or `"MCP host/tool"`. Empty means any. A rule with actions never matches `/v1/inject` or `/v1/list` |
-| `access.action_quotas` | The most calls per caller for a pattern, such as `"5/hour"`. The most specific pattern counts. Counts are in memory, and a restart resets them |
+| `access.action_quotas` | The most calls per caller for a pattern, such as `"5/hour"`. The most specific pattern counts. Counts survive a restart |
 | `egress.allow` | Next to `rules`. Limits every call to these hosts, whichever rule allowed it. The lists of all files are combined |
 
 ### Approvals

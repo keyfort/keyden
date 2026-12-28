@@ -2,8 +2,11 @@
 
 use crate::error::{invalid, ApiError};
 use axum::http::HeaderMap;
-use keyden_core::policy;
+use keyden_core::{json_file, policy};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Requests per principal per minute — every authenticated request.
@@ -14,10 +17,10 @@ pub(crate) const INJECTS_PER_HOUR: u32 = 1000;
 /// entries rather than wiping active quotas wholesale.
 pub(crate) const RATE_LIMITER_MAX_KEYS: usize = 10_000;
 
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RateEntry {
     pub(crate) count: u32,
     pub(crate) reset_at: SystemTime,
-    pub(crate) window: Duration,
 }
 
 /// Fixed-window per-key rate limiter. Keys are caller-chosen strings
@@ -89,11 +92,9 @@ impl RateLimiter {
         let entry = self.entries.entry(key.to_string()).or_insert(RateEntry {
             count: 0,
             reset_at: now + window,
-            window,
         });
         if now >= entry.reset_at {
             entry.count = 0;
-            entry.window = window;
             entry.reset_at = now + window;
         }
         if entry.count >= limit {
@@ -114,6 +115,49 @@ impl RateLimiter {
     }
 }
 
+/// Limits that a person set or relies on: `access.action_quotas`, and how
+/// often an agent may ask for approval. They survive a restart, or an agent
+/// could get a fresh quota by outliving the broker.
+pub(crate) struct QuotaStore {
+    path: PathBuf,
+    limits: RateLimiter,
+}
+
+impl QuotaStore {
+    pub(crate) fn load(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let limits = RateLimiter {
+            entries: json_file::load(&path)?,
+            // Forgetting a quota to make room would lift it. Keys come from
+            // callers and rules, so there are few.
+            max_keys: usize::MAX,
+        };
+        Ok(Self { path, limits })
+    }
+
+    /// `Err` holds the seconds until a call is allowed again.
+    pub(crate) fn check(&self, key: &str, limit: u32) -> Result<(), u64> {
+        self.limits.check(key, limit)
+    }
+
+    /// Count a call. The outer error means that it could not be written
+    /// down, and the call must not go ahead.
+    pub(crate) fn hit(
+        &mut self,
+        key: &str,
+        limit: u32,
+        window: Duration,
+    ) -> io::Result<Result<(), u64>> {
+        if let Err(retry_after) = self.limits.hit(key, limit, window) {
+            return Ok(Err(retry_after));
+        }
+        let now = SystemTime::now();
+        self.limits.entries.retain(|_, e| e.reset_at > now);
+        json_file::save(&self.path, &self.limits.entries)?;
+        Ok(Ok(()))
+    }
+}
+
 /// Rule-scoped rate-limiter key for `access.action_quotas`. Including
 /// the governing policy file + rule name prevents two independent rules
 /// using a wildcard pattern (e.g. `"* *"`) from colliding.
@@ -126,8 +170,6 @@ pub(crate) fn action_quota_key(
     let rule = decision.matched_rule.as_deref().unwrap_or("_");
     format!("actq:{principal_id}:{file}:{rule}:{}", q.pattern)
 }
-
-// ---------- Metrics (GET /metrics, Prometheus text) ----------
 
 pub(crate) const IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 3600);
 pub(crate) const IDEMPOTENCY_MAX_KEYS: usize = 10_000;

@@ -50,3 +50,22 @@ fn rate_limiter_bounded_eviction_preserves_active_quotas() {
     assert!(rl.check("quota:long", 1).is_err());
     assert!(rl.hit("quota:long", 1, Duration::from_secs(3600)).is_err());
 }
+
+#[test]
+fn a_quota_survives_a_restart_and_a_damaged_file_stops_the_broker() {
+    let dir = std::env::temp_dir().join(format!("keyden-quota-{}", uuid::Uuid::now_v7()));
+    let path = dir.join("quotas.json");
+    let hour = Duration::from_secs(3600);
+    let mut store = QuotaStore::load(&path).unwrap();
+    assert_eq!(store.hit("k", 2, hour).unwrap(), Ok(()));
+    assert_eq!(store.hit("k", 2, hour).unwrap(), Ok(()));
+
+    let mut store = QuotaStore::load(&path).unwrap();
+    assert!(store.check("k", 2).is_err());
+    assert!(store.hit("k", 2, hour).unwrap().is_err());
+    assert_eq!(store.hit("other", 2, hour).unwrap(), Ok(()));
+
+    std::fs::write(&path, "{").unwrap();
+    assert!(QuotaStore::load(&path).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

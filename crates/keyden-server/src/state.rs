@@ -1,7 +1,7 @@
 //! Shared application state.
 
 use crate::config::Config;
-use crate::limits::{IdempotencyStore, RateLimiter};
+use crate::limits::{IdempotencyStore, QuotaStore, RateLimiter};
 use crate::metrics::Metrics;
 use crate::{audit_export, egress, kill_switch, mcp_gateway, oauth, services};
 use keyden_connectors::ConnectorRegistry;
@@ -21,7 +21,10 @@ pub(crate) struct AppState {
     pub(crate) audit_exporter: Option<audit_export::AuditExporter>,
     pub(crate) tokens: TokenIssuer,
     pub(crate) connectors: ConnectorRegistry,
+    /// Limits that protect the broker itself. In memory.
     pub(crate) rate: Mutex<RateLimiter>,
+    /// Limits on what agents may do. On disk.
+    pub(crate) quotas: Mutex<QuotaStore>,
     pub(crate) idempotency: Mutex<IdempotencyStore>,
     pub(crate) approvals: Mutex<ApprovalStore>,
     /// Shared client for services without their own (and the GitHub JWKS
@@ -51,7 +54,7 @@ pub(crate) struct AppState {
     /// Bounds concurrent paused live-approval HTTP requests so a
     /// runaway agent cannot exhaust sockets/tasks.
     pub(crate) approval_wait_sem: Arc<tokio::sync::Semaphore>,
-    /// MCP runtime state: TOFU tool-schema pins & session↔principal bindings.
+    /// Accepted MCP tool definitions, and who owns each MCP session.
     pub(crate) mcp: mcp_gateway::McpRuntimeState,
     /// OAuth credential broker for `/p/{service}` oauth credentials
     /// (RFC-0005): token refresh, signed connect state, connection status.
@@ -66,8 +69,6 @@ pub(crate) struct AppState {
 
 /// Maximum concurrent live-paused `/p/{service}/*` approval waits.
 pub(crate) const MAX_CONCURRENT_APPROVAL_WAITS: usize = 64;
-
-// ---------- Rate limiting (API.md §9) ----------
 
 impl AppState {
     /// Open the state files named by `config` and assemble the broker.
@@ -101,6 +102,10 @@ impl AppState {
             tokens,
             connectors,
             rate: Mutex::new(RateLimiter::default()),
+            quotas: Mutex::new(open(
+                &config.quotas_file,
+                QuotaStore::load(&config.quotas_file),
+            )?),
             idempotency: Mutex::new(IdempotencyStore::default()),
             approvals: Mutex::new(open(
                 &config.approvals_file,
@@ -127,7 +132,10 @@ impl AppState {
             admin_rbac: std::sync::RwLock::new(admin_rbac),
             approval_notify: tokio::sync::Notify::new(),
             approval_wait_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_APPROVAL_WAITS)),
-            mcp: mcp_gateway::McpRuntimeState::new(),
+            mcp: open(
+                &config.mcp_pins_file,
+                mcp_gateway::McpRuntimeState::load(&config.mcp_pins_file),
+            )?,
             sessions: std::sync::Mutex::new(keyden_core::session::SessionStore::new()),
             metrics: Metrics::default(),
             local_auth: crate::local_auth::LocalAuth::new(config.credentials.as_ref()),
