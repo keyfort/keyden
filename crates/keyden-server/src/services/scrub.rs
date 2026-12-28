@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn scrub_needles_extracts_basic_password_and_urlencoded_query() {
-        let secret = keyden_types::SecretValue::new(
+        let secret = keyden_types::SecretValue::new_str(
             r#"{"username":"svc","password":"super_secret_password_99"}"#.to_string(),
         );
         let rendered = render_credential(&ServiceCredential::Basic {}, &secret).unwrap();
@@ -478,7 +478,7 @@ mod tests {
             .iter()
             .any(|n| !n.starts_with("Basic ") && n.contains("c3ZjOn")));
 
-        let q_secret = keyden_types::SecretValue::new("sk_live+abc/def=123".to_string());
+        let q_secret = keyden_types::SecretValue::new_str("sk_live+abc/def=123".to_string());
         let q_rendered = render_credential(
             &ServiceCredential::Query {
                 name: "key".into(),

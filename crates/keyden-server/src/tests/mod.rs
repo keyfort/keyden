@@ -57,7 +57,7 @@ impl Connector for MemoryConnector {
             .lock()
             .unwrap()
             .get(&r.path)
-            .map(|v| keyden_types::SecretValue::new(v.clone()))
+            .map(|v| keyden_types::SecretValue::new_str(v.clone()))
             .ok_or_else(|| ConnectorError::NotFound(r.path.clone()))
     }
 

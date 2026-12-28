@@ -68,6 +68,8 @@ Before 1.0, a minor version can contain breaking changes.
   allowed hosts, quotas, or the kill switch
 - Metrics and the console count a call to a host that is not allowed as denied,
   not as allowed
+- The guide for agents says which SDKs find Keyden by themselves. Stripe's do
+  not, and it said that they did
 - The README no longer offers a Homebrew tap that does not exist yet
 
 ## [0.1.0] - 2026-12-27

@@ -355,6 +355,32 @@ pub(crate) fn allow_agent_name(
     Ok(())
 }
 
+/// The services a new session may call: those asked for, or all of them.
+fn requested_services(
+    state: &AppState,
+    request_id: &str,
+    asked: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let registry = state.services.read().unwrap();
+    let registered = registry.names();
+    if registered.is_empty() {
+        return Err(invalid(request_id, "no /p services are configured"));
+    }
+    if asked.is_empty() {
+        return Ok(registered.into_iter().map(str::to_string).collect());
+    }
+    let mut services: Vec<String> = Vec::new();
+    for name in asked {
+        if !registered.contains(&name.as_str()) {
+            return Err(invalid(request_id, format!("unknown service '{name}'")));
+        }
+        if !services.contains(name) {
+            services.push(name.clone());
+        }
+    }
+    Ok(services)
+}
+
 /// `POST /v1/sessions` — mint a session for the authenticated starter.
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
@@ -367,6 +393,9 @@ pub async fn create_session(
     crate::access::ensure_principal_active(&state, &ctx, None).await?;
     allow_agent_name(&ctx.request_id, caller, body.agent.as_ref())?;
     let idem_key = crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
+    let ttl = parse_ttl(&body, &ctx.request_id)?;
+    let services = requested_services(&state, &ctx.request_id, &body.services)?;
+
     // Token is shown once and is secret material, so the create response
     // is never cached. Reserve the key before minting so two concurrent
     // creates cannot both succeed.
@@ -385,57 +414,6 @@ pub async fn create_session(
             json!({ "token_shown": true }),
         );
     }
-    let ttl = match parse_ttl(&body, &ctx.request_id) {
-        Ok(ttl) => ttl,
-        Err(err) => {
-            state
-                .idempotency
-                .lock()
-                .await
-                .remove(&ctx.principal.id, &idem_key);
-            return Err(err);
-        }
-    };
-
-    let registered: Vec<String> = state
-        .services
-        .read()
-        .unwrap()
-        .names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    if registered.is_empty() {
-        state
-            .idempotency
-            .lock()
-            .await
-            .remove(&ctx.principal.id, &idem_key);
-        return Err(invalid(&ctx.request_id, "no /p services are configured"));
-    }
-    let services = if body.services.is_empty() {
-        registered
-    } else {
-        let mut out = Vec::new();
-        for name in &body.services {
-            if !registered.iter().any(|s| s == name) {
-                state
-                    .idempotency
-                    .lock()
-                    .await
-                    .remove(&ctx.principal.id, &idem_key);
-                return Err(invalid(
-                    &ctx.request_id,
-                    format!("unknown service '{name}'"),
-                ));
-            }
-            if !out.iter().any(|s| s == name) {
-                out.push(name.clone());
-            }
-        }
-        out
-    };
-
     let created = state.sessions.lock().unwrap().create(
         ctx.principal.clone(),
         body.agent.clone(),
@@ -446,11 +424,8 @@ pub async fn create_session(
     let created = match created {
         Ok(created) => created,
         Err(err) => {
-            state
-                .idempotency
-                .lock()
-                .await
-                .remove(&ctx.principal.id, &idem_key);
+            let mut store = state.idempotency.lock().await;
+            store.remove(&ctx.principal.id, &idem_key);
             return Err(map_session_error(&ctx.request_id, err));
         }
     };

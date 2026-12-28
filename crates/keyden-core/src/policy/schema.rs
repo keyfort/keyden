@@ -228,13 +228,6 @@ impl EvalContext {
         self
     }
 
-    /// Attach a parsed JSON request body for `when.body` predicates.
-    #[must_use]
-    pub fn with_body(mut self, body: serde_json::Value) -> Self {
-        self.body = Some(body);
-        self
-    }
-
     /// Attach a request body as the broker understood it.
     #[must_use]
     pub fn with_payload(mut self, payload: crate::payload::Payload) -> Self {

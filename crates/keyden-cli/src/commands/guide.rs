@@ -14,9 +14,11 @@ call may do.
 
   curl \"$KEYDEN_PROXY_URL/p/stripe/v1/customers\"
 
-- Many SDKs already point there through variables such as STRIPE_API_BASE and
-  OPENAI_BASE_URL. Calls to the API's own address do not go through Keyden and
-  fail, because there is no key.
+- The OpenAI and Anthropic SDKs already point there, through OPENAI_BASE_URL and
+  ANTHROPIC_BASE_URL. Others need the address in code: Stripe's SDKs, for
+  example, take it as an option, and it is in STRIPE_API_BASE.
+- Calls to an API's own address do not go through Keyden and fail, because there
+  is no key.
 - Do not look for a key. A value of `keyden-managed` is a placeholder, and any
   Authorization header you send is replaced.
 

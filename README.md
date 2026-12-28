@@ -152,7 +152,8 @@ them. Know the limits:
   another. If a tool fails for that reason, pass `--no-isolation` and know that
   it can then read `~/.keyden`.
 - **Calls must go through Keyden.** SDKs that read a base URL from the
-  environment work as they are. Tools with a fixed address, such as `gh`, do not
+  environment, such as OpenAI's and Anthropic's, work as they are. Others, such
+  as Stripe's, need the address from `STRIPE_API_BASE` passed in code. Tools with a fixed address, such as `gh`, do not
   yet ([#46](https://github.com/keyfort/keyden/issues/46)). They either fail or
   use a login of their own, which Keyden cannot see or control.
 - **A receipt proves the decision, not the reply.** It covers who asked, what

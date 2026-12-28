@@ -19,7 +19,6 @@ others build on them.
 | [#60](https://github.com/keyfort/keyden/issues/60) | Define what an approval covers and what a receipt proves |
 | [#61](https://github.com/keyfort/keyden/issues/61) | Make receipts complete |
 | [#62](https://github.com/keyfort/keyden/issues/62) | Record a call before sending it |
-| [#63](https://github.com/keyfort/keyden/issues/63) | Keep quotas across restarts |
 | [#64](https://github.com/keyfort/keyden/issues/64) | Make break-glass work with starter policies |
 | [#65](https://github.com/keyfort/keyden/issues/65) | Write down recent decisions |
 
@@ -47,7 +46,6 @@ Keyden apart.
 | Issue | Work |
 | --- | --- |
 | [#46](https://github.com/keyfort/keyden/issues/46) | Let `gh`, `curl`, and `git` work unmodified, for services you choose |
-| [#68](https://github.com/keyfort/keyden/issues/68) | Approvals that explain what a request does: "Refund $4,200 to Ada" |
 | [#69](https://github.com/keyfort/keyden/issues/69) | Limits on totals, such as $10,000 of refunds a day |
 | [#70](https://github.com/keyfort/keyden/issues/70) | Suggest policy from real use, and replay past calls against a change |
 | [#71](https://github.com/keyfort/keyden/issues/71) | Receipts that outsiders can check, and a log that cannot be quietly rewritten |
@@ -57,8 +55,9 @@ Keyden apart.
 
 | Issue | Work |
 | --- | --- |
+| [RFC-0007](rfc/0007-approver-presence.md) | Approve with a passkey, so that a stolen credential is not enough |
 | [#72](https://github.com/keyfort/keyden/issues/72) | Operator accounts for a shared broker |
-| [#31](https://github.com/keyfort/keyden/issues/31) | Agent registry: who owns each agent, and what it can reach |
+| [#31](https://github.com/keyfort/keyden/issues/31) | Agent registry: who owns each agent, and what it can reach. Each has an identity already |
 | [#73](https://github.com/keyfort/keyden/issues/73) | External security audit |
 
 ## Later, when people ask
