@@ -249,6 +249,10 @@ keyden receipt verify <jws> [--jwks FILE|URL] [--audit-log audit.jsonl]
 
 When Keyden answers instead of the API, the receipt is in `error.details.receipt`: a refused call, an exceeded quota, or a call that got no answer. For the last one, `error.details.outcome` is `not_sent` or `unknown`. After `unknown`, the call may have taken effect, so do not simply repeat a write.
 
+### 2.3d Git hosts
+
+A service with `protocol: git` in `services.yaml` takes git's smart HTTP requests at `/p/{service}/{owner}/{repo}`, up to 64 MB each, and nothing else. [RFC-0003](docs/rfc/0003-secretless-agent-sessions.md) section 6 describes the actions, what an approval covers, and how `keyden run` sends `gh` and `git` here. `POST /v1/check` takes the method `GIT` with a path such as `/push/acme/app/heads/main`.
+
 ### 2.3c Agent sessions (RFC-0003)
 
 Short-lived grants for secretless `keyden run`. The starter authenticates with mTLS or a broker JWT. The returned `kd_sess_` token can call `/p/{service}`, `/r/{host}/...`, `GET /v1/sessions/me`, `GET /v1/sessions/me/services`, `DELETE /v1/sessions/me`, and `POST /v1/check` only.

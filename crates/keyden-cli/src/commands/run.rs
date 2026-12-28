@@ -7,12 +7,14 @@
 //! This keeps keys away from the command. It is not a full sandbox. See
 //! `isolate` for what the command is stopped from reading.
 
+mod tools;
+
 use crate::client::{BrokerClient, PROXY_ENV};
 use crate::output::{error, exit, note};
 use axum::{
-    body::{Body, Bytes},
-    extract::State,
-    http::{HeaderMap, Method, StatusCode, Uri},
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Router,
 };
@@ -222,13 +224,9 @@ fn random_nonce() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn proxy_handler(
-    State(state): State<Arc<ProxyState>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn proxy_handler(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let (method, uri, headers) = (parts.method, parts.uri, parts.headers);
     let prefix = format!("/r/{}/", state.nonce);
     let Some(rest) = uri.path().strip_prefix(&prefix) else {
         return (StatusCode::NOT_FOUND, "unknown run proxy path").into_response();
@@ -240,26 +238,25 @@ async fn proxy_handler(
         )
             .into_response();
     }
-    let mut url = format!("{}/{}", state.broker.trim_end_matches('/'), rest);
-    if let Some(q) = uri.query() {
-        url.push('?');
-        url.push_str(q);
-    }
-
-    let Ok(forward_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
-        return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response();
+    let target = match uri.query() {
+        Some(query) => format!("{rest}?{query}"),
+        None => rest.to_string(),
     };
-    let mut req = state.http.request(forward_method, url);
-    for (k, v) in &headers {
-        let name = k.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&name.as_str())
-            || name == "x-keyden-token"
-            || name == "x-admin-token"
-        {
-            continue;
-        }
-        req = req.header(k, v);
-    }
+    forward(&state, &method, &target, &headers, body).await
+}
+
+/// Send a request to the broker as this session.
+async fn forward(
+    state: &ProxyState,
+    method: &Method,
+    target: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    // The broker has the last word on size. This only bounds what is held.
+    let Ok(body) = axum::body::to_bytes(body, keyden_core::git::MAX_REQUEST_BYTES).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "the request is too large").into_response();
+    };
     let Some(token) = state.session_token.expose_str() else {
         return (
             StatusCode::BAD_GATEWAY,
@@ -267,35 +264,45 @@ async fn proxy_handler(
         )
             .into_response();
     };
-    req = req.header("X-Keyden-Token", token);
-    req = req.body(body.to_vec());
-
-    match req.send().await {
-        Ok(up) => {
-            let status =
-                StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut out = Response::builder().status(status);
-            for (k, v) in up.headers() {
-                let name = k.as_str().to_ascii_lowercase();
-                if HOP_BY_HOP.contains(&name.as_str()) {
-                    continue;
-                }
-                out = out.header(k, v);
-            }
-            out.body(Body::from_stream(up.bytes_stream()))
-                .unwrap_or_else(|_| {
-                    (StatusCode::BAD_GATEWAY, "run proxy response failed").into_response()
-                })
+    let url = format!("{}/{target}", state.broker.trim_end_matches('/'));
+    let mut request = state.http.request(method.clone(), url);
+    for (name, value) in headers {
+        let skip = HOP_BY_HOP.contains(&name.as_str())
+            || matches!(name.as_str(), "x-keyden-token" | "x-admin-token");
+        if !skip {
+            request = request.header(name, value);
         }
-        Err(_) => (StatusCode::BAD_GATEWAY, "run proxy could not reach broker").into_response(),
     }
+    relay(
+        request
+            .header("X-Keyden-Token", token)
+            .body(body)
+            .send()
+            .await,
+    )
+}
+
+/// Pass a reply on while it arrives.
+fn relay(reply: reqwest::Result<reqwest::Response>) -> Response {
+    let Ok(reply) = reply else {
+        return (StatusCode::BAD_GATEWAY, "run proxy got no answer").into_response();
+    };
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = reply.status();
+    for (name, value) in reply.headers() {
+        if !HOP_BY_HOP.contains(&name.as_str()) {
+            response.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    *response.body_mut() = Body::from_stream(reply.bytes_stream());
+    response
 }
 
 async fn start_proxy(
     broker: String,
     session_token: SecretValue,
     nonce: String,
-) -> anyhow::Result<(SocketAddr, oneshot::Sender<()>)> {
+) -> anyhow::Result<(SocketAddr, oneshot::Sender<()>, Arc<ProxyState>)> {
     let state = Arc::new(ProxyState {
         broker,
         session_token,
@@ -308,7 +315,9 @@ async fn start_proxy(
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
     });
-    let app = Router::new().fallback(proxy_handler).with_state(state);
+    let app = Router::new()
+        .fallback(proxy_handler)
+        .with_state(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (tx, rx) = oneshot::channel();
@@ -319,7 +328,7 @@ async fn start_proxy(
             })
             .await;
     });
-    Ok((addr, tx))
+    Ok((addr, tx, state))
 }
 
 pub(crate) struct Options {
@@ -414,7 +423,7 @@ async fn supervise(
     // Before the child exists, so no signal can arrive unhandled.
     let mut signals = Signals::new()?;
     let nonce = random_nonce();
-    let (addr, shutdown) =
+    let (addr, shutdown, proxy) =
         start_proxy(client.base().to_string(), session_token, nonce.clone()).await?;
     let local_base = format!("http://{addr}/r/{nonce}");
     let names: Vec<&str> = run_plan.iter().filter_map(|s| s["name"].as_str()).collect();
@@ -430,7 +439,9 @@ async fn supervise(
     let current: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let env = child_env(current.clone(), keep_env, &local_base, run_plan);
+    let mut env = child_env(current.clone(), keep_env, &local_base, run_plan);
+    let tools = tools::Tools::start(run_plan, &local_base, &proxy)?;
+    env.extend(tools.env().iter().cloned());
     if let Some(text) = hidden_note(&hidden_names(&current, &env)) {
         if !crate::output::json_mode() {
             note(text);
@@ -537,6 +548,7 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Uri;
 
     #[test]
     fn child_env_sets_placeholders_and_strips_starter_tokens() {
@@ -666,7 +678,7 @@ mod tests {
             axum::serve(broker_listener, broker).await.unwrap();
         });
 
-        let (addr, shutdown) = start_proxy(
+        let (addr, shutdown, _) = start_proxy(
             format!("http://{broker_addr}"),
             SecretValue::new_str("kd_sess_testtoken"),
             "noncevalue".into(),

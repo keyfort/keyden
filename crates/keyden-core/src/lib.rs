@@ -3,6 +3,7 @@ pub mod audit;
 pub mod audit_log;
 pub mod audit_sink;
 pub mod describe;
+pub mod git;
 pub mod github;
 pub mod graphql;
 pub mod home;

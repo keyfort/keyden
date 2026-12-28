@@ -11,6 +11,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TEXT: usize = 80;
+/// Headers about the form of a message. They say nothing about what it does.
+const FORMAT_HEADERS: &[&str] = &[
+    "content-type",
+    "git-protocol",
+    "time-zone",
+    "x-github-api-version",
+];
 
 /// One request to describe.
 #[derive(Debug, Clone, Copy)]
@@ -43,16 +50,16 @@ pub fn describe(request: Request<'_>) -> Option<String> {
         used: RefCell::default(),
     };
     let path: Vec<&str> = request.path.trim_matches('/').split('/').collect();
-    let what = match request.host {
-        "api.stripe.com" => stripe(request.method, &path, &fields),
-        "api.github.com" => github(request.method, &path, &fields),
-        "slack.com" => slack(&path, &fields),
-        _ => None,
-    }?;
+    let known = if request.method == "GIT" {
+        git(&path, &fields)
+    } else {
+        web(request.method, request.host, &path, &fields)
+    };
+    let what = known?;
     let headers = request
         .headers
         .keys()
-        .filter(|name| *name != "content-type")
+        .filter(|name| !FORMAT_HEADERS.contains(&name.as_str()))
         .map(|name| format!("header {name}"));
     let rest: Vec<String> = fields.unused().chain(headers).collect();
     Some(if rest.is_empty() {
@@ -60,6 +67,43 @@ pub fn describe(request: Request<'_>) -> Option<String> {
     } else {
         format!("{what}. Also sets: {}", rest.join(", "))
     })
+}
+
+fn web(method: &str, host: &str, path: &[&str], fields: &Fields<'_>) -> Option<String> {
+    match host {
+        "api.stripe.com" => stripe(method, path, fields),
+        "api.github.com" => github(method, path, fields),
+        "slack.com" => slack(path, fields),
+        _ => None,
+    }
+}
+
+/// `/push/acme/app/heads/main`, with the commits in the fields.
+fn git(path: &[&str], fields: &Fields<'_>) -> Option<String> {
+    let [verb @ ("push" | "delete"), owner, repo, kind, name @ ..] = path else {
+        return None;
+    };
+    let kind = match *kind {
+        "heads" => "branch",
+        "tags" => "tag",
+        _ => return None,
+    };
+    let what = format!("{kind} {} in {owner}/{repo}", name.join("/"));
+    // The path names it already.
+    fields.take("ref", Value::as_str)?;
+    let commit = |name| {
+        fields.take(name, |v| match v {
+            Value::Null => Some(None),
+            Value::String(id) => Some(Some(id.get(..10)?)),
+            _ => None,
+        })
+    };
+    match (*verb, commit("old")?, commit("new")?) {
+        ("push", Some(old), Some(new)) => Some(format!("Push to {what}, from {old} to {new}")),
+        ("push", None, Some(new)) => Some(format!("Create {what} at {new}")),
+        ("delete", old, None) => Some(format!("Delete {what}, now at {}", old.unwrap_or("?"))),
+        _ => None,
+    }
 }
 
 /// The fields of a body, and which of them the description covers.
@@ -300,6 +344,32 @@ mod tests {
         ] {
             assert_eq!(of(method, url, body).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_push_is_described_by_its_ref_and_commits() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let said = |verb: &str, old: Value, new: Value| {
+            let body = json!({"ref": "refs/heads/fix/x", "old": old, "new": new});
+            of(
+                "GIT",
+                &format!("github.com/{verb}/acme/app/heads/fix/x"),
+                body,
+            )
+        };
+        assert_eq!(
+            said("push", json!(a), json!(b)).unwrap(),
+            "Push to branch fix/x in acme/app, from aaaaaaaaaa to bbbbbbbbbb"
+        );
+        assert_eq!(
+            said("push", Value::Null, json!(b)).unwrap(),
+            "Create branch fix/x in acme/app at bbbbbbbbbb"
+        );
+        assert_eq!(
+            said("delete", json!(a), Value::Null).unwrap(),
+            "Delete branch fix/x in acme/app, now at aaaaaaaaaa"
+        );
+        assert_eq!(said("push", json!(a), Value::Null), None);
     }
 
     #[test]

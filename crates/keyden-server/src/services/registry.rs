@@ -3,7 +3,8 @@
 use crate::egress::EgressPolicy;
 use crate::services::credential::{valid_inject_header_name, valid_inject_header_value};
 use crate::services::gateway::host_without_port;
-use keyden_core::policy::{self};
+use keyden_core::policy;
+use keyden_core::starter_policy::StarterKind;
 use keyden_types::SecretRef;
 use serde::Deserialize;
 use serde_json::json;
@@ -15,8 +16,6 @@ use std::time::Duration;
 /// after `Prefer: wait=0` or a live-wait timeout.
 pub const APPROVAL_ID_HEADER: &str = "x-keyden-approval-id";
 
-/// Caller request body cap.
-pub(crate) const MAX_REQ_BODY: usize = crate::services::forward::MAX_BODY_BYTES;
 /// Default live-approval hold when neither `Prefer: wait=` nor the
 /// service config sets one. A person has to notice, read, and decide, so
 /// this is as long as the cap allows.
@@ -108,6 +107,8 @@ pub enum ServiceProtocol {
     Http,
     /// Model Context Protocol (MCP) over Streamable HTTP (`2025-03-26` .. `2026-07-28`).
     Mcp,
+    /// git's smart HTTP protocol.
+    Git,
 }
 
 impl ServiceProtocol {
@@ -116,6 +117,23 @@ impl ServiceProtocol {
         match self {
             Self::Http => "http",
             Self::Mcp => "mcp",
+            Self::Git => "git",
+        }
+    }
+
+    /// Largest request body.
+    pub(crate) const fn max_request(self) -> usize {
+        match self {
+            Self::Http | Self::Mcp => crate::services::forward::MAX_BODY_BYTES,
+            Self::Git => keyden_core::git::MAX_REQUEST_BYTES,
+        }
+    }
+
+    /// Largest reply that is passed on.
+    pub(crate) const fn max_reply(self) -> usize {
+        match self {
+            Self::Http | Self::Mcp => crate::services::scrub::MAX_STREAM_BODY,
+            Self::Git => crate::services::git::MAX_REPLY_BYTES,
         }
     }
 }
@@ -125,7 +143,7 @@ impl ServiceProtocol {
 pub struct ServiceConfig {
     /// Alias used in `/p/{name}/...` — `[a-zA-Z0-9._-]`.
     pub name: String,
-    /// Transport protocol (`"http"` default, or `"mcp"`).
+    /// Transport protocol (`"http"` default, `"mcp"`, or `"git"`).
     #[serde(default)]
     pub protocol: ServiceProtocol,
     /// Upstream base URL, e.g. `https://api.stripe.com`. An optional
@@ -216,7 +234,10 @@ impl Service {
             &self.host,
             &self.path_prefix,
             &self.secret_ref,
-            crate::app_catalog::starter_for_host(&self.host),
+            match self.protocol {
+                ServiceProtocol::Git => StarterKind::GIT,
+                _ => crate::app_catalog::starter_for_host(&self.host),
+            },
         )
     }
 
@@ -585,6 +606,7 @@ impl ServiceRegistry {
                     "mount": format!("/p/{name}"),
                     "base_path": base_path,
                     "protocol": s.protocol.as_str(),
+                    "host": s.host,
                     "base_url_env": s.base_url_env,
                     "placeholders": s.placeholders,
                 }))

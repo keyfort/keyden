@@ -222,7 +222,8 @@ pub fn random_token(prefix: &str) -> String {
     )
 }
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
+/// Create a directory that only this user can open.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

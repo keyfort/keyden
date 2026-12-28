@@ -11,20 +11,21 @@ use crate::services::credential::{
     render_credential, try_inject_header, RenderedCredential, HOP_BY_HOP,
 };
 use crate::services::forward;
+use crate::services::git::{self, as_basic_login, handle_git};
 use crate::services::mcp::handle_mcp;
 use crate::services::receipts::{
     perform, quota_exceeded, record_refusal, refuse, InFlight, Outcome,
 };
 use crate::services::registry::{
     Service, ServiceCredential, ServiceProtocol, APPROVAL_ID_HEADER, DEFAULT_BOUND_TTL_SECS,
-    MAX_BOUND_TTL_SECS, MAX_REQ_BODY,
+    MAX_BOUND_TTL_SECS,
 };
 use crate::services::scrub;
 use crate::state::AppState;
 use axum::{
     body::{Body, Bytes},
-    extract::State,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
     Extension, Json,
 };
@@ -54,22 +55,20 @@ pub(crate) struct UpstreamExchange {
     pub(crate) headers: HeaderMap,
     pub(crate) raw_resp: reqwest::Response,
     pub(crate) needle_set: Arc<scrub::NeedleSet>,
+    pub(crate) max_reply: usize,
     pub(crate) elapsed_ms: u64,
 }
 
 /// `ANY /r/{host}/{*path}` — address form onto the same `/p` firewall.
 /// Callers keep the vendor host in the URL; Keyden still reverse-proxies.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_address(
-    State(state): State<Arc<AppState>>,
+    state: State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
-    Extension(grant): Extension<Option<GrantScope>>,
-    Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    grant: Extension<Option<GrantScope>>,
+    session: Extension<Option<crate::sessions_api::SessionScope>>,
+    mut request: Request,
 ) -> Result<Response, ApiError> {
+    let uri = request.uri();
     let rest = uri
         .path()
         .strip_prefix("/r/")
@@ -110,20 +109,10 @@ pub async fn handle_address(
         Some(q) => format!("{new_path}?{q}"),
         None => new_path,
     };
-    let new_uri: Uri = rewritten
+    *request.uri_mut() = rewritten
         .parse()
         .map_err(|_| invalid(&ctx.request_id, "invalid address-form path"))?;
-    handle(
-        State(state),
-        Extension(ctx),
-        Extension(grant),
-        Extension(session),
-        method,
-        new_uri,
-        headers,
-        body,
-    )
-    .await
+    handle(state, Extension(ctx), grant, session, request).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +160,12 @@ pub async fn check(
             )
         })?;
     let method = body.method.trim().to_ascii_uppercase();
-    if !forward::ALLOWED_METHODS.contains(&method.as_str()) {
+    // A git service is asked about what git would do: `GIT /push/acme/app/…`.
+    let known = match service.protocol {
+        ServiceProtocol::Git => method == git::METHOD,
+        _ => forward::ALLOWED_METHODS.contains(&method.as_str()),
+    };
+    if !known {
         return Err(invalid(
             &ctx.request_id,
             format!("unsupported method '{method}'"),
@@ -184,7 +178,7 @@ pub async fn check(
     };
     let clean =
         policy::canonicalize_action_path(&raw_path).map_err(|msg| invalid(&ctx.request_id, msg))?;
-    let full_path = if service.path_prefix.is_empty() {
+    let full_path = if service.path_prefix.is_empty() || service.protocol == ServiceProtocol::Git {
         clean
     } else if clean == "/" {
         service.path_prefix.clone()
@@ -237,18 +231,15 @@ pub async fn check(
 
 /// `ANY /p/{*rest}` — resolve service alias and dispatch to the HTTP or MCP
 /// firewall through the shared `ExecutionPermit` kernel.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     State(state): State<Arc<AppState>>,
     Extension(ctx): Extension<RequestContext>,
     Extension(grant): Extension<Option<GrantScope>>,
     Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    // ---- Validate method + body size ----
+    let (parts, body) = request.into_parts();
+    let (method, uri, headers) = (parts.method, parts.uri, parts.headers);
     let method_str = method.as_str().to_ascii_uppercase();
     if !forward::ALLOWED_METHODS.contains(&method_str.as_str()) {
         return Err(api_error(
@@ -256,14 +247,6 @@ pub async fn handle(
             StatusCode::METHOD_NOT_ALLOWED,
             "VALIDATION",
             format!("method '{method_str}' not allowed"),
-        ));
-    }
-    if body.len() > MAX_REQ_BODY {
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "VALIDATION",
-            "request body exceeds 1MB",
         ));
     }
 
@@ -294,6 +277,21 @@ pub async fn handle(
         .unwrap()
         .get(service_name)
         .ok_or_else(|| not_found(&ctx.request_id, format!("unknown service '{service_name}'")))?;
+
+    // How much a request may hold depends on the service, so the body is read
+    // only now.
+    let limit = service.protocol.max_request();
+    let body = axum::body::to_bytes(body, limit).await.map_err(|_| {
+        api_error(
+            &ctx.request_id,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "VALIDATION",
+            format!(
+                "the request could not be read, or is larger than {} MB",
+                limit / (1024 * 1024)
+            ),
+        )
+    })?;
 
     // ---- Canonicalize path (fail closed on traversal/smuggling) ----
     let raw_rel = format!("/{rest}");
@@ -326,6 +324,7 @@ pub async fn handle(
     match service.protocol {
         ServiceProtocol::Http => handle_http(call).await,
         ServiceProtocol::Mcp => Ok(handle_mcp(call).await),
+        ServiceProtocol::Git => handle_git(call).await,
     }
 }
 
@@ -685,6 +684,11 @@ pub(crate) async fn send(
         }
     };
 
+    let is_git = service.protocol == ServiceProtocol::Git;
+    if is_git {
+        as_basic_login(&mut credential_headers).map_err(|e| backend_failed(&ctx.request_id, e))?;
+    }
+
     // ---- Build + send upstream request ----
     let started = Instant::now();
     let mut upstream_resp = dispatch(call, &credential_headers).await?;
@@ -707,6 +711,10 @@ pub(crate) async fn send(
             {
                 Ok(rendered) => {
                     credential_headers = rendered;
+                    if is_git {
+                        as_basic_login(&mut credential_headers)
+                            .map_err(|e| backend_failed(&ctx.request_id, e))?;
+                    }
                     upstream_resp = dispatch(call, &credential_headers).await.map_err(|e| {
                         // The first attempt did reach the API, which refused it.
                         let outcome = match e.outcome {
@@ -759,6 +767,7 @@ pub(crate) async fn send(
         headers: resp_headers,
         raw_resp: upstream_resp,
         needle_set,
+        max_reply: service.protocol.max_reply(),
         elapsed_ms,
     })
 }
@@ -766,7 +775,11 @@ pub(crate) async fn send(
 impl UpstreamExchange {
     /// Pass the API's answer on, with the credential removed.
     pub(crate) fn stream(self, receipt: Option<String>) -> Response {
-        let body = Body::from_stream(scrub::scrub_response_stream(self.raw_resp, self.needle_set));
+        let body = Body::from_stream(scrub::scrub_response_stream(
+            self.raw_resp,
+            self.needle_set,
+            self.max_reply,
+        ));
         respond(self.status, self.headers, receipt, body)
     }
 }

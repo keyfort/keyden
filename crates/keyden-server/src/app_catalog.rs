@@ -2,6 +2,7 @@
 //! Adding a later app is one catalog row; the console icon lives in
 //! `web/src/lib/integrationCatalog.ts`.
 
+use crate::services::ServiceProtocol;
 use keyden_core::starter_policy::StarterKind;
 
 /// How most APIs take a key.
@@ -39,6 +40,9 @@ pub struct CatalogApp {
     pub header: (&'static str, &'static str),
     /// Shape of the starter policy.
     pub starter: StarterKind,
+    /// Use the login of this other app, which has to be added first.
+    pub login_of: Option<&'static str>,
+    pub protocol: ServiceProtocol,
 }
 
 pub const APPS: &[CatalogApp] = &[
@@ -61,7 +65,33 @@ pub const APPS: &[CatalogApp] = &[
             client_secret_env: "GITHUB_OAUTH_CLIENT_SECRET",
         }),
         header: BEARER,
-        starter: StarterKind::Rest,
+        // `gh` reads through GraphQL, which is a POST.
+        starter: StarterKind::Listed {
+            reads: &["GET *", "HEAD *", "POST graphql/query"],
+            writes: &[
+                "PUT *",
+                "PATCH *",
+                "POST graphql/mutation",
+                "POST repos/*",
+                "POST user/*",
+                "POST orgs/*",
+                "POST gists*",
+            ],
+            deletes: &["DELETE *"],
+        },
+        login_of: None,
+        protocol: ServiceProtocol::Http,
+    },
+    CatalogApp {
+        id: "github-git",
+        auth: CatalogAuth::Oauth,
+        upstream: "https://github.com",
+        extra_headers: &[],
+        oauth: None,
+        header: BEARER,
+        starter: StarterKind::GIT,
+        login_of: Some("github"),
+        protocol: ServiceProtocol::Git,
     },
     CatalogApp {
         id: "google",
@@ -87,6 +117,8 @@ pub const APPS: &[CatalogApp] = &[
         }),
         header: BEARER,
         starter: StarterKind::Rest,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "slack",
@@ -108,16 +140,24 @@ pub const APPS: &[CatalogApp] = &[
         }),
         header: BEARER,
         // Slack does not promise that a method which writes refuses GET.
-        starter: StarterKind::Rpc {
+        starter: StarterKind::Listed {
             reads: &[
-                "api.test",
-                "auth.test",
-                "conversations.info",
-                "conversations.list",
-                "conversations.members",
+                "GET api.test",
+                "GET auth.test",
+                "GET conversations.info",
+                "GET conversations.list",
+                "GET conversations.members",
+                "POST api.test",
+                "POST auth.test",
+                "POST conversations.info",
+                "POST conversations.list",
+                "POST conversations.members",
             ],
-            writes: &["chat.*"],
+            writes: &["* chat.*"],
+            deletes: &["* chat.delete"],
         },
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "notion",
@@ -139,6 +179,8 @@ pub const APPS: &[CatalogApp] = &[
         }),
         header: BEARER,
         starter: StarterKind::Rest,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "linear",
@@ -160,6 +202,8 @@ pub const APPS: &[CatalogApp] = &[
         }),
         header: ("Authorization", "{secret}"),
         starter: StarterKind::Graphql,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "stripe",
@@ -169,6 +213,8 @@ pub const APPS: &[CatalogApp] = &[
         oauth: None,
         header: BEARER,
         starter: StarterKind::Rest,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "openai",
@@ -178,6 +224,8 @@ pub const APPS: &[CatalogApp] = &[
         oauth: None,
         header: BEARER,
         starter: StarterKind::Model,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
     CatalogApp {
         id: "anthropic",
@@ -187,6 +235,8 @@ pub const APPS: &[CatalogApp] = &[
         oauth: None,
         header: ("x-api-key", "{secret}"),
         starter: StarterKind::Model,
+        login_of: None,
+        protocol: ServiceProtocol::Http,
     },
 ];
 

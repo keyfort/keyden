@@ -30,6 +30,9 @@ Before 1.0, a minor version can contain breaking changes.
   that arrived after you looked
 
 ### Added
+- `gh` and `git` work unmodified in `keyden run`, without a certificate to
+  install. `keyden service add github-git` uses the login of `github`. Rules can
+  name what git does, such as `GIT github.com/push/acme/app/heads/agent/*`
 - Approvals say what a request does, such as `Charge 42.00 USD`, for common
   Stripe, GitHub, and Slack calls. The words name every field they leave out,
   and the request itself is always shown too
@@ -46,6 +49,9 @@ Before 1.0, a minor version can contain breaking changes.
 - `keyden run` names the credentials it hid from the command
 
 ### Changed
+- The starter policy for GitHub lets agents read through GraphQL, as `gh` does.
+  A setup from 0.1.0 keeps its old policy until you remove the service and add it
+  again
 - Starter policies give an approved request 15 minutes to run, up from 5
 - `keyden audit query` prints a table that says what was called and why it was
   refused. Plain HTTP requests, and the entry written before each call, need

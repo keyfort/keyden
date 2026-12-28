@@ -169,6 +169,9 @@ jobs:
       - name: The README walkthrough, start to finish
         run: ./scripts/demo.sh --auto
 
+      - name: The real git, through Keyden
+        run: ./scripts/test-git.sh
+
       - name: Installer
         run: ./scripts/test-install.sh
 

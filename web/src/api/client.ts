@@ -134,7 +134,7 @@ export interface AgentSessionItem {
 export interface ServiceItem {
   object: "service";
   name: string;
-  protocol: "http" | "mcp";
+  protocol: "http" | "mcp" | "git";
   mount: string;
   upstream: string;
   secret_ref: string;

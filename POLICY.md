@@ -139,7 +139,7 @@ have an identity from their certificate or token instead.
 | `access.operations` | `read`, `list`, or `*`. Calling a service is `read` |
 | `access.delivery` | `proxy` to call a service, `inject` to hand out the secret, or `any` |
 | `access.upstreams` | Hosts that a call may go to, as `host` or `host:port` patterns. Empty means any |
-| `access.actions` | `"METHOD host/path"`, or `"MCP host/tool"`. Empty means any. A rule with actions never matches `/v1/inject` or `/v1/list` |
+| `access.actions` | `"METHOD host/path"`, `"MCP host/tool"`, or `"GIT host/push/owner/repo/heads/branch"`. Empty means any. A rule with actions never matches `/v1/inject` or `/v1/list` |
 | `access.action_quotas` | The most calls per caller for a pattern, such as `"5/hour"`. The most specific pattern counts. Counts survive a restart |
 | `egress.allow` | Next to `rules`. Limits every call to these hosts, whichever rule allowed it. The lists of all files are combined |
 
@@ -168,6 +168,37 @@ Paths are normalized first, and traversal and ambiguous encodings are refused.
 An `allow` rule matches the path exactly. A `deny` or `require_approval` rule
 also matches spellings that many APIs accept: another letter case, a trailing
 slash, and `;parameters`.
+
+## Rules for git
+
+A service with `protocol: git` sees what git does:
+
+| Action | When |
+| --- | --- |
+| `GIT github.com/fetch/acme/app` | Clone, fetch, or list branches |
+| `GIT github.com/push/acme/app/heads/main` | Create or update a branch. Tags are `tags/v1` |
+| `GIT github.com/delete/acme/app/heads/main` | Delete one |
+
+This lets agents push to branches that start with `agent/`:
+
+```yaml
+- name: own-branches
+  effect: allow
+  when: { principal: { type: agent } }
+  access:
+    secrets: ["keychain/github"]
+    operations: ["read"]
+    delivery: ["proxy"]
+    actions: ["GIT github.com/push/acme/app/heads/agent/*"]
+```
+
+A rule that asks for approval wins over one that allows. So narrow the rule
+`github-git-writes` in the starter policy too, for example to
+`GIT github.com/push/acme/app/heads/main`.
+
+An agent pushes one branch or tag at a time. git does not say whether a push
+discards commits, so protect important branches at the host as well. Git LFS is
+not supported.
 
 ## Rules about the body
 

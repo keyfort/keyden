@@ -45,7 +45,7 @@ Keyden apart.
 
 | Issue | Work |
 | --- | --- |
-| [#46](https://github.com/keyfort/keyden/issues/46) | Let `gh`, `curl`, and `git` work unmodified, for services you choose |
+| [#46](https://github.com/keyfort/keyden/issues/46) | `gh` and `git` work unmodified. Left: `curl` and other tools whose address cannot be set |
 | [#69](https://github.com/keyfort/keyden/issues/69) | Limits on totals, such as $10,000 of refunds a day |
 | [#70](https://github.com/keyfort/keyden/issues/70) | Suggest policy from real use, and replay past calls against a change |
 | [#71](https://github.com/keyfort/keyden/issues/71) | Receipts that outsiders can check, and a log that cannot be quietly rewritten |
