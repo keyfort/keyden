@@ -122,7 +122,23 @@ hid. If the agent signs in with a key of its own, let that one through:
 keyden run --keep-env ANTHROPIC_API_KEY -- claude
 ```
 
-**4. Decide what it may change.** Follow your agents live in the terminal, or
+**4. Let it use `gh` and `git`.** Both work as they are, without a certificate
+to install and without your own login:
+
+```bash
+keyden service add github
+```
+
+```bash
+keyden service add github-git
+```
+
+Agents may then clone and read. Each push and each write waits for you, and says
+what it is: `Push to branch main in acme/app, from 1a2b3c4d5e to 6f7a8b9c0d`. A
+rule can let agents push to branches of their own:
+[POLICY.md](POLICY.md#rules-for-git).
+
+**5. Decide what it may change.** Follow your agents live in the terminal, or
 use the console:
 
 ```bash
@@ -145,16 +161,17 @@ them. Know the limits:
 - **It is not a sandbox.** `keyden run` stops the agent from reading
   `~/.keyden`, where the credential that approves requests is, and removes
   variables that look like credentials. On Linux this needs `bwrap`
-  (bubblewrap), and without it the command does not start. The agent can still read and change your other files. To contain
-  one you do not trust, use a container, another user, or a sandbox such as
+  (bubblewrap), and without it the command does not start. The agent can still
+  read and change your other files. To contain one you do not trust, use a
+  container, another user, or a sandbox such as
   [nono](https://github.com/nolabs-ai/nono) as well.
 - **Some tools bring their own sandbox**, and macOS does not allow one inside
   another. If a tool fails for that reason, pass `--no-isolation` and know that
   it can then read `~/.keyden`.
-- **Calls must go through Keyden.** SDKs that read a base URL from the
-  environment, such as OpenAI's and Anthropic's, work as they are. Others, such
-  as Stripe's, need the address from `STRIPE_API_BASE` passed in code. Tools with a fixed address, such as `gh`, do not
-  yet ([#46](https://github.com/keyfort/keyden/issues/46)). They either fail or
+- **Calls must go through Keyden.** `gh` and `git` do, once you add them. SDKs
+  that read a base URL from the environment, such as OpenAI's and Anthropic's,
+  work as they are. Others, such as Stripe's, need the address from
+  `STRIPE_API_BASE` passed in code. Other tools with a fixed address fail, or
   use a login of their own, which Keyden cannot see or control.
 - **A receipt proves the decision, not the reply.** It covers who asked, what
   exactly was sent, who approved it, and the status that came back.

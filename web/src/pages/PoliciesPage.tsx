@@ -362,8 +362,8 @@ function TryRequest({ client, services }: { client: KeydenClient; services: Serv
           operation: "read",
           delivery_mode: "proxy",
           action:
-            target.protocol === "mcp"
-              ? `MCP ${url.hostname}${suffix}`
+            target.protocol !== "http"
+              ? `${target.protocol.toUpperCase()} ${url.hostname}${suffix}`
               : `${method} ${url.hostname}${prefix}${suffix.split("?")[0]}`,
           body: parsed,
         }),
@@ -411,7 +411,7 @@ function TryRequest({ client, services }: { client: KeydenClient; services: Serv
                 ariaLabel="Service"
               />
             </div>
-            {target.protocol !== "mcp" && (
+            {target.protocol === "http" && (
               <div className="field">
                 <label>Method</label>
                 <SelectField
@@ -424,7 +424,7 @@ function TryRequest({ client, services }: { client: KeydenClient; services: Serv
             )}
           </div>
           <div className="field">
-            <label htmlFor="try-path">{target.protocol === "mcp" ? "Tool" : "Path"}</label>
+            <label htmlFor="try-path">{target.protocol === "mcp" ? "Tool" : target.protocol === "git" ? "What git does, such as push/OWNER/REPO/heads/main" : "Path"}</label>
             <input
               id="try-path"
               className="input mono"

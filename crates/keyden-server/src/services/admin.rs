@@ -32,6 +32,7 @@ pub async fn admin_service_catalog(
                 "id": app.id,
                 "upstream": app.upstream,
                 "oauth": app.auth == crate::app_catalog::CatalogAuth::Oauth,
+                "login_of": app.login_of,
             })
         })
         .collect();
@@ -247,6 +248,37 @@ pub(crate) fn catalog_provider_value(
     Ok(serde_yaml::Value::Mapping(map))
 }
 
+/// The entry for an app that uses another one's login: the same credential,
+/// wherever the other keeps it.
+fn borrowed_login_value(
+    app: &crate::app_catalog::CatalogApp,
+    lender: &str,
+    name: &str,
+    services: &[serde_yaml::Value],
+) -> Result<serde_yaml::Value, String> {
+    let upstream = crate::app_catalog::find(lender).map(|l| l.upstream);
+    let from = services
+        .iter()
+        .find(|s| s.get("upstream").and_then(serde_yaml::Value::as_str) == upstream)
+        .ok_or_else(|| {
+            format!(
+                "'{}' uses the login of '{lender}'; add that service first",
+                app.id
+            )
+        })?;
+    let mut map = serde_yaml::Mapping::new();
+    map.insert("name".into(), name.into());
+    map.insert("protocol".into(), app.protocol.as_str().into());
+    map.insert("upstream".into(), app.upstream.into());
+    for field in ["secret_ref", "credential"] {
+        let value = from
+            .get(field)
+            .ok_or_else(|| format!("the service for '{lender}' has no {field}"))?;
+        map.insert(field.into(), value.clone());
+    }
+    Ok(serde_yaml::Value::Mapping(map))
+}
+
 pub(crate) fn catalog_service_value(
     app: &crate::app_catalog::CatalogApp,
     name: &str,
@@ -378,7 +410,17 @@ pub(crate) fn apply_create_to_yaml(
     let secret_ref = secret_ref.as_str();
     SecretRef::parse(secret_ref).map_err(|e| format!("invalid secret_ref: {e}"))?;
 
-    if let Some(app) = catalog {
+    if let Some((app, lender)) = catalog.and_then(|app| Some((app, app.login_of?))) {
+        if req.secret_value.is_some() || req.secret_ref.is_some() {
+            return Err(format!(
+                "'{}' uses the login of '{lender}' and takes no key",
+                app.id
+            ));
+        }
+        let services = yaml_seq_mut(map, "services")?;
+        let value = borrowed_login_value(app, lender, &name, services)?;
+        services.push(value);
+    } else if let Some(app) = catalog {
         if app.auth == crate::app_catalog::CatalogAuth::Oauth && !req.use_key {
             let providers = yaml_seq_mut(map, "oauth_providers")?;
             if !yaml_has_named(providers, app.id) {

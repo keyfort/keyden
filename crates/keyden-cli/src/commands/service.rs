@@ -91,6 +91,11 @@ async fn add(url: Option<&str>, args: ServiceAddArgs) -> anyhow::Result<()> {
     } else {
         None
     };
+    // Uses the key or sign-in of a service that is already there.
+    let shares_login = app.is_some_and(|a| a["login_of"].is_string());
+    if shares_login && (args.oauth || args.key_stdin || args.secret_ref.is_some()) {
+        anyhow::bail!("{name} uses the login of another service and takes no key of its own");
+    }
     if args.oauth && app.is_some_and(|a| a["oauth"] != true) {
         anyhow::bail!("{name} does not support OAuth; leave out --oauth to use a key");
     }
@@ -134,7 +139,7 @@ async fn add(url: Option<&str>, args: ServiceAddArgs) -> anyhow::Result<()> {
         println!("Nothing changed.");
         return Ok(());
     }
-    if !args.oauth && (args.secret_ref.is_none() || args.key_stdin) {
+    if !args.oauth && !shares_login && (args.secret_ref.is_none() || args.key_stdin) {
         let key = read_key(&name, args.key_stdin)?;
         body["secret_value"] = json!(key.expose_str().unwrap_or_default());
     }
@@ -173,7 +178,9 @@ async fn add(url: Option<&str>, args: ServiceAddArgs) -> anyhow::Result<()> {
         ),
     }
     let env = added["service"]["base_url_env"][0].as_str();
-    if let Some(var) = env {
+    if added["service"]["protocol"] == "git" {
+        println!("  agents  use `git` as usual");
+    } else if let Some(var) = env {
         println!("  agents  reach it at ${var}");
     }
     if args.oauth {
@@ -182,13 +189,17 @@ async fn add(url: Option<&str>, args: ServiceAddArgs) -> anyhow::Result<()> {
             "sign in to the provider",
         )]);
     } else {
-        next_steps(&[
-            (
-                &format!("keyden check {name} GET /"),
-                "see what policy says about a call",
-            ),
-            ("keyden run -- claude", "start an agent"),
-        ]);
+        let check = if added["service"]["protocol"] == "git" {
+            format!("keyden check {name} GIT /push/OWNER/REPO/heads/main")
+        } else {
+            format!("keyden check {name} GET /")
+        };
+        let mut steps = vec![(check.as_str(), "see what policy says about a call")];
+        if added["service"]["upstream"] == "https://api.github.com" {
+            steps.push(("keyden service add github-git", "let agents clone and push"));
+        }
+        steps.push(("keyden run -- claude", "start an agent"));
+        next_steps(&steps);
     }
     Ok(())
 }

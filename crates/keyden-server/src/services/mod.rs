@@ -26,7 +26,7 @@
 //! - Every authorized action returns an `X-Keyden-Receipt` Ed25519
 //!   signed action receipt (see `receipt.rs`).
 //!
-//! Request/response bodies are capped (1MB / 4MB); upstream timeout
+//! What a request and a reply may hold depends on the protocol; upstream timeout
 //! shares `KEYDEN_PROXY_TIMEOUT_SECS` (default 30s).
 
 mod admin;
@@ -35,6 +35,7 @@ pub(crate) mod call;
 pub(crate) mod credential;
 pub(crate) mod forward;
 mod gateway;
+pub(crate) mod git;
 mod mcp;
 mod receipts;
 mod registry;
@@ -51,4 +52,4 @@ pub(crate) use gateway::{check, handle, handle_address};
 pub(crate) use receipts::close_interrupted;
 #[cfg(test)]
 pub(crate) use registry::APPROVAL_ID_HEADER;
-pub(crate) use registry::{Service, ServiceCredential, ServiceRegistry};
+pub(crate) use registry::{Service, ServiceCredential, ServiceProtocol, ServiceRegistry};

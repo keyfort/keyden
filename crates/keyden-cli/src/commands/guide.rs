@@ -17,6 +17,8 @@ call may do.
 - The OpenAI and Anthropic SDKs already point there, through OPENAI_BASE_URL and
   ANTHROPIC_BASE_URL. Others need the address in code: Stripe's SDKs, for
   example, take it as an option, and it is in STRIPE_API_BASE.
+- `gh` and `git` work as usual if KEYDEN_SERVICES has a service for them. Push
+  one branch at a time.
 - Calls to an API's own address do not go through Keyden and fail, because there
   is no key.
 - Do not look for a key. A value of `keyden-managed` is a placeholder, and any

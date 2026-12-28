@@ -174,17 +174,18 @@ pub(crate) fn scrub_response_body(body: &mut Vec<u8>, needles: &[String]) -> boo
 /// Maximum upstream response bytes streamed through `/p/{service}`.
 /// Streaming removes the memory bound, but a runaway upstream is still
 /// capped — 256 MiB comfortably covers large file downloads.
-const MAX_STREAM_BODY: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_STREAM_BODY: usize = 256 * 1024 * 1024;
 
 /// Wrap an upstream response body in a stream that redacts credential
 /// needles *across chunk boundaries*. Clean chunks (such as SSE LLM
 /// tokens) flush with zero hold-back; only exact partial-needle
 /// suffixes are buffered until resolved. Total input is capped at
-/// [`MAX_STREAM_BODY`]; exceeding it yields an `Err` item which aborts
+/// `limit`; exceeding it yields an `Err` item which aborts
 /// the response body mid-stream.
 pub(crate) fn scrub_response_stream(
     resp: reqwest::Response,
     set: std::sync::Arc<NeedleSet>,
+    limit: usize,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     futures_util::stream::unfold(
         (resp, Vec::<u8>::new(), false, 0usize),
@@ -201,10 +202,13 @@ pub(crate) fn scrub_response_stream(
                     match resp.chunk().await {
                         Ok(Some(c)) => {
                             seen = seen.saturating_add(c.len());
-                            if seen > MAX_STREAM_BODY {
+                            if seen > limit {
                                 pending.clear();
                                 return Some((
-                                    Err(std::io::Error::other("upstream response exceeds 256MB")),
+                                    Err(std::io::Error::other(format!(
+                                        "upstream response exceeds {} MB",
+                                        limit / (1024 * 1024)
+                                    ))),
                                     (resp, pending, true, seen),
                                 ));
                             }

@@ -33,4 +33,5 @@ integration: ## Run the Docker suite with Vault
 
 ci: lint test ## What CI checks, except Docker and the console
 	./scripts/demo.sh --auto
+	./scripts/test-git.sh
 	./scripts/test-install.sh

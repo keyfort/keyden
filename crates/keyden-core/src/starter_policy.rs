@@ -16,14 +16,24 @@ pub enum StarterKind {
     /// GraphQL APIs: queries and mutations share one `POST` path, which
     /// the broker splits into `/graphql/query` and `/graphql/mutation`.
     Graphql,
-    /// RPC APIs: the path names the operation, and the method says nothing
-    /// about whether it writes. Both lists hold path patterns.
-    Rpc {
+    /// APIs whose method does not say whether a request writes. Each entry is
+    /// a method and a path pattern. What is in no list is refused.
+    Listed {
         reads: &'static [&'static str],
         writes: &'static [&'static str],
+        deletes: &'static [&'static str],
     },
     /// Model APIs: every call is a `POST`, so approval would block all use.
     Model,
+}
+
+impl StarterKind {
+    /// A git host: reading is free, and each push waits for a person.
+    pub const GIT: Self = Self::Listed {
+        reads: &["GIT fetch/*"],
+        writes: &["GIT push/*"],
+        deletes: &["GIT delete/*"],
+    };
 }
 
 /// File name of the generated policy for a service.
@@ -58,30 +68,30 @@ pub fn render(
     let on = |methods: &[&str]| -> Vec<String> {
         methods.iter().map(|m| format!("{m} {base}/*")).collect()
     };
-    let paths = |methods: &[&str], paths: &[&str]| -> Vec<String> {
-        paths
+    let listed = |entries: &[&str]| -> Vec<String> {
+        entries
             .iter()
-            .flat_map(|p| methods.iter().map(move |m| (m, p)))
-            .map(|(m, p)| format!("{m} {base}/{p}"))
+            .filter_map(|entry| entry.split_once(' '))
+            .map(|(method, path)| format!("{method} {base}/{path}"))
             .collect()
     };
-    let deny = rule("deletes", "deny", &on(&["DELETE"]), "");
+    let deletes = match kind {
+        StarterKind::Listed { deletes, .. } => listed(deletes),
+        _ => on(&["DELETE"]),
+    };
+    let deny = rule("deletes", "deny", &deletes, "");
     let (summary, rules) = match kind {
-        StarterKind::Rest | StarterKind::Graphql | StarterKind::Rpc { .. } => {
+        StarterKind::Rest | StarterKind::Graphql | StarterKind::Listed { .. } => {
             let (reads, writes) = match kind {
                 StarterKind::Graphql => (
                     vec![format!("POST {base}/graphql/query")],
                     vec![format!("POST {base}/graphql/mutation")],
                 ),
-                StarterKind::Rpc { reads, writes } => (
-                    paths(&["GET", "POST"], reads),
-                    // Whatever the method, or a write could pass as a read.
-                    paths(&["*"], writes),
-                ),
+                StarterKind::Listed { reads, writes, .. } => (listed(reads), listed(writes)),
                 _ => (on(&["GET", "HEAD"]), on(&["POST", "PUT", "PATCH"])),
             };
-            let summary = if matches!(kind, StarterKind::Rpc { .. }) {
-                "Agents may call the methods listed as reads. Each write listed waits\n# for you to approve that exact request. Everything else is refused."
+            let summary = if matches!(kind, StarterKind::Listed { .. }) {
+                "Agents may do what is listed as reads. Each write listed waits for you to\n# approve that exact request. Everything else is refused."
             } else {
                 "Agents may read. Each write waits for you to approve that exact\n# request. Deletes are refused."
             };
@@ -165,15 +175,17 @@ mod tests {
     }
 
     #[test]
-    fn rpc_writes_wait_whatever_the_method_and_the_rest_is_refused() {
-        let kind = StarterKind::Rpc {
-            reads: &["conversations.list"],
-            writes: &["chat.*"],
+    fn listed_writes_wait_whatever_the_method_and_the_rest_is_refused() {
+        let kind = StarterKind::Listed {
+            reads: &["GET conversations.list", "POST conversations.list"],
+            writes: &["* chat.*"],
+            deletes: &["* chat.delete"],
         };
         for method in ["GET", "POST"] {
             for (path, expected) in [
                 ("conversations.list", DecisionKind::Allow),
                 ("chat.postMessage", DecisionKind::RequireApproval),
+                ("chat.delete", DecisionKind::Deny),
                 ("admin.users.remove", DecisionKind::Deny),
             ] {
                 let action = format!("{method} api.stripe.com/{path}");
@@ -183,6 +195,23 @@ mod tests {
                     "{action}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_turn_a_push_into_a_fetch() {
+        for (action, expected) in [
+            ("fetch/acme/app", DecisionKind::Allow),
+            ("push/acme/app/heads/main", DecisionKind::RequireApproval),
+            ("push/x/fetch/heads/fetch", DecisionKind::RequireApproval),
+            ("delete/acme/app/heads/main", DecisionKind::Deny),
+        ] {
+            let action = format!("GIT api.stripe.com/{action}");
+            assert_eq!(
+                decide(StarterKind::GIT, PrincipalType::Agent, &action),
+                expected,
+                "{action}"
+            );
         }
     }
 

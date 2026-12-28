@@ -84,18 +84,8 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
             "/v1/sessions/{id}/services/{service}",
             axum::routing::delete(sessions_api::remove_own_service),
         )
-        .route(
-            "/p/{*rest}",
-            axum::routing::any(services::handle).layer(axum::extract::DefaultBodyLimit::max(
-                services::forward::MAX_BODY_BYTES,
-            )),
-        )
-        .route(
-            "/r/{*rest}",
-            axum::routing::any(services::handle_address).layer(
-                axum::extract::DefaultBodyLimit::max(services::forward::MAX_BODY_BYTES),
-            ),
-        )
+        .route("/p/{*rest}", axum::routing::any(services::handle))
+        .route("/r/{*rest}", axum::routing::any(services::handle_address))
         .route(
             "/v1/approvals",
             get(approvals_api::list_my_approvals).post(approvals_api::request_approval),

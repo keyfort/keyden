@@ -40,7 +40,7 @@ interface OverviewPageProps {
   onNavigateIntegrations: (tab?: "apps" | "webhooks" | "connectors", add?: boolean) => void;
 }
 
-type ProtocolFilter = "all" | "http" | "mcp";
+type ProtocolFilter = "all" | "http" | "mcp" | "git";
 
 function formatPct(part: number, total: number): string {
   if (total <= 0) return "0%";
@@ -107,7 +107,8 @@ export function OverviewPage({
     pendingApprovals > 0 || schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
   const hasSevereAlert = schemaDrift > 0 || disabledPrincipals > 0 || unhealthyConnectors > 0;
   const mcpServiceCount = services.filter((s) => s.protocol === "mcp").length;
-  const httpServiceCount = services.length - mcpServiceCount;
+  const httpServiceCount = services.filter((s) => s.protocol === "http").length;
+  const gitServiceCount = services.filter((s) => s.protocol === "git").length;
   const pinnedMcpCount = services.filter(
     (s) => s.protocol === "mcp" && (s.mcp_pin_schemas === "strict" || s.mcp_pin_schemas === "tofu"),
   ).length;
@@ -503,6 +504,11 @@ export function OverviewPage({
                 <TabsTrigger variant="segmented" value="mcp">
                   MCP ({mcpServiceCount})
                 </TabsTrigger>
+                {gitServiceCount > 0 && (
+                  <TabsTrigger variant="segmented" value="git">
+                    Git ({gitServiceCount})
+                  </TabsTrigger>
+                )}
               </TabsList>
             </Tabs>
           )}

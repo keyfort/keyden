@@ -59,6 +59,7 @@ credentials in `~/.keyden` (mode 0600).
 |---|---|---|
 | Agent calls the broker directly instead of through its session | Every call needs a credential, on loopback too. `keyden run` gives the agent neither the operator nor the agent credential | Implemented |
 | Agent approves its own request | Agents run as `agent:local#NAME` and decisions need `operator:local`. The CLI refuses operator commands inside a session | Implemented, except as below |
+| A push carries more than someone approved | One ref per push. The approval covers the ref, the old commit, and the new one, and the commit id fixes the content. Commands that cannot be read completely are refused | Implemented |
 | One agent claims to be another | The name comes from the local credential that started the session, which the agent does not hold. Remote callers cannot send one | Implemented |
 | Approver cannot judge a request | The query, headers, and body are shown while the request is pending, then deleted. Control and invisible characters are made visible | Implemented |
 | Console sign-in link leaks | The code is in the URL fragment, works once, and lasts 60 seconds. It reaches the browser through a private file, not a command line. Console tokens live in memory for up to 12 hours | Implemented |
