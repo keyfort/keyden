@@ -45,6 +45,8 @@ pub(crate) struct Config {
     pub(crate) webhooks_file: PathBuf,
     pub(crate) disabled_file: PathBuf,
     pub(crate) revocations_file: PathBuf,
+    pub(crate) quotas_file: PathBuf,
+    pub(crate) mcp_pins_file: PathBuf,
     /// Optional YAML registry of service aliases for `/p/{service}/*`
     /// (`KEYDEN_SERVICES_FILE`).
     pub(crate) services_file: Option<PathBuf>,
@@ -142,6 +144,8 @@ impl Config {
             webhooks_file: state_file("KEYDEN_WEBHOOKS_FILE", "webhooks.json"),
             disabled_file: state_file("KEYDEN_DISABLED_FILE", "disabled.json"),
             revocations_file: state_file("KEYDEN_REVOCATIONS_FILE", "revocations.json"),
+            quotas_file: state_file("KEYDEN_QUOTAS_FILE", "quotas.json"),
+            mcp_pins_file: state_file("KEYDEN_MCP_PINS_FILE", "mcp-pins.json"),
             services_file: path("KEYDEN_SERVICES_FILE")
                 .or_else(|| home.as_ref().map(KeydenHome::services)),
             proxy_timeout: Duration::from_secs(proxy_timeout_secs),
@@ -273,6 +277,8 @@ impl Config {
             webhooks_file: dir.join("webhooks.json"),
             disabled_file: dir.join("disabled.json"),
             revocations_file: dir.join("revocations.json"),
+            quotas_file: dir.join("quotas.json"),
+            mcp_pins_file: dir.join("mcp-pins.json"),
             services_file: None,
             proxy_timeout: Duration::from_secs(egress::DEFAULT_PROXY_TIMEOUT_SECS),
             allow_private_egress: true,

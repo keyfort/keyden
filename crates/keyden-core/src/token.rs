@@ -186,19 +186,10 @@ impl TokenIssuer {
     }
 
     fn from_pkcs8_pem(pem: &str, ephemeral: bool) -> Result<Self, TokenError> {
-        let key = rustls_pemfile::private_key(&mut pem.as_bytes())
-            .map_err(|e| TokenError::Key(format!("parse pem: {e}")))?
-            .ok_or_else(|| TokenError::Key("no private key in PEM".into()))?;
-        let der = match &key {
-            rustls_pki_types::PrivateKeyDer::Pkcs8(d) => d.secret_pkcs8_der().to_vec(),
-            rustls_pki_types::PrivateKeyDer::Sec1(d) => d.secret_sec1_der().to_vec(),
-            _ => {
-                return Err(TokenError::Key(
-                    "unsupported key type (need PKCS8/SEC1)".into(),
-                ))
-            }
-        };
-        Self::from_pkcs8_der(&der, ephemeral)
+        use rustls_pki_types::pem::PemObject;
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
+            .map_err(|e| TokenError::Key(format!("not a PKCS#8 private key: {e}")))?;
+        Self::from_pkcs8_der(key.secret_pkcs8_der(), ephemeral)
     }
 
     fn from_pkcs8_der(der: &[u8], ephemeral: bool) -> Result<Self, TokenError> {

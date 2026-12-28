@@ -1,8 +1,10 @@
 //! The `/p/{service}` data path: authorize, inject, dispatch, stream.
 
-use crate::access::audit_decision;
 use crate::access::decision_with_grant;
-use crate::error::{api_error, backend_failed, conflict, forbidden, invalid, not_found, ApiError};
+use crate::authn::CallerAuth;
+use crate::error::{
+    api_error, backend_failed, conflict, forbidden, internal, invalid, not_found, ApiError,
+};
 use crate::services::approval::{consume_bound_approval, request_approval};
 use crate::services::call::{Action, Approved, Call, Permit};
 use crate::services::credential::{
@@ -10,7 +12,9 @@ use crate::services::credential::{
 };
 use crate::services::forward;
 use crate::services::mcp::handle_mcp;
-use crate::services::receipts::{perform, quota_exceeded, refuse, InFlight, Outcome};
+use crate::services::receipts::{
+    perform, quota_exceeded, record_refusal, refuse, InFlight, Outcome,
+};
 use crate::services::registry::{
     Service, ServiceCredential, ServiceProtocol, APPROVAL_ID_HEADER, DEFAULT_BOUND_TTL_SECS,
     MAX_BOUND_TTL_SECS, MAX_REQ_BODY,
@@ -26,6 +30,7 @@ use axum::{
 };
 use keyden_connectors::ConnectorError;
 use keyden_core::payload::Payload;
+use keyden_core::session::AgentName;
 use keyden_core::{
     policy::{self, Delivery, EvalContext},
     token::GrantScope,
@@ -128,16 +133,24 @@ pub struct CheckRequest {
     pub path: String,
     #[serde(default)]
     pub body: Option<serde_json::Value>,
+    /// Answer for this agent. A session answers for its own.
+    #[serde(default)]
+    pub agent: Option<AgentName>,
 }
 
 /// `POST /v1/check` — dry-run policy for one `/p` call. Does not fetch
 /// or inject a secret.
 pub async fn check(
     State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
+    Extension(mut ctx): Extension<RequestContext>,
+    Extension(caller): Extension<CallerAuth>,
     Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
     Json(body): Json<CheckRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::sessions_api::allow_agent_name(&ctx.request_id, caller, body.agent.as_ref())?;
+    if let Some(agent) = &body.agent {
+        ctx.principal = agent.started_by(&ctx.principal);
+    }
     if let Some(scope) = session.as_ref() {
         if !scope.allows(&body.service) {
             return Err(forbidden(
@@ -183,7 +196,7 @@ pub async fn check(
         .as_ref()
         .map(|v| Bytes::from(v.to_string()))
         .unwrap_or_default();
-    let action = policy::Action {
+    let target = policy::Action {
         method: method.clone(),
         host: service.host.clone(),
         path: graphql_policy_path(&full_path, &body_bytes),
@@ -192,28 +205,25 @@ pub async fn check(
         Some(fields) => Payload::Fields(fields),
         None => Payload::Empty,
     };
-    let eval = EvalContext::at(ctx.timestamp, ctx.source_ip)
-        .with_action(action.clone())
-        .with_payload(payload);
-    let decision = {
-        let policies = state.policies.read().unwrap();
-        policy::evaluate(
-            &policies,
-            &ctx.principal,
-            &service.secret_ref,
-            Operation::Read,
-            Some(Delivery::Proxy),
-            &eval,
-        )
+    let headers = HeaderMap::new();
+    let call = Call {
+        state: &state,
+        ctx: &ctx,
+        grant: None,
+        service_name: &body.service,
+        service: &service,
+        method: &method,
+        path: &full_path,
+        query: None,
+        headers: &headers,
+        body: &body_bytes,
     };
-    let decision_str = match decision.kind {
-        policy::DecisionKind::Allow => "allow",
-        policy::DecisionKind::Deny => "deny",
-        policy::DecisionKind::RequireApproval => "require_approval",
-    };
+    let action = Action::new(call, target, (&method, &full_path), payload, None);
+    let decision = preview(call, &action).await;
+    let action = &action.target;
     Ok(Json(json!({
         "object": "check",
-        "decision": decision_str,
+        "decision": crate::access::decision_label(&decision.kind),
         "reason": decision.reason,
         "matched_rule": decision.matched_rule,
         "service": body.service,
@@ -385,6 +395,50 @@ impl ApprovalRuleMeta {
     }
 }
 
+/// What `authorize` would decide, without recording, spending, or asking
+/// anything.
+async fn preview(call: Call<'_>, action: &Action) -> policy::Decision {
+    let (state, service) = (call.state, call.service);
+    if let Some((_, reason)) =
+        crate::access::inactive(state, call.ctx, Some(&service.secret_ref)).await
+    {
+        return policy::Decision::deny(reason);
+    }
+    let Judgement {
+        decision, blocked, ..
+    } = judge(call, action);
+    if decision.kind == policy::DecisionKind::Deny {
+        return decision;
+    }
+    if let Some((why, _)) = blocked {
+        return blocked_decision(service, why, decision);
+    }
+    if let Some(quota) = &decision.action_quota {
+        let key = crate::limits::action_quota_key(&call.ctx.principal.id, &decision, quota);
+        if state.quotas.lock().await.check(&key, quota.max).is_err() {
+            let reason = format!(
+                "over the limit for '{}': {} per {}s",
+                quota.pattern, quota.max, quota.window_secs
+            );
+            return policy::Decision {
+                kind: policy::DecisionKind::Deny,
+                reason,
+                ..decision
+            };
+        }
+    }
+    decision
+}
+
+/// The refusal for a call whose host is not allowed.
+fn blocked_decision(service: &Service, why: &str, decision: policy::Decision) -> policy::Decision {
+    policy::Decision {
+        kind: policy::DecisionKind::Deny,
+        reason: format!("upstream '{}:{}' {why}", service.host, service.port),
+        ..decision
+    }
+}
+
 /// Decide one call: kill switch, policy, allowed upstreams, quotas, and
 /// any approval of this exact request.
 pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit, ApiError> {
@@ -399,17 +453,18 @@ pub(crate) async fn authorize(call: Call<'_>, action: &Action) -> Result<Permit,
         blocked,
         approval: rule,
     } = judge(call, action);
-    let label = crate::access::decision_label(&decision.kind);
-    state.metrics.secret_request("proxy", label);
+    // A call that may not reach its host counts as refused, whatever the
+    // rules say about it.
+    let counted = match blocked {
+        Some(_) => "deny",
+        None => crate::access::decision_label(&decision.kind),
+    };
+    state.metrics.secret_request("proxy", counted);
     if decision.kind == policy::DecisionKind::Deny {
         return Err(refuse(call, action, &decision, "deny").await);
     }
     if let Some((why, label)) = blocked {
-        let decision = policy::Decision {
-            kind: policy::DecisionKind::Deny,
-            reason: format!("upstream '{}:{}' {why}", service.host, service.port),
-            ..decision
-        };
+        let decision = blocked_decision(service, why, decision);
         return Err(refuse(call, action, &decision, label).await);
     }
 
@@ -437,15 +492,7 @@ async fn approved(
     decision: &policy::Decision,
 ) -> Result<Approved, ApiError> {
     let Some(rule) = rule.filter(|r| r.exact_binding) else {
-        let secret_ref = &call.service.secret_ref;
-        audit_decision(
-            call.state,
-            call.ctx,
-            "secret.proxy.denied",
-            secret_ref,
-            decision,
-        )
-        .await;
+        record_refusal(call, action, decision).await;
         return Err(api_error(
             &call.ctx.request_id,
             StatusCode::FORBIDDEN,
@@ -480,12 +527,17 @@ async fn check_quota(
     };
     let key = crate::limits::action_quota_key(&call.ctx.principal.id, decision, quota);
     let result = {
-        let mut rate = call.state.rate.lock().await;
+        let mut quotas = call.state.quotas.lock().await;
         if spend {
             let window = Duration::from_secs(quota.window_secs);
-            rate.hit(&key, quota.max, window).map(|_| ())
+            quotas.hit(&key, quota.max, window).map_err(|e| {
+                internal(
+                    &call.ctx.request_id,
+                    format!("cannot record a quota, so the call was not sent: {e}"),
+                )
+            })?
         } else {
-            rate.check(&key, quota.max).map(|_| ())
+            quotas.check(&key, quota.max)
         }
     };
     match result {
@@ -685,7 +737,8 @@ pub(crate) async fn send(
     for (k, v) in upstream_resp.headers() {
         let name = k.as_str().to_ascii_lowercase();
         if HOP_BY_HOP.contains(&name.as_str())
-            || name == crate::receipt::RECEIPT_HEADER
+            // Only Keyden speaks for Keyden.
+            || name.starts_with("x-keyden-")
             || name == "content-length"
         {
             continue;
@@ -732,6 +785,14 @@ pub(crate) fn respond(
         response
             .headers_mut()
             .insert(crate::receipt::RECEIPT_HEADER, value);
+    }
+    response
+}
+
+/// Name the approval that let a call through.
+pub(crate) fn with_approval(mut response: Response, approval: Option<HeaderValue>) -> Response {
+    if let Some(id) = approval {
+        response.headers_mut().insert(APPROVAL_ID_HEADER, id);
     }
     response
 }
@@ -792,9 +853,10 @@ async fn handle_http(call: Call<'_>) -> Result<Response, ApiError> {
     let action = Action::new(call, target, (call.method, call.path), payload, None);
 
     let permit = authorize(call, &action).await?;
+    let approval = permit.approval_header();
     let (exchange, record) = perform(call, &action, permit).await?;
     let receipt = record.answered(call, &action, &exchange, &[]).await;
-    Ok(exchange.stream(receipt))
+    Ok(with_approval(exchange.stream(receipt), approval))
 }
 
 /// Read an upstream response body up to `max_bytes` (used only for MCP

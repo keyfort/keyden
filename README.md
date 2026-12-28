@@ -32,15 +32,17 @@ you can check later.
 $ keyden run -- claude
 
 $ keyden approvals
-POST api.stripe.com/v1/refunds  pending
-  id 6f1a53fa  from agent:local  at 2026-12-27T06:17:22Z
+Refund 4200 (in the smallest currency unit) of ch_3Nx  pending
+  POST api.stripe.com/v1/refunds
+  id 6f1a53fa  from agent:local#claude  at 2026-12-27T06:17:22Z
     {
       "amount": 4200,
       "charge": "ch_3Nx"
     }
 
 $ keyden approve
-✓ Approved. This exact request runs once
+✓ Approved POST api.stripe.com/v1/refunds (6f1a53fa)
+  This exact request runs once
 ```
 
 ## See it work
@@ -54,12 +56,6 @@ git clone https://github.com/keyfort/keyden && cd keyden
 ```
 
 ## Install
-
-```bash
-brew install keyfort/tap/keyden
-```
-
-or
 
 ```bash
 curl -fsSL https://keyden.io/install.sh | sh
@@ -119,6 +115,13 @@ The command gets a base URL for each service, such as `STRIPE_API_BASE`, and
 placeholder keys. The session ends when the command exits. `keyden guide` prints
 instructions you can give the agent.
 
+`keyden run` hides API keys in your shell from the command and names the ones it
+hid. If the agent signs in with a key of its own, let that one through:
+
+```bash
+keyden run --keep-env ANTHROPIC_API_KEY -- claude
+```
+
 **4. Decide what it may change.** Follow your agents live in the terminal, or
 use the console:
 
@@ -142,14 +145,15 @@ them. Know the limits:
 - **It is not a sandbox.** `keyden run` stops the agent from reading
   `~/.keyden`, where the credential that approves requests is, and removes
   variables that look like credentials. On Linux this needs `bwrap`
-  (bubblewrap). The agent can still read and change your other files. To contain
+  (bubblewrap), and without it the command does not start. The agent can still read and change your other files. To contain
   one you do not trust, use a container, another user, or a sandbox such as
   [nono](https://github.com/nolabs-ai/nono) as well.
 - **Some tools bring their own sandbox**, and macOS does not allow one inside
   another. If a tool fails for that reason, pass `--no-isolation` and know that
   it can then read `~/.keyden`.
 - **Calls must go through Keyden.** SDKs that read a base URL from the
-  environment work as they are. Tools with a fixed address, such as `gh`, do not
+  environment, such as OpenAI's and Anthropic's, work as they are. Others, such
+  as Stripe's, need the address from `STRIPE_API_BASE` passed in code. Tools with a fixed address, such as `gh`, do not
   yet ([#46](https://github.com/keyfort/keyden/issues/46)). They either fail or
   use a login of their own, which Keyden cannot see or control.
 - **A receipt proves the decision, not the reply.** It covers who asked, what
@@ -180,8 +184,9 @@ The [threat model](docs/THREAT-MODEL.md) has the detail.
 - **Receipts** are Ed25519 signatures linked to a hash-chained audit log.
   `keyden receipt verify` checks both. A call is in the log before it is sent, so
   one that got no answer is there too: `keyden audit query --outcome unknown`.
-- **MCP** servers work the same way, with rules per tool and argument, and an
-  alert when a tool's definition changes.
+- **MCP** servers work the same way, with rules per tool and argument. A tool
+  whose definition changes is blocked and raises an alert, until you accept it
+  with `keyden service reload`.
 - **Keys** stay where you keep them: the OS keychain, AWS Secrets Manager, or
   HashiCorp Vault. OAuth tokens refresh on their own.
 

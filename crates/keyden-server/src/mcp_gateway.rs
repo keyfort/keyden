@@ -19,12 +19,14 @@ use axum::{
 };
 use keyden_core::{
     audit::AuditEvent,
+    json_file,
     mcp::{self, ListKind, McpError, McpErrorCode, McpRequestHeaders, PinMode, SchemaPinStore},
     policy::{self, EvalContext},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -48,9 +50,9 @@ const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServiceConfig {
-    /// Tool schema pinning mode: `"off"` (default, audit digests only),
-    /// `"tofu"` (pin first-seen digest per tool), or `"strict"` (require
-    /// explicit SHA-256 pins in `pinned_tools`).
+    /// Tool schema pinning mode: `"tofu"` (default, pin the first-seen
+    /// digest per tool), `"strict"` (require explicit SHA-256 pins in
+    /// `pinned_tools`), or `"off"`.
     #[serde(default)]
     pub pin_schemas: PinMode,
     /// Optional explicit canonical SHA-256 digests (`"sha256:<64 hex>"`)
@@ -84,16 +86,48 @@ impl McpServiceConfig {
 }
 
 /// Server-wide runtime state for MCP services (stored on `AppState`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct McpRuntimeState {
-    pub pins: Mutex<SchemaPinStore>,
+    path: PathBuf,
+    pins: Mutex<SchemaPinStore>,
     pub sessions: Mutex<SessionRegistry>,
 }
 
 impl McpRuntimeState {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn load(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        Ok(Self {
+            pins: Mutex::new(json_file::load(&path)?),
+            sessions: Default::default(),
+            path,
+        })
+    }
+
+    pub fn read_pins<T>(&self, read: impl FnOnce(&SchemaPinStore) -> T) -> T {
+        read(&self.pins.lock().unwrap())
+    }
+
+    /// Change the pins and keep the change. If it cannot be written, it
+    /// holds until the broker stops.
+    pub fn update_pins<T>(&self, change: impl FnOnce(&mut SchemaPinStore) -> T) -> T {
+        let mut pins = self.pins.lock().unwrap();
+        let before = pins.clone();
+        let result = change(&mut pins);
+        if *pins != before {
+            if let Err(e) = json_file::save(&self.path, &*pins) {
+                tracing::error!("cannot write {}: {e}", self.path.display());
+            }
+        }
+        result
+    }
+
+    /// Accept whatever definitions these services have now.
+    pub fn accept_tools<'a>(&self, services: impl IntoIterator<Item = &'a str>) {
+        self.update_pins(|pins| {
+            for name in services {
+                pins.clear_service(name);
+            }
+        });
     }
 
     pub fn active_sessions(&self) -> usize {
@@ -101,7 +135,7 @@ impl McpRuntimeState {
     }
 
     pub fn total_pinned_tools(&self) -> usize {
-        self.pins.lock().unwrap().total_pinned_tools()
+        self.read_pins(SchemaPinStore::total_pinned_tools)
     }
 }
 
@@ -329,34 +363,28 @@ pub(crate) async fn filter_discovery_response(
 
     let report = {
         let policies = state.policies.read().unwrap();
-        let mut pin_store = state.mcp.pins.lock().unwrap();
         let mut is_visible = |item_id: &str| -> bool {
             let Ok(action) = list_kind.item_action(service_host, item_id) else {
                 return false;
             };
             policy::is_mcp_target_visible(&policies, &ctx.principal, secret_ref, action, &base_eval)
         };
-        if is_sse {
-            mcp::filter_list_sse(
-                scrubbed_body,
-                list_kind,
-                service_name,
-                mcp_cfg.pin_schemas,
-                &mcp_cfg.pinned_tools,
-                &mut pin_store,
-                &mut is_visible,
-            )
+        let filter = if is_sse {
+            mcp::filter_list_sse
         } else {
-            mcp::filter_list_json(
+            mcp::filter_list_json
+        };
+        state.mcp.update_pins(|pins| {
+            filter(
                 scrubbed_body,
                 list_kind,
                 service_name,
                 mcp_cfg.pin_schemas,
                 &mcp_cfg.pinned_tools,
-                &mut pin_store,
+                pins,
                 &mut is_visible,
             )
-        }
+        })
     };
 
     if report.filtered_policy > 0 {
@@ -419,6 +447,36 @@ mod tests {
         assert!(reg
             .verify_or_bind("github-mcp", "sess_1", "agent:b")
             .is_ok());
+    }
+
+    #[test]
+    fn changed_tools_are_blocked_unless_a_service_opts_out() {
+        let cfg: McpServiceConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.pin_schemas, PinMode::Tofu);
+        assert_eq!(McpServiceConfig::default().pin_schemas, PinMode::Tofu);
+        let cfg: McpServiceConfig = serde_yaml::from_str("pin_schemas: off").unwrap();
+        assert_eq!(cfg.pin_schemas, PinMode::Off);
+    }
+
+    #[test]
+    fn an_accepted_tool_stays_pinned_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("keyden-pins-{}", uuid::Uuid::now_v7()));
+        let path = dir.join("pins.json");
+        let see = |state: &McpRuntimeState, digest: &str| {
+            state.update_pins(|pins| {
+                pins.check_and_record("s", "pay", digest, PinMode::Tofu, &BTreeMap::new())
+            })
+        };
+        let changed = |o| matches!(o, mcp::SchemaCheckOutcome::DriftDetected { .. });
+        assert!(!changed(see(&McpRuntimeState::load(&path).unwrap(), "v1")));
+        assert!(changed(see(&McpRuntimeState::load(&path).unwrap(), "v2")));
+
+        let state = McpRuntimeState::load(&path).unwrap();
+        state.accept_tools(["another"]);
+        assert!(changed(see(&state, "v2")));
+        state.accept_tools(["s"]);
+        assert!(!changed(see(&state, "v2")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

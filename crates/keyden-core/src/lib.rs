@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod audit;
 pub mod audit_log;
 pub mod audit_sink;
+pub mod describe;
 pub mod github;
 pub mod graphql;
 pub mod home;

@@ -6,6 +6,72 @@ Before 1.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+### Security
+- On Linux without bubblewrap, `keyden run` stops instead of starting a command
+  that can read `~/.keyden`. Install bubblewrap, or pass `--no-isolation`
+- An MCP tool whose definition changes is hidden, cannot be called, and is
+  reported, unless the service sets `mcp.pin_schemas: off`. This was off by
+  default. `keyden service reload` accepts the new definition
+- A list from an MCP server that Keyden cannot read is withheld. It was passed
+  to the agent without checks
+- A client that opens a TLS connection and stays silent no longer keeps others
+  out. Handshakes run beside each other and have 10 seconds
+- `keyden run` hides `SSH_AUTH_SOCK`, which lets a command sign in with your SSH
+  keys. Pass `--keep-env SSH_AUTH_SOCK` for an agent that pushes over SSH
+- The starter policy for Slack lists the methods that read. A method that writes
+  waits for approval whatever the HTTP method, and everything else is refused
+- The keychain no longer goes through `zbus` (RUSTSEC-2026-0724). Stored keys
+  stay where they are
+- Quotas, the daily limit on approval requests, and accepted MCP tools survive a
+  restart. Adding a service no longer accepts changed tools of the others
+- The Helm chart sets a seccomp profile, mounts no Kubernetes token, and can
+  create a NetworkPolicy
+- `keyden approve --yes` needs the id of the request, so it cannot approve one
+  that arrived after you looked
+
+### Added
+- Approvals say what a request does, such as `Charge 42.00 USD`, for common
+  Stripe, GitHub, and Slack calls. The words name every field they leave out,
+  and the request itself is always shown too
+- An agent that lost its connection sends the same request again to use an
+  approval given since. It no longer needs the approval's id
+- Each agent has an identity of its own, such as `agent:local#claude`, from the
+  command's name or `keyden run --agent NAME`. Rules can match it with the
+  attribute `agent`, and `keyden principal disable` can stop one agent.
+  Disabling `agent:local` still stops all of them, and a search for it finds
+  all of them
+- `keyden service reload` loads changes made to `services.yaml`
+- An approved call's response names the approval in `X-Keyden-Approval-Id`, as
+  the API documentation says
+- `keyden run` names the credentials it hid from the command
+
+### Changed
+- Starter policies give an approved request 15 minutes to run, up from 5
+- `keyden audit query` prints a table that says what was called and why it was
+  refused. Plain HTTP requests, and the entry written before each call, need
+  `--all`. This applies to `--json` too
+- `keyden audit query --decision` refuses a value that does not exist
+- `approve`, `deny`, `revoke`, and `principal` say what they acted on
+- `keyden doctor` advises on API keys only, not on every credential in the shell
+- The console's list of approvals shows the start of each request's body
+- Audit entries for refused and held calls name the call, and keep `decision`,
+  `secret_ref`, `matched_rule`, and `policy_file` in the same fields as other
+  calls, not in `extra`. Update an audit export that reads them from there
+
+### Fixed
+- `keyden audit query` finds refused and held calls with `--decision deny`,
+  `--decision require_approval`, and `--secret`. It reported no matches before.
+  Entries written by 0.1.0 are found too
+- An audit search fails when the log cannot be read, and says when it skipped
+  damaged entries. It reported no matches before
+- `keyden check` gives the answer that the call would get. It did not look at
+  allowed hosts, quotas, or the kill switch
+- Metrics and the console count a call to a host that is not allowed as denied,
+  not as allowed
+- The guide for agents says which SDKs find Keyden by themselves. Stripe's do
+  not, and it said that they did
+- The README no longer offers a Homebrew tap that does not exist yet
+
 ## [0.1.0] - 2026-12-27
 
 The first release. Keyden lets an AI agent use an API without holding its key.

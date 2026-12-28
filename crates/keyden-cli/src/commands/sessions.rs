@@ -3,6 +3,7 @@
 use crate::cli::SessionsCmd;
 use crate::client::{session_proxy, urlencode, BrokerClient};
 use crate::output::{self, ago, bold, done, error, exit, green, red, yellow};
+use keyden_core::session::AgentName;
 use serde_json::{json, Value};
 
 /// A local operator sees every session. A remote caller sees their own,
@@ -99,6 +100,7 @@ async fn list(
                 .collect();
             vec![
                 text("id"),
+                text("agent"),
                 text("label"),
                 text("status"),
                 services.join(","),
@@ -112,7 +114,7 @@ async fn list(
         return Ok(());
     }
     output::table(
-        &["id", "label", "status", "services", "calls", "age"],
+        &["id", "agent", "label", "status", "services", "calls", "age"],
         &rows,
     );
     if let Some(cursor) = resp["next_cursor"].as_str() {
@@ -128,8 +130,9 @@ pub(crate) async fn check(
     method: &str,
     path: &str,
     body: Option<&str>,
+    agent: Option<AgentName>,
 ) -> anyhow::Result<i32> {
-    let mut req = json!({ "service": service, "method": method, "path": path });
+    let mut req = json!({ "service": service, "method": method, "path": path, "agent": agent });
     if let Some(raw) = body {
         req["body"] = serde_json::from_str(raw)
             .map_err(|e| anyhow::anyhow!("--body is not valid JSON: {e}"))?;

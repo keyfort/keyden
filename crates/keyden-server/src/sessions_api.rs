@@ -4,7 +4,7 @@
 //! Session tokens cannot create sessions, inject secrets, or reach admin.
 //! They may describe themselves, list their services, and end themselves.
 
-use crate::authn::CallerAuth;
+use crate::authn::{AuthMethod, CallerAuth};
 use crate::authz::{perm, Admin};
 use crate::error::{api_error, conflict, forbidden, invalid, not_found, ApiError};
 use crate::state::AppState;
@@ -16,7 +16,7 @@ use axum::{
 };
 use keyden_core::{
     audit::AuditEvent,
-    session::{Session, SessionError, DEFAULT_TTL_SECS, MAX_TTL_SECS},
+    session::{is_or_belongs_to, AgentName, Session, SessionError, DEFAULT_TTL_SECS, MAX_TTL_SECS},
 };
 use keyden_types::RequestContext;
 use serde::Deserialize;
@@ -51,6 +51,8 @@ pub struct CreateSessionRequest {
     pub ttl: Option<String>,
     pub ttl_seconds: Option<u64>,
     pub label: Option<String>,
+    /// Which agent this is, for policies, approvals, and the audit log.
+    pub agent: Option<AgentName>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,7 +69,8 @@ fn session_json(session: &Session) -> serde_json::Value {
     json!({
         "object": "session",
         "id": session.id,
-        "principal": session.principal.id,
+        "principal": session.caller().id,
+        "agent": session.agent,
         "services": session.services,
         "label": session.label,
         "principal_type": session.principal.principal_type.as_str(),
@@ -104,7 +107,7 @@ fn session_matches(session: &Session, q: &ListSessionsQuery) -> bool {
         }
     }
     if let Some(principal) = q.principal_id.as_deref().filter(|s| !s.is_empty()) {
-        if session.principal.id != principal {
+        if !is_or_belongs_to(&session.caller().id, principal) {
             return false;
         }
     }
@@ -118,7 +121,7 @@ fn session_matches(session: &Session, q: &ListSessionsQuery) -> bool {
         let hay = format!(
             "{} {} {} {}",
             session.id,
-            session.principal.id,
+            session.caller().id,
             session.label.as_deref().unwrap_or(""),
             session.services.join(" ")
         )
@@ -336,6 +339,48 @@ fn apply_patch(
     Ok(session)
 }
 
+/// Policies trust an agent's name. It comes from the person at this machine,
+/// or a caller could say that it is an agent with more access.
+pub(crate) fn allow_agent_name(
+    request_id: &str,
+    caller: CallerAuth,
+    agent: Option<&AgentName>,
+) -> Result<(), ApiError> {
+    if agent.is_some() && caller.method != AuthMethod::LocalAgent {
+        return Err(invalid(
+            request_id,
+            "only the local agent credential can name an agent; other callers have an identity of their own",
+        ));
+    }
+    Ok(())
+}
+
+/// The services a new session may call: those asked for, or all of them.
+fn requested_services(
+    state: &AppState,
+    request_id: &str,
+    asked: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let registry = state.services.read().unwrap();
+    let registered = registry.names();
+    if registered.is_empty() {
+        return Err(invalid(request_id, "no /p services are configured"));
+    }
+    if asked.is_empty() {
+        return Ok(registered.into_iter().map(str::to_string).collect());
+    }
+    let mut services: Vec<String> = Vec::new();
+    for name in asked {
+        if !registered.contains(&name.as_str()) {
+            return Err(invalid(request_id, format!("unknown service '{name}'")));
+        }
+        if !services.contains(name) {
+            services.push(name.clone());
+        }
+    }
+    Ok(services)
+}
+
 /// `POST /v1/sessions` — mint a session for the authenticated starter.
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
@@ -346,7 +391,11 @@ pub async fn create_session(
 ) -> Result<Response, ApiError> {
     reject_session_caller(&ctx.request_id, caller)?;
     crate::access::ensure_principal_active(&state, &ctx, None).await?;
+    allow_agent_name(&ctx.request_id, caller, body.agent.as_ref())?;
     let idem_key = crate::limits::require_idempotency_key(&headers, &ctx.request_id)?;
+    let ttl = parse_ttl(&body, &ctx.request_id)?;
+    let services = requested_services(&state, &ctx.request_id, &body.services)?;
+
     // Token is shown once and is secret material, so the create response
     // is never cached. Reserve the key before minting so two concurrent
     // creates cannot both succeed.
@@ -365,59 +414,9 @@ pub async fn create_session(
             json!({ "token_shown": true }),
         );
     }
-    let ttl = match parse_ttl(&body, &ctx.request_id) {
-        Ok(ttl) => ttl,
-        Err(err) => {
-            state
-                .idempotency
-                .lock()
-                .await
-                .remove(&ctx.principal.id, &idem_key);
-            return Err(err);
-        }
-    };
-
-    let registered: Vec<String> = state
-        .services
-        .read()
-        .unwrap()
-        .names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    if registered.is_empty() {
-        state
-            .idempotency
-            .lock()
-            .await
-            .remove(&ctx.principal.id, &idem_key);
-        return Err(invalid(&ctx.request_id, "no /p services are configured"));
-    }
-    let services = if body.services.is_empty() {
-        registered
-    } else {
-        let mut out = Vec::new();
-        for name in &body.services {
-            if !registered.iter().any(|s| s == name) {
-                state
-                    .idempotency
-                    .lock()
-                    .await
-                    .remove(&ctx.principal.id, &idem_key);
-                return Err(invalid(
-                    &ctx.request_id,
-                    format!("unknown service '{name}'"),
-                ));
-            }
-            if !out.iter().any(|s| s == name) {
-                out.push(name.clone());
-            }
-        }
-        out
-    };
-
     let created = state.sessions.lock().unwrap().create(
         ctx.principal.clone(),
+        body.agent.clone(),
         services.clone(),
         ttl,
         body.label.clone(),
@@ -425,11 +424,8 @@ pub async fn create_session(
     let created = match created {
         Ok(created) => created,
         Err(err) => {
-            state
-                .idempotency
-                .lock()
-                .await
-                .remove(&ctx.principal.id, &idem_key);
+            let mut store = state.idempotency.lock().await;
+            store.remove(&ctx.principal.id, &idem_key);
             return Err(map_session_error(&ctx.request_id, err));
         }
     };
@@ -440,7 +436,7 @@ pub async fn create_session(
         &state,
         "session.created",
         &ctx.request_id,
-        &ctx.principal.id,
+        &created.session.caller().id,
         &created.session.id,
         &[
             ("services", services.join(",")),
@@ -898,7 +894,7 @@ pub fn resolve_session_token(
 ) -> Result<(keyden_types::Principal, SessionScope), SessionError> {
     let session = state.sessions.lock().unwrap().lookup_token(token)?;
     Ok((
-        session.principal.clone(),
+        session.caller(),
         SessionScope {
             id: session.id,
             services: session.services,

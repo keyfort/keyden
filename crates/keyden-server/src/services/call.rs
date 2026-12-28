@@ -8,7 +8,10 @@
 use crate::services::forward;
 use crate::services::registry::Service;
 use crate::state::AppState;
-use axum::{body::Bytes, http::HeaderMap};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, HeaderValue},
+};
 use keyden_core::{
     mcp::canonical_json_bytes,
     payload::Payload,
@@ -116,6 +119,11 @@ pub(crate) struct Permit {
 }
 
 impl Permit {
+    /// The approval this call used, for the caller to see.
+    pub(crate) fn approval_header(&self) -> Option<HeaderValue> {
+        HeaderValue::from_str(&self.approval.as_ref()?.approval_id).ok()
+    }
+
     pub(crate) fn label(&self) -> &'static str {
         if self.approval.is_some() {
             "approval"

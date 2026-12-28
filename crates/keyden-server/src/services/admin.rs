@@ -88,13 +88,8 @@ pub async fn admin_reload_services(
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     *state.services.write().unwrap() = registry;
-    // Reset TOFU schema pins on reload so updated service definitions start fresh.
-    {
-        let mut pins = state.mcp.pins.lock().unwrap();
-        for n in &names {
-            pins.clear_service(n);
-        }
-    }
+    // Someone looked at the services, so what they offer now is accepted.
+    state.mcp.accept_tools(names.iter().map(String::as_str));
     let mut ev = admin_grant.event(&ctx, "services.reload");
     ev.set("count", names.len().to_string());
     crate::audit::record_audit(&state, ev).await;
@@ -449,15 +444,11 @@ fn parse_registry(
     .map_err(|e| invalid(&ctx.request_id, format!("services update failed: {e}")))
 }
 
-/// Swap in a registry and forget MCP schema pins, which belong to the
-/// previous definitions.
-fn install_registry(state: &AppState, registry: ServiceRegistry) {
-    let names: Vec<String> = registry.names().iter().map(|s| s.to_string()).collect();
+/// Swap in a registry where only `changed` was added or removed. Tools of the
+/// other services stay pinned.
+fn install_registry(state: &AppState, registry: ServiceRegistry, changed: &str) {
     *state.services.write().unwrap() = registry;
-    let mut pins = state.mcp.pins.lock().unwrap();
-    for n in &names {
-        pins.clear_service(n);
-    }
+    state.mcp.accept_tools([changed]);
 }
 
 /// Whether a service's key is in its backend. The value is discarded.
@@ -625,7 +616,7 @@ pub async fn admin_create_service(
     }
     let created = describe(&registry);
     let names: Vec<String> = registry.names().iter().map(|s| s.to_string()).collect();
-    install_registry(&state, registry);
+    install_registry(&state, registry, &name);
 
     let mut ev = admin_grant.event(&ctx, "services.create");
     ev.set("service", name.clone());
@@ -699,7 +690,7 @@ pub async fn admin_remove_service(
             format!("cannot write {}: {e}", path.display()),
         )
     })?;
-    install_registry(&state, registry);
+    install_registry(&state, registry, &name);
 
     let file = starter_policy::file_name(&name);
     let policy_status = match std::fs::read_to_string(state.config.policy_dir.join(&file)) {

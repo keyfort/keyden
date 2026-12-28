@@ -7,8 +7,12 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::TlsAcceptor;
 
@@ -83,20 +87,85 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Mtls
     }
 }
 
-/// Listener that performs the TLS handshake per connection and resolves
-/// the client certificate to a [`Principal`] before handing the stream
-/// to axum.
+/// How long a client has to complete the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshakes in progress at once. More wait in the kernel's queue.
+const MAX_HANDSHAKES: usize = 256;
+
+/// Listener that performs the TLS handshake and resolves the client
+/// certificate to a [`Principal`] before handing the stream to axum.
+///
+/// Handshakes run beside each other and against a deadline, so a client that
+/// connects and stays silent cannot keep others out.
 pub(crate) struct MtlsListener {
-    pub(crate) tcp: TcpListener,
-    pub(crate) acceptor: TlsAcceptor,
+    ready: mpsc::Receiver<(MtlsConn, SocketAddr)>,
+    local_addr: std::io::Result<SocketAddr>,
+    /// Stops accepting when the listener is dropped.
+    _accepting: JoinSet<()>,
 }
 
 impl MtlsListener {
-    pub(crate) async fn bind(tcp: TcpListener, config: ServerConfig) -> Self {
+    pub(crate) fn new(tcp: TcpListener, config: ServerConfig) -> Self {
+        let local_addr = tcp.local_addr();
+        let (tx, ready) = mpsc::channel(MAX_HANDSHAKES);
+        let mut accepting = JoinSet::new();
+        accepting.spawn(accept_loop(tcp, TlsAcceptor::from(Arc::new(config)), tx));
         Self {
-            tcp,
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+            ready,
+            local_addr,
+            _accepting: accepting,
         }
+    }
+}
+
+async fn accept_loop(
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+    ready: mpsc::Sender<(MtlsConn, SocketAddr)>,
+) {
+    let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    loop {
+        let slot = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed");
+        let (stream, addr) = match tcp.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Usually out of file descriptors, which takes a moment.
+                tracing::warn!("tcp accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (acceptor, ready) = (acceptor.clone(), ready.clone());
+        tokio::spawn(async move {
+            // Failures (no cert, wrong CA, expired) never reach HTTP.
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    let _ = ready.send((identify(tls, addr), addr)).await;
+                }
+                Ok(Err(e)) => tracing::debug!("mtls handshake rejected from {addr}: {e}"),
+                Err(_) => tracing::debug!("mtls handshake from {addr} took too long"),
+            }
+            drop(slot);
+        });
+    }
+}
+
+/// Read the peer's identity and certificate thumbprint (RFC 8705
+/// sender-constraining) from the verified client certificate.
+fn identify(tls: tokio_rustls::server::TlsStream<TcpStream>, addr: SocketAddr) -> MtlsConn {
+    let cert = tls.get_ref().1.peer_certificates().and_then(<[_]>::first);
+    let principal = cert.and_then(|der| identity::principal_from_cert_der(der));
+    let cert_thumbprint = cert.map(|der| cert_thumbprint_s256(der));
+    if principal.is_none() && cert_thumbprint.is_some() {
+        tracing::warn!("client certificate from {addr} carries no usable identity");
+    }
+    MtlsConn {
+        tls,
+        principal,
+        cert_thumbprint,
     }
 }
 
@@ -105,54 +174,18 @@ impl axum::serve::Listener for MtlsListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, addr) = match self.tcp.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("tcp accept error: {e}");
-                    continue;
-                }
-            };
-            let acceptor = self.acceptor.clone();
-            match acceptor.accept(stream).await {
-                Ok(tls) => {
-                    // Extract peer identity + cert thumbprint (RFC 8705
-                    // sender-constraining) from the verified client cert.
-                    let (principal, cert_thumbprint) = tls
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .and_then(|certs| certs.first())
-                        .map(|der| {
-                            (
-                                identity::principal_from_cert_der(der.as_ref()),
-                                Some(cert_thumbprint_s256(der.as_ref())),
-                            )
-                        })
-                        .unwrap_or((None, None));
-                    if principal.is_none() && cert_thumbprint.is_some() {
-                        tracing::warn!("client certificate from {addr} carries no usable identity");
-                    }
-                    return (
-                        MtlsConn {
-                            tls,
-                            principal,
-                            cert_thumbprint,
-                        },
-                        addr,
-                    );
-                }
-                Err(e) => {
-                    // Handshake failures (no cert, wrong CA, expired) are
-                    // rejected at the TLS layer — never reach HTTP.
-                    tracing::debug!("mtls handshake rejected from {addr}: {e}");
-                }
-            }
+        match self.ready.recv().await {
+            Some(connection) => connection,
+            // The accept loop does not end while this listener is alive.
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.tcp.local_addr()
+        match &self.local_addr {
+            Ok(addr) => Ok(*addr),
+            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+        }
     }
 }
 
@@ -179,19 +212,18 @@ pub(crate) fn load_tls(config: &Config) -> anyhow::Result<ServerConfig> {
     let ca_pem =
         std::fs::read(ca_path).map_err(|e| anyhow::anyhow!("read {}: {e}", ca_path.display()))?;
 
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("parse server cert: {e}"))?;
     if certs.is_empty() {
         anyhow::bail!("no certificates in {}", cert_path.display());
     }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-        .map_err(|e| anyhow::anyhow!("parse server key: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("no private key in {}", key_path.display()))?;
+    let key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|e| anyhow::anyhow!("parse {}: {e}", key_path.display()))?;
 
     // Client cert verification: trust only the configured CA.
     let mut roots = rustls::RootCertStore::empty();
-    for ca in rustls_pemfile::certs(&mut ca_pem.as_slice())
+    for ca in CertificateDer::pem_slice_iter(&ca_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("parse client CA: {e}"))?
     {
@@ -221,5 +253,3 @@ pub(crate) fn load_tls(config: &Config) -> anyhow::Result<ServerConfig> {
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("tls config: {e}"))
 }
-
-// ---------- App ----------

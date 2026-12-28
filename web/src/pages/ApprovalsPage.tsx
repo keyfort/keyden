@@ -25,6 +25,7 @@ function RequestPreview({ request }: { request: BoundRequest }) {
   const headers = Object.entries(request.headers ?? {});
   return (
     <section aria-label="Request to approve" className="stack-sm">
+      {request.summary && <strong>{revealHidden(request.summary)}</strong>}
       <pre className="code-block code-block-wrap">
         {revealHidden(`${request.method} ${request.host}${request.path}`)}
         {headers.map(([name, value]) => `\n${revealHidden(`${name}: ${value}`)}`)}
@@ -42,6 +43,18 @@ function RequestPreview({ request }: { request: BoundRequest }) {
       )}
     </section>
   );
+}
+
+const PREVIEW_CHARS = 120;
+
+/** The start of the body on one line, so that two requests to the same path can be told apart. */
+function bodyPreview(request?: BoundRequest): string | null {
+  const body = request?.body;
+  if (!body || body.size === 0) return null;
+  if (body.text === null) return `${body.size} bytes that are not text`;
+  const line = revealHidden(body.text.replace(/\s+/g, " ").trim());
+  if (line.length <= PREVIEW_CHARS && !body.truncated) return line;
+  return `${line.slice(0, PREVIEW_CHARS)}…`;
 }
 
 export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPageProps) {
@@ -199,6 +212,8 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                   const target = item.bound_request
                     ? revealHidden(`${item.bound_request.method} ${item.bound_request.host}${item.bound_request.path}`)
                     : item.secret_ref;
+                  const summary = item.bound_request?.summary;
+                  const detail = summary ? target : (bodyPreview(item.bound_request) ?? item.secret_ref);
                   return (
                     <tr
                       key={item.id}
@@ -223,8 +238,8 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                       </td>
                       <td className="mono text-primary">{item.requester.id}</td>
                       <td>
-                        <div className="cell-primary">{target}</div>
-                        <div className="cell-secondary mono">{item.secret_ref}</div>
+                        <div className="cell-primary">{summary ? revealHidden(summary) : target}</div>
+                        <div className="cell-secondary mono">{detail}</div>
                       </td>
                       <td className="mono tabular text-right">{formatShortTime(item.created_at)}</td>
                     </tr>

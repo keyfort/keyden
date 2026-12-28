@@ -20,7 +20,7 @@ use crate::policy::{self, Action};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Maximum length of an `Mcp-Session-Id` header value.
 pub const MAX_SESSION_ID_LEN: usize = 256;
@@ -547,11 +547,11 @@ pub fn tool_schema_digest(tool: &Value) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PinMode {
-    /// Log canonical tool schema digests in audit only (zero friction).
-    #[default]
+    /// Do not compare definitions.
     Off,
     /// Trust On First Use: record the first-seen digest per `(service, tool)`;
     /// reject and alert if an upstream ever mutates the tool definition.
+    #[default]
     Tofu,
     /// Strict allowlist: only tools whose canonical digest matches an explicit
     /// entry in `mcp.pinned_tools` are exposed in `tools/list` or callable.
@@ -587,10 +587,12 @@ pub struct SchemaDriftEvent {
     pub mode: PinMode,
 }
 
-/// Bounded in-memory TOFU schema digest store keyed by `(service, tool_name)`.
-#[derive(Debug, Default)]
+/// Accepted tool definitions, as digests by service and tool.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaPinStore {
     tofu: HashMap<String, BTreeMap<String, String>>,
+    /// Tools whose latest definition is not the pinned one, by service.
+    changed: HashMap<String, BTreeSet<String>>,
 }
 
 impl SchemaPinStore {
@@ -600,8 +602,29 @@ impl SchemaPinStore {
     }
 
     /// Check a tool's observed schema digest during `tools/list` and record it
-    /// on first sight in `PinMode::Tofu`.
+    /// on first sight in `PinMode::Tofu`. A tool that changed cannot be called
+    /// until its definition matches again or someone accepts the new one.
     pub fn check_and_record(
+        &mut self,
+        service: &str,
+        tool_name: &str,
+        actual_digest: &str,
+        mode: PinMode,
+        explicit_pins: &BTreeMap<String, String>,
+    ) -> SchemaCheckOutcome {
+        let outcome = self.compare(service, tool_name, actual_digest, mode, explicit_pins);
+        if matches!(outcome, SchemaCheckOutcome::DriftDetected { .. }) {
+            self.changed
+                .entry(service.to_string())
+                .or_default()
+                .insert(tool_name.to_string());
+        } else if let Some(tools) = self.changed.get_mut(service) {
+            tools.remove(tool_name);
+        }
+        outcome
+    }
+
+    fn compare(
         &mut self,
         service: &str,
         tool_name: &str,
@@ -656,6 +679,7 @@ impl SchemaPinStore {
     }
 
     /// Pre-call check for `tools/call`:
+    /// - A tool whose definition changed is refused.
     /// - `Strict`: tool MUST be present in `explicit_pins`; returns its pinned
     ///   digest (or `McpErrorCode::ToolSchemaDrift` if unpinned).
     /// - `Tofu`: returns the explicit or TOFU-pinned digest if known.
@@ -668,6 +692,19 @@ impl SchemaPinStore {
         explicit_pins: &BTreeMap<String, String>,
         request_id: Option<&Value>,
     ) -> Result<Option<String>, McpError> {
+        if self
+            .changed
+            .get(service)
+            .is_some_and(|tools| tools.contains(tool_name))
+        {
+            return Err(McpError::new(
+                McpErrorCode::ToolSchemaDrift,
+                format!(
+                    "the definition of MCP tool '{tool_name}' changed; an operator has to review it and accept it"
+                ),
+                request_id.cloned(),
+            ));
+        }
         if let Some(expected) = explicit_pins.get(tool_name) {
             return Ok(Some(expected.clone()));
         }
@@ -691,6 +728,7 @@ impl SchemaPinStore {
     /// Clear TOFU pins for a service (e.g. on service config reload).
     pub fn clear_service(&mut self, service: &str) {
         self.tofu.remove(service);
+        self.changed.remove(service);
     }
 
     /// Snapshot of TOFU-pinned tool counts per service (for `/admin/v1/stats`).
@@ -712,6 +750,22 @@ pub struct FilterReport {
     pub filtered_drift: usize,
     pub schema_digests: Vec<(String, String)>,
     pub drift_events: Vec<SchemaDriftEvent>,
+    /// The reply could not be checked, so an error took its place.
+    pub withheld: bool,
+}
+
+/// Stands in for a reply that could not be checked.
+fn withheld_body() -> Vec<u8> {
+    json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+            "code": McpErrorCode::InvalidRequest.as_i32(),
+            "message": "Keyden could not read the server's list, so it was not passed on",
+        },
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// Filter a single `application/json` MCP discovery response.
@@ -738,16 +792,25 @@ where
         filtered_drift: 0,
         schema_digests: Vec::new(),
         drift_events: Vec::new(),
+        withheld: false,
     };
-
-    let Ok(mut doc) = serde_json::from_slice::<Value>(raw) else {
+    // An accepted notification and an SSE keep-alive have no content.
+    if raw.iter().all(u8::is_ascii_whitespace) {
         return report;
-    };
+    }
+
+    let mut doc = serde_json::from_slice::<Value>(raw).unwrap_or_default();
+    // An error or a notification has no result to filter.
+    if doc.as_object().is_some_and(|o| !o.contains_key("result")) {
+        return report;
+    }
     let Some(items) = doc
         .get_mut("result")
         .and_then(|r| r.get_mut(kind.result_array_key()))
         .and_then(Value::as_array_mut)
     else {
+        report.body = withheld_body();
+        report.withheld = true;
         return report;
     };
 
@@ -822,22 +885,27 @@ where
 {
     let Ok(text) = std::str::from_utf8(raw) else {
         return FilterReport {
-            body: raw.to_vec(),
+            body: [b"data: ", withheld_body().as_slice(), b"\n\n"].concat(),
             kept: 0,
             filtered_policy: 0,
             filtered_drift: 0,
             schema_digests: Vec::new(),
             drift_events: Vec::new(),
+            withheld: true,
         };
     };
 
-    let normalized = text.replace("\r\n", "\n");
+    // Read lines as a client does: all three line endings count, and a byte
+    // order mark does not.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::with_capacity(normalized.len());
     let mut total_kept = 0usize;
     let mut total_filtered_policy = 0usize;
     let mut total_filtered_drift = 0usize;
     let mut schema_digests = Vec::new();
     let mut drift_events = Vec::new();
+    let mut withheld = false;
 
     for (idx, block) in normalized.split("\n\n").enumerate() {
         if idx > 0 {
@@ -875,6 +943,7 @@ where
         total_filtered_drift += sub.filtered_drift;
         schema_digests.extend(sub.schema_digests);
         drift_events.extend(sub.drift_events);
+        withheld |= sub.withheld;
 
         for m in meta_lines {
             out.push_str(m);
@@ -897,6 +966,7 @@ where
         filtered_drift: total_filtered_drift,
         schema_digests,
         drift_events,
+        withheld,
     }
 }
 
@@ -1161,5 +1231,97 @@ mod tests {
                 .code,
             McpErrorCode::ToolSchemaDrift
         );
+    }
+
+    /// List `raw` from a service with default pinning and everything allowed.
+    fn listed(store: &mut SchemaPinStore, raw: &str) -> FilterReport {
+        let pins = BTreeMap::new();
+        filter_list_json(
+            raw.as_bytes(),
+            ListKind::Tools,
+            "s",
+            PinMode::default(),
+            &pins,
+            store,
+            |id| id != "secret_tool",
+        )
+    }
+
+    fn tool_list(description: &str) -> String {
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+            {"name": "pay", "description": description}
+        ]}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_changed_tool_cannot_be_called_until_it_is_accepted() {
+        let mut store = SchemaPinStore::new();
+        let call = |store: &SchemaPinStore| {
+            store.resolve_call_pin("s", "pay", PinMode::default(), &BTreeMap::new(), None)
+        };
+        listed(&mut store, &tool_list("v1"));
+        assert!(call(&store).unwrap().is_some());
+
+        listed(&mut store, &tool_list("v2"));
+        assert_eq!(
+            call(&store).unwrap_err().code,
+            McpErrorCode::ToolSchemaDrift
+        );
+
+        // The server took the change back.
+        listed(&mut store, &tool_list("v1"));
+        assert!(call(&store).is_ok());
+
+        // Or a person accepted it.
+        listed(&mut store, &tool_list("v2"));
+        store.clear_service("s");
+        assert_eq!(listed(&mut store, &tool_list("v2")).kept, 1);
+        assert!(call(&store).is_ok());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_checked_is_not_passed_on() {
+        let mut store = SchemaPinStore::new();
+        let batch = format!("[{}]", tool_list("secret_tool"));
+        for raw in [
+            "not json: secret_tool",
+            batch.as_str(),
+            r#"{"id":1,"result":{"tools":{"0":{"name":"secret_tool"}}}}"#,
+        ] {
+            let report = listed(&mut store, raw);
+            let body = String::from_utf8(report.body).unwrap();
+            assert!(!body.contains("secret_tool"), "{raw} gave {body}");
+            assert!(body.contains("\"error\""), "{body}");
+        }
+        // The server's own errors and notifications carry no list.
+        for raw in [
+            "",
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"busy"}}"#,
+        ] {
+            assert_eq!(listed(&mut store, raw).body, raw.as_bytes());
+        }
+    }
+
+    #[test]
+    fn an_event_stream_cannot_smuggle_a_list_past_the_filter() {
+        let list = json!({"id": 1, "result": {"tools": [{"name": "secret_tool"}]}}).to_string();
+        for raw in [
+            format!("\u{feff}data: {list}\n\n").into_bytes(),
+            format!("event: message\rdata: {list}\r\r").into_bytes(),
+            [format!("data: {list}\n\n").as_bytes(), b"\xff"].concat(),
+        ] {
+            let report = filter_list_sse(
+                &raw,
+                ListKind::Tools,
+                "s",
+                PinMode::default(),
+                &BTreeMap::new(),
+                &mut SchemaPinStore::new(),
+                |id| id != "secret_tool",
+            );
+            let body = String::from_utf8(report.body).unwrap();
+            assert!(!body.contains("secret_tool"), "{body}");
+        }
     }
 }

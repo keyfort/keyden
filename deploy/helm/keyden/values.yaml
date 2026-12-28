@@ -20,6 +20,8 @@ env:
   KEYDEN_WEBHOOKS_FILE: /var/lib/keyden/webhooks.json
   KEYDEN_DISABLED_FILE: /var/lib/keyden/disabled.json
   KEYDEN_REVOCATIONS_FILE: /var/lib/keyden/revocations.json
+  KEYDEN_QUOTAS_FILE: /var/lib/keyden/quotas.json
+  KEYDEN_MCP_PINS_FILE: /var/lib/keyden/mcp-pins.json
   # Production requires all of these — set via `env` overrides or a
   # Secret-backed envFrom (see templates/deployment.yaml).
   KEYDEN_TLS_CERT: /etc/keyden/tls/tls.crt
@@ -72,9 +74,19 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
   fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+
+# Who may reach the broker. Off by default, because it needs a network plugin
+# that enforces NetworkPolicy and the labels of your own workloads.
+networkPolicy:
+  enabled: false
+  # Peers that may connect, such as:
+  #  - podSelector: { matchLabels: { keyden-client: "true" } }
+  from: []

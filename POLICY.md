@@ -110,6 +110,27 @@ such as an attribute that the caller does not have, does not match.
 | `when.time` | A daily window in UTC, as `HH:MM-HH:MM`. `22:00-06:00` runs past midnight |
 | `when.body` | Tests on fields of the body. See below |
 
+### Rules for one agent
+
+`keyden run` gives each agent an identity of its own, such as
+`agent:local#claude`. The name is the command's, or the one you pass with
+`--agent`. Policies see it as the attribute `agent`:
+
+```yaml
+- name: claude-reads-customers
+  effect: allow
+  when:
+    principal: { type: agent, attributes: { agent: ["claude"] } }
+  access:
+    secrets: ["keychain/stripe"]
+    operations: ["read"]
+    delivery: ["proxy"]
+    actions: ["GET api.stripe.com/v1/customers/*"]
+```
+
+Only the person at this machine can name an agent. On a shared broker, callers
+have an identity from their certificate or token instead.
+
 ### What it covers
 
 | Field | Meaning |
@@ -119,7 +140,7 @@ such as an attribute that the caller does not have, does not match.
 | `access.delivery` | `proxy` to call a service, `inject` to hand out the secret, or `any` |
 | `access.upstreams` | Hosts that a call may go to, as `host` or `host:port` patterns. Empty means any |
 | `access.actions` | `"METHOD host/path"`, or `"MCP host/tool"`. Empty means any. A rule with actions never matches `/v1/inject` or `/v1/list` |
-| `access.action_quotas` | The most calls per caller for a pattern, such as `"5/hour"`. The most specific pattern counts. Counts are in memory, and a restart resets them |
+| `access.action_quotas` | The most calls per caller for a pattern, such as `"5/hour"`. The most specific pattern counts. Counts survive a restart |
 | `egress.allow` | Next to `rules`. Limits every call to these hosts, whichever rule allowed it. The lists of all files are combined |
 
 ### Approvals

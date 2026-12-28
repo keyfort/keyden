@@ -12,7 +12,8 @@ use std::path::PathBuf;
 pub(crate) async fn run(url: Option<&str>, cmd: PolicyCmd) -> anyhow::Result<()> {
     match cmd {
         PolicyCmd::List => list(url).await,
-        PolicyCmd::Show { file } => {
+        PolicyCmd::Show { file: None } => list(url).await,
+        PolicyCmd::Show { file: Some(file) } => {
             let found = fetch(&BrokerClient::operator(url)?, &file).await?;
             let found = found.ok_or_else(|| not_found(&file))?;
             if output::json_mode() {

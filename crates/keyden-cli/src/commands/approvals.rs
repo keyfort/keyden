@@ -67,6 +67,21 @@ pub(crate) async fn list(url: Option<&str>, status: &str, mine: bool) -> anyhow:
     Ok(())
 }
 
+/// The request in one line: `POST api.stripe.com/v1/refunds`.
+fn title(a: &Value) -> String {
+    let bound = &a["bound_request"];
+    output::clean(&if bound.is_object() {
+        format!(
+            "{} {}{}",
+            text(bound, "/method"),
+            text(bound, "/host"),
+            text(bound, "/path")
+        )
+    } else {
+        format!("Grant for {}", text(a, "/secret_ref"))
+    })
+}
+
 /// Everything an approver needs to judge a request. All of it comes from
 /// the agent or the broker, so control characters are removed.
 fn print_request(a: &Value) {
@@ -77,17 +92,15 @@ fn print_request(a: &Value) {
         other => dim(other),
     };
     let bound = &a["bound_request"];
-    let title = if bound.is_object() {
-        format!(
-            "{} {}{}",
-            text(bound, "/method"),
-            text(bound, "/host"),
-            text(bound, "/path")
-        )
-    } else {
-        format!("Grant for {}", text(a, "/secret_ref"))
-    };
-    println!("{}  {status}", bold(&output::clean(&title)));
+    match bound["summary"].as_str() {
+        // Words help, but they are the broker's reading of what the agent
+        // sent. The request itself always follows.
+        Some(summary) => {
+            println!("{}  {status}", bold(&output::clean(summary)));
+            println!("  {}", title(a));
+        }
+        None => println!("{}  {status}", bold(&title(a))),
+    }
     println!(
         "  {}",
         dim(&output::clean(&format!(
@@ -171,6 +184,15 @@ pub(crate) async fn decide(
     args: DecisionArgs,
     approve: bool,
 ) -> anyhow::Result<()> {
+    // Without a prompt nobody sees which request is waiting by now, and it
+    // may not be the one they read.
+    if approve && args.yes && args.id.is_none() {
+        return Err(error(
+            exit::ERROR,
+            "--yes needs the id of the request to approve",
+            "find it with `keyden approvals`, then run `keyden approve ID --yes`",
+        ));
+    }
     let client = BrokerClient::operator(url)?;
     let request = find(&client, args.id.as_deref()).await?;
     if !args.yes {
@@ -178,7 +200,7 @@ pub(crate) async fn decide(
             return Err(error(
                 exit::ERROR,
                 "a decision needs confirmation",
-                "review it with `keyden approvals`, then pass --yes",
+                "review it with `keyden approvals`, then pass its id and --yes",
             ));
         }
         print_request(&request);
@@ -197,7 +219,7 @@ pub(crate) async fn decide(
     if output::json_mode() {
         return output::print_json(&resp);
     }
-    print_outcome(&resp, approve);
+    print_outcome(&request, &resp, approve);
     Ok(())
 }
 
@@ -221,16 +243,22 @@ pub(super) async fn send_decision(
         .await
 }
 
-fn print_outcome(resp: &Value, approve: bool) {
-    if !approve {
-        done("Denied. The agent gets an error for this call");
+fn print_outcome(request: &Value, resp: &Value, approve: bool) {
+    let what = format!("{} ({})", bold(&title(request)), short_id(request));
+    let (verb, then) = if !approve {
+        ("Denied", "The agent gets an error for this call")
     } else if resp["status"] == "pending" {
-        done("Your approval is recorded. It still needs another approver");
+        (
+            "Recorded your approval of",
+            "It still needs another approver",
+        )
     } else if resp["approval_binding"] == "exact_request" {
-        done("Approved. This exact request runs once");
+        ("Approved", "This exact request runs once")
     } else {
-        done("Approved. The requester can collect the grant");
-    }
+        ("Approved", "The requester can collect the grant")
+    };
+    done(format!("{verb} {what}"));
+    println!("  {}", dim(then));
 }
 
 pub(crate) async fn request(

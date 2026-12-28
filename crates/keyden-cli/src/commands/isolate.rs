@@ -4,12 +4,13 @@
 //! operator credential in `~/.keyden` and approve its own requests. It
 //! could also start another `keyden-server` that reads the keychain, which
 //! trusts that program. The operating system blocks both: Seatbelt on
-//! macOS, and bubblewrap on Linux where it is installed.
+//! macOS, and bubblewrap on Linux. Without them the command does not start,
+//! unless `--no-isolation` says that it may.
 //!
 //! This is a guard rail, not a sandbox for hostile code. The command can
 //! still change files such as shell startup scripts, which run outside it.
 
-use crate::output::{error, exit, note};
+use crate::output::{error, exit};
 use keyden_core::home::KeydenHome;
 use std::path::{Path, PathBuf};
 
@@ -30,13 +31,14 @@ impl Program {
         };
         // The rules apply to real paths, so resolve links first.
         let hidden = home.root().canonicalize()?;
+        // Fail closed: a person has to say that the command may read the
+        // credential that approves requests.
         let Some(mut wrapped) = wrapper(&hidden)? else {
-            note(format!(
-                "this command can read {}, because no isolation tool is available. \
-                 Install bubblewrap to prevent that",
-                hidden.display()
+            return Err(error(
+                exit::ERROR,
+                "cannot keep this command away from ~/.keyden: bubblewrap is not installed",
+                "install the `bubblewrap` package, or pass --no-isolation to let the command read it",
             ));
-            return Ok(Self { path, args });
         };
         wrapped.args.push(path.to_string_lossy().into_owned());
         wrapped.args.extend(args);

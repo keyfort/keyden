@@ -1,6 +1,7 @@
 //! Command-line definitions.
 
 use clap::{Args, Parser, Subcommand, ValueHint};
+use keyden_core::session::AgentName;
 use std::path::PathBuf;
 
 /// Grouped by what a person is trying to do. A test keeps this in step
@@ -139,6 +140,10 @@ pub(crate) enum Command {
         /// Name for this session in the console and audit log
         #[arg(long)]
         label: Option<String>,
+        /// Which agent this is, for policies, approvals, and the kill switch
+        /// [default: the command's name]
+        #[arg(long, value_name = "NAME", value_parser = agent_name)]
+        agent: Option<AgentName>,
         /// Directory to run in
         #[arg(long, value_hint = ValueHint::DirPath)]
         workdir: Option<PathBuf>,
@@ -172,6 +177,9 @@ pub(crate) enum Command {
         /// JSON body, for policies that look at it
         #[arg(long)]
         body: Option<String>,
+        /// Answer for this agent, as in `keyden run --agent`
+        #[arg(long, value_name = "NAME", value_parser = agent_name)]
+        agent: Option<AgentName>,
     },
     /// List, pause, and end agent sessions
     #[command(subcommand)]
@@ -260,6 +268,10 @@ pub(crate) enum Command {
     /// Print a shell completion script
     #[command(after_help = "Example:\n  keyden completions zsh > ~/.zfunc/_keyden")]
     Completions { shell: clap_complete::Shell },
+}
+
+fn agent_name(name: &str) -> Result<AgentName, String> {
+    name.to_string().try_into()
 }
 
 #[derive(Args)]
@@ -353,6 +365,8 @@ pub(crate) enum ServiceCmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Load changes made to services.yaml, and accept changed MCP tools
+    Reload,
     /// Replace a service's key
     SetKey {
         /// Service name
@@ -403,8 +417,8 @@ pub(crate) enum PolicyCmd {
     List,
     /// Print a policy file
     Show {
-        /// File name, such as service-stripe.yaml
-        file: String,
+        /// File name, such as service-stripe.yaml. Without one, lists them
+        file: Option<String>,
     },
     /// Edit a policy in $EDITOR and activate it once it is valid
     Edit {
@@ -596,7 +610,10 @@ pub(crate) enum AuditCmd {
         /// Log file [default: ~/.keyden/state/audit.jsonl]
         path: Option<PathBuf>,
     },
-    /// Query the broker's audit log
+    /// Query the broker's audit log, newest first
+    #[command(
+        after_help = "Examples:\n  keyden audit query --decision deny --since 1h\n  keyden audit query --secret stripe --outcome unknown\n  keyden audit query --all --json\n\nPlain HTTP requests and the entry written before each call is sent are left out,\nbecause another entry says how the call ended. --all shows them."
+    )]
     Query {
         /// Only events at/after this time: RFC3339 or duration
         /// like 30m, 1h, 7d
@@ -608,9 +625,13 @@ pub(crate) enum AuditCmd {
         /// Principal id filter
         #[arg(long)]
         principal: Option<String>,
-        /// Decision filter: allow|deny|require_approval
-        #[arg(long)]
+        /// What was decided. `approval` finds calls that a person approved,
+        /// `require_approval` calls that were held for one
+        #[arg(long, value_parser = ["allow", "approval", "grant", "deny", "require_approval", "quota_exceeded", "error"])]
         decision: Option<String>,
+        /// Show every entry
+        #[arg(long)]
+        all: bool,
         /// How a call ended: answered, not_sent, or unknown. `open` lists
         /// calls that have not ended yet
         #[arg(long, value_parser = ["answered", "not_sent", "unknown", "open"])]

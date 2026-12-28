@@ -128,11 +128,6 @@ impl SecretValue {
         Self::new_bytes(s.into().into_bytes())
     }
 
-    /// Backwards-compatible alias for `new_str`.
-    pub fn new(s: impl Into<String>) -> Self {
-        Self::new_str(s)
-    }
-
     /// Access the plaintext bytes. Call sites must be audited — this is
     /// the only place secret bytes leave the type system.
     #[must_use]

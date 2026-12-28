@@ -164,11 +164,14 @@ pub(crate) async fn revoke(
     if output::json_mode() {
         return output::print_json(&resp);
     }
-    println!(
-        "revoked {} '{}'",
-        resp["target"]["type"].as_str().unwrap_or(target_type),
-        resp["target"]["value"].as_str().unwrap_or(value),
-    );
+    let kind = match target_type {
+        "secret_ref" => "secret",
+        other => other,
+    };
+    output::done(format!(
+        "Revoked {kind} {}",
+        output::bold(&output::clean(value))
+    ));
     Ok(())
 }
 
@@ -178,34 +181,40 @@ pub(crate) async fn principal(url: Option<&str>, cmd: PrincipalCmd) -> anyhow::R
         PrincipalCmd::Disable { id } => {
             let resp = client
                 .post(
-                    &format!("/admin/v1/principals/{id}/disable"),
+                    &format!("/admin/v1/principals/{}/disable", urlencode(&id)),
                     serde_json::json!({}),
                 )
                 .await?;
             if output::json_mode() {
                 return output::print_json(&resp);
             }
-            println!(
-                "principal {} disabled (changed={})",
-                resp["id"].as_str().unwrap_or(&id),
-                resp["changed"].as_bool().unwrap_or(false)
-            );
+            if resp["changed"] == false {
+                println!("{} was already disabled.", output::clean(&id));
+                return Ok(());
+            }
+            output::done(format!(
+                "Disabled {}. Its calls are refused from now on",
+                output::bold(&output::clean(&id))
+            ));
         }
         PrincipalCmd::Enable { id } => {
             let resp = client
                 .post(
-                    &format!("/admin/v1/principals/{id}/enable"),
+                    &format!("/admin/v1/principals/{}/enable", urlencode(&id)),
                     serde_json::json!({}),
                 )
                 .await?;
             if output::json_mode() {
                 return output::print_json(&resp);
             }
-            println!(
-                "principal {} enabled (changed={})",
-                resp["id"].as_str().unwrap_or(&id),
-                resp["changed"].as_bool().unwrap_or(false)
-            );
+            if resp["changed"] == false {
+                println!("{} was already enabled.", output::clean(&id));
+                return Ok(());
+            }
+            output::done(format!(
+                "Enabled {}. Policy decides about its calls again",
+                output::bold(&output::clean(&id))
+            ));
         }
         PrincipalCmd::Disabled => {
             let resp = client.get("/admin/v1/principals/disabled").await?;
@@ -218,7 +227,7 @@ pub(crate) async fn principal(url: Option<&str>, cmd: PrincipalCmd) -> anyhow::R
                 .cloned()
                 .unwrap_or_default();
             if data.is_empty() {
-                println!("no disabled principals");
+                println!("No caller is disabled.");
             } else {
                 for id in data {
                     println!("{}", id.as_str().unwrap_or("?"));

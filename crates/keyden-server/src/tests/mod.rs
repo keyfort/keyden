@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::Config;
-use crate::limits::{IdempotencyStore, RateLimiter};
+use crate::limits::{IdempotencyStore, QuotaStore, RateLimiter};
 use crate::router::build_router;
 use crate::state::AppState;
 use crate::{egress, receipt, services};
@@ -57,7 +57,7 @@ impl Connector for MemoryConnector {
             .lock()
             .unwrap()
             .get(&r.path)
-            .map(|v| keyden_types::SecretValue::new(v.clone()))
+            .map(|v| keyden_types::SecretValue::new_str(v.clone()))
             .ok_or_else(|| ConnectorError::NotFound(r.path.clone()))
     }
 

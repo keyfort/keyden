@@ -228,3 +228,192 @@ fn header_bytes_and_their_description_do_not_collide() {
     };
     assert_ne!(hash(b"\xe9"), hash(b"0xe9"));
 }
+
+#[tokio::test]
+async fn refused_and_held_calls_are_found_by_decision_and_secret() {
+    let rules = [
+        rule("reads", "allow", "GET 127.0.0.1/*", ""),
+        rule("writes", "require_approval", "POST 127.0.0.1/*", ""),
+        rule("deletes", "deny", "DELETE 127.0.0.1/*", ""),
+    ]
+    .concat();
+    let t = Target::start(&rules, BEARER, true).await;
+    for (method, status) in [("GET", 200), ("POST", 403), ("DELETE", 403)] {
+        let resp = t
+            .agent(method, "/a")
+            .header("prefer", "wait=1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{method}");
+    }
+
+    for (decision, matched) in [("deny", "deletes"), ("require_approval", "writes")] {
+        let found = t.query(&format!("decision={decision}")).await;
+        assert_eq!(found.len(), 1, "{decision}: {found:?}");
+        assert_eq!(found[0]["event"], "secret.proxy.denied");
+        assert_eq!(found[0]["decision"], decision);
+        assert_eq!(found[0]["matched_rule"], matched);
+        assert_eq!(found[0]["secret_ref"], "static/api");
+        // The entry says what was refused, not only that something was.
+        assert_eq!(found[0]["extra"]["service"], "api");
+        assert_eq!(found[0]["extra"]["path"], "/a");
+    }
+    let refused = t
+        .query("event=secret.proxy.denied&secret_ref=static/api")
+        .await;
+    assert_eq!(refused.len(), 2);
+    let allowed = t.query("decision=allow").await;
+    assert!(allowed.iter().all(|e| e["matched_rule"] == "reads"));
+    assert!(!allowed.is_empty());
+}
+
+#[tokio::test]
+async fn a_check_gives_the_answer_that_the_call_would_get() {
+    let rules =
+        rule("reads", "allow", "GET 127.0.0.1/*", "") + "egress: {allow: [\"example.com\"]}\n";
+    let t = Target::start(&rules, BEARER, true).await;
+    let resp = t
+        .http
+        .post(format!("{}/v1/check", t.base))
+        .header("x-keyden-token", &t.session)
+        .json(&json!({ "service": "api", "method": "GET", "path": "/a" }))
+        .send()
+        .await
+        .unwrap();
+    let check: Value = resp.json().await.unwrap();
+    assert_eq!(check["decision"], "deny", "{check}");
+    assert!(check["reason"].as_str().unwrap().contains("egress"));
+
+    assert_eq!(t.agent("GET", "/a").send().await.unwrap().status(), 403);
+    // Only the call counts, and it counts as refused.
+    let metrics = t.state.metrics.render(0);
+    assert!(metrics.contains("keyden_secret_requests_total{decision=\"deny\",op=\"proxy\"} 1"));
+    assert!(!metrics.contains("keyden_secret_requests_total{decision=\"allow\""));
+}
+
+#[tokio::test]
+async fn plain_requests_can_be_left_out_of_a_query() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    assert_eq!(t.agent("GET", "/a").send().await.unwrap().status(), 200);
+    assert!(!t.query("event=http.request").await.is_empty());
+    let rest = t.query("exclude_event=http.request").await;
+    assert!(!rest.is_empty());
+    assert!(rest.iter().all(|e| e["event"] != "http.request"));
+}
+
+#[tokio::test]
+async fn a_search_says_when_it_could_not_look() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let log = t.state.config.audit_log.clone();
+    let search = || async {
+        t.operator("GET", "/admin/v1/audit?decision=deny")
+            .send()
+            .await
+            .unwrap()
+    };
+    let mut text = std::fs::read(&log).unwrap();
+    text.extend_from_slice(b"damaged \xff\n");
+    std::fs::write(&log, text).unwrap();
+    let body: Value = search().await.json().await.unwrap();
+    assert_eq!(body["unreadable_entries"], 1);
+
+    // A directory in its place cannot be read, whoever runs the test.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert_eq!(search().await.status(), 500);
+}
+
+#[tokio::test]
+async fn each_agent_has_its_own_identity() {
+    // Only the agent named `claude` may read.
+    let rules = rule("reads", "allow", "GET 127.0.0.1/*", "").replace(
+        "{type: agent}",
+        "{type: agent, attributes: {agent: [\"claude\"]}}",
+    );
+    let t = &Target::start(&rules, BEARER, true).await;
+    let start = &|credential: String, agent: &str| {
+        t.http
+            .post(format!("{}/v1/sessions", t.base))
+            .bearer_auth(credential)
+            .header("idempotency-key", uuid::Uuid::now_v7().to_string())
+            .json(&json!({ "agent": agent }))
+            .send()
+    };
+    let agent = &|| t.creds.agent.expose_str().unwrap().to_string();
+    let session = |agent_name: &'static str| async move {
+        let body: Value = start(agent(), agent_name)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["token"].as_str().unwrap().to_string()
+    };
+    let (claude, codex) = (session("claude").await, session("codex").await);
+    let get = |token: String| async move {
+        let url = format!("{}/p/api/a", t.base);
+        let call = t.http.get(url).header("x-keyden-token", token);
+        call.send().await.unwrap().status()
+    };
+    assert_eq!(get(claude.clone()).await, 200);
+    assert_eq!(get(codex.clone()).await, 403);
+    assert_eq!(
+        t.query("principal_id=agent:local%23codex&decision=deny")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        t.query("principal_id=agent:local&decision=deny")
+            .await
+            .len(),
+        1
+    );
+
+    // Stopping one agent leaves the others alone. Stopping who started them
+    // stops all.
+    let set = |id: &'static str, verb: &'static str| {
+        t.operator("POST", &format!("/admin/v1/principals/{id}/{verb}"))
+            .json(&json!({}))
+            .send()
+    };
+    set("agent:local%23codex", "disable").await.unwrap();
+    assert_eq!(get(claude.clone()).await, 200);
+    set("agent:local", "disable").await.unwrap();
+    assert_eq!(get(claude.clone()).await, 403);
+    set("agent:local", "enable").await.unwrap();
+    assert_eq!(get(claude).await, 200);
+
+    assert_eq!(start(agent(), "a#b").await.unwrap().status(), 422);
+    let operator = t.creds.operator.expose_str().unwrap().to_string();
+    assert_eq!(start(operator, "claude").await.unwrap().status(), 400);
+}
+
+#[tokio::test]
+async fn an_approved_request_runs_once_when_it_is_sent_again() {
+    let rules = rule("w", "require_approval", "POST 127.0.0.1/*", "");
+    let t = Target::start(&rules, BEARER, true).await;
+    let send = |body: &'static str| t.agent("POST", "/pay").body(body).send();
+
+    // Nobody decided while the agent was connected.
+    let held: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(held["error"]["code"], "APPROVAL_REQUIRED");
+    let id = held["error"]["details"]["approval_id"].as_str().unwrap();
+    let again: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(again["error"]["details"]["approval_id"], id);
+
+    t.operator("POST", &format!("/admin/v1/approvals/{id}/decision"))
+        .json(&json!({"decision": "approved"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send("a=2").await.unwrap().status(), 403, "another request");
+    let sent = send("a=1").await.unwrap();
+    assert_eq!(sent.status(), 200);
+    assert_eq!(sent.headers()["x-keyden-approval-id"], id);
+    // The approval is used up, so this asks for a new one.
+    let third: Value = send("a=1").await.unwrap().json().await.unwrap();
+    assert_eq!(third["error"]["code"], "APPROVAL_REQUIRED");
+    assert_ne!(third["error"]["details"]["approval_id"], id);
+}

@@ -887,7 +887,9 @@ rules:
     // Small refund → Allow
     let small = EvalContext::now()
         .with_action(refund_action.clone())
-        .with_body(serde_json::json!({ "args": { "amount": 5000, "currency": "usd" } }));
+        .with_payload(crate::payload::Payload::Fields(
+            serde_json::json!({ "args": { "amount": 5000, "currency": "usd" } }),
+        ));
     assert_eq!(
         evaluate(
             &files,
@@ -904,7 +906,9 @@ rules:
     // Medium refund → RequireApproval
     let medium = EvalContext::now()
         .with_action(refund_action.clone())
-        .with_body(serde_json::json!({ "args": { "amount": 25000, "currency": "usd" } }));
+        .with_payload(crate::payload::Payload::Fields(
+            serde_json::json!({ "args": { "amount": 25000, "currency": "usd" } }),
+        ));
     assert_eq!(
         evaluate(
             &files,
@@ -921,7 +925,9 @@ rules:
     // Huge refund → Deny
     let huge = EvalContext::now()
         .with_action(refund_action.clone())
-        .with_body(serde_json::json!({ "args": { "amount": 500000, "currency": "usd" } }));
+        .with_payload(crate::payload::Payload::Fields(
+            serde_json::json!({ "args": { "amount": 500000, "currency": "usd" } }),
+        ));
     assert_eq!(
         evaluate(
             &files,

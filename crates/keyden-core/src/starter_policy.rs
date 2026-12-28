@@ -16,6 +16,12 @@ pub enum StarterKind {
     /// GraphQL APIs: queries and mutations share one `POST` path, which
     /// the broker splits into `/graphql/query` and `/graphql/mutation`.
     Graphql,
+    /// RPC APIs: the path names the operation, and the method says nothing
+    /// about whether it writes. Both lists hold path patterns.
+    Rpc {
+        reads: &'static [&'static str],
+        writes: &'static [&'static str],
+    },
     /// Model APIs: every call is a `POST`, so approval would block all use.
     Model,
 }
@@ -52,19 +58,35 @@ pub fn render(
     let on = |methods: &[&str]| -> Vec<String> {
         methods.iter().map(|m| format!("{m} {base}/*")).collect()
     };
+    let paths = |methods: &[&str], paths: &[&str]| -> Vec<String> {
+        paths
+            .iter()
+            .flat_map(|p| methods.iter().map(move |m| (m, p)))
+            .map(|(m, p)| format!("{m} {base}/{p}"))
+            .collect()
+    };
     let deny = rule("deletes", "deny", &on(&["DELETE"]), "");
     let (summary, rules) = match kind {
-        StarterKind::Rest | StarterKind::Graphql => {
-            let (reads, writes) = if kind == StarterKind::Graphql {
-                (
+        StarterKind::Rest | StarterKind::Graphql | StarterKind::Rpc { .. } => {
+            let (reads, writes) = match kind {
+                StarterKind::Graphql => (
                     vec![format!("POST {base}/graphql/query")],
                     vec![format!("POST {base}/graphql/mutation")],
-                )
+                ),
+                StarterKind::Rpc { reads, writes } => (
+                    paths(&["GET", "POST"], reads),
+                    // Whatever the method, or a write could pass as a read.
+                    paths(&["*"], writes),
+                ),
+                _ => (on(&["GET", "HEAD"]), on(&["POST", "PUT", "PATCH"])),
+            };
+            let summary = if matches!(kind, StarterKind::Rpc { .. }) {
+                "Agents may call the methods listed as reads. Each write listed waits\n# for you to approve that exact request. Everything else is refused."
             } else {
-                (on(&["GET", "HEAD"]), on(&["POST", "PUT", "PATCH"]))
+                "Agents may read. Each write waits for you to approve that exact\n# request. Deletes are refused."
             };
             (
-                "Agents may read. Each write waits for you to approve that exact\n# request. Deletes are refused.",
+                summary,
                 [
                     rule("reads", "allow", &reads, ""),
                     rule(
@@ -72,7 +94,7 @@ pub fn render(
                         "require_approval",
                         &writes,
                         &format!(
-                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: 5m\n      approval_binding: exact_request\n"
+                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: 15m\n      approval_binding: exact_request\n"
                         ),
                     ),
                     deny,
@@ -140,6 +162,28 @@ mod tests {
             DecisionKind::Deny
         );
         assert_eq!(agent("GET evil.example/v1/customers"), DecisionKind::Deny);
+    }
+
+    #[test]
+    fn rpc_writes_wait_whatever_the_method_and_the_rest_is_refused() {
+        let kind = StarterKind::Rpc {
+            reads: &["conversations.list"],
+            writes: &["chat.*"],
+        };
+        for method in ["GET", "POST"] {
+            for (path, expected) in [
+                ("conversations.list", DecisionKind::Allow),
+                ("chat.postMessage", DecisionKind::RequireApproval),
+                ("admin.users.remove", DecisionKind::Deny),
+            ] {
+                let action = format!("{method} api.stripe.com/{path}");
+                assert_eq!(
+                    decide(kind, PrincipalType::Agent, &action),
+                    expected,
+                    "{action}"
+                );
+            }
+        }
     }
 
     #[test]

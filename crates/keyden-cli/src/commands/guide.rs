@@ -14,9 +14,11 @@ call may do.
 
   curl \"$KEYDEN_PROXY_URL/p/stripe/v1/customers\"
 
-- Many SDKs already point there through variables such as STRIPE_API_BASE and
-  OPENAI_BASE_URL. Calls to the API's own address do not go through Keyden and
-  fail, because there is no key.
+- The OpenAI and Anthropic SDKs already point there, through OPENAI_BASE_URL and
+  ANTHROPIC_BASE_URL. Others need the address in code: Stripe's SDKs, for
+  example, take it as an option, and it is in STRIPE_API_BASE.
+- Calls to an API's own address do not go through Keyden and fail, because there
+  is no key.
 - Do not look for a key. A value of `keyden-managed` is a placeholder, and any
   Authorization header you send is replaced.
 
@@ -33,9 +35,8 @@ call may do.
   and why. Do not retry or look for another way around it.
 - APPROVAL_REQUIRED: a person has to approve this exact request. The call waits
   up to two minutes for them, so do not time out sooner. If it still returns
-  this error, ask the person to run `keyden approvals`, then send the same
-  request again with the header `X-Keyden-Approval-Id` set to the approval_id in
-  the error. Changing anything in the request needs a new approval.
+  this error, ask the person to run `keyden approvals`, then send exactly the
+  same request again. It runs once. Changing anything in it needs a new approval.
 ";
 
 pub(crate) fn run() -> anyhow::Result<()> {

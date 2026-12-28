@@ -107,7 +107,17 @@ pub const APPS: &[CatalogApp] = &[
             client_secret_env: "SLACK_OAUTH_CLIENT_SECRET",
         }),
         header: BEARER,
-        starter: StarterKind::Rest,
+        // Slack does not promise that a method which writes refuses GET.
+        starter: StarterKind::Rpc {
+            reads: &[
+                "api.test",
+                "auth.test",
+                "conversations.info",
+                "conversations.list",
+                "conversations.members",
+            ],
+            writes: &["chat.*"],
+        },
     },
     CatalogApp {
         id: "notion",

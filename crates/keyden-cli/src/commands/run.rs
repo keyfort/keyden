@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
+use keyden_core::session::AgentName;
 use keyden_types::SecretValue;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -72,6 +73,9 @@ pub(crate) fn is_credential_env(name: &str) -> bool {
         "STRIPE_SECRET_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
+        // Not a key, but whoever can reach it can sign in with every key
+        // that it holds.
+        "SSH_AUTH_SOCK",
     ];
     if EXACT.iter().any(|k| *k == upper) {
         return true;
@@ -92,6 +96,15 @@ pub(crate) fn is_credential_env(name: &str) -> bool {
         "_CONNECTION_STRING",
     ];
     SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
+}
+
+/// True for the key of an API, which could be a service. Other credentials
+/// belong to the shell or to tools in it.
+pub(crate) fn is_api_key_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("API_KEY")
+        || upper.ends_with("_SECRET_KEY")
+        || matches!(upper.as_str(), "GITHUB_TOKEN" | "GH_TOKEN")
 }
 
 /// True when a value is plainly a credential, whatever it is called.
@@ -120,6 +133,32 @@ fn is_credential_value(value: &str) -> bool {
         .and_then(|(_, rest)| rest.split('/').next())
         .and_then(|authority| authority.rsplit_once('@'))
         .is_some_and(|(user, _)| user.split_once(':').is_some_and(|(_, p)| !p.is_empty()))
+}
+
+/// Which of the caller's variables the command does not get, for a note.
+/// Placeholders and Keyden's own variables are no surprise.
+fn hidden_names(current: &[(String, String)], child: &BTreeMap<String, String>) -> Vec<String> {
+    let mut names: Vec<String> = current
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| !name.starts_with("KEYDEN_") && !child.contains_key(*name))
+        .cloned()
+        .collect();
+    // API keys first: those are the ones a command misses.
+    names.sort_by_key(|n| (!is_api_key_env(n), n.clone()));
+    names
+}
+
+fn hidden_note(names: &[String]) -> Option<String> {
+    let shown = match names {
+        [] => return None,
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b}, and {} more", rest.len()),
+    };
+    Some(crate::output::clean(&format!(
+        "hid {shown} from the command; if it needs one itself, pass --keep-env NAME"
+    )))
 }
 
 /// Build the child environment for a secretless run.
@@ -287,6 +326,7 @@ pub(crate) struct Options {
     pub(crate) services: Vec<String>,
     pub(crate) ttl: Option<String>,
     pub(crate) label: Option<String>,
+    pub(crate) agent: Option<AgentName>,
     pub(crate) workdir: Option<PathBuf>,
     /// Credential variables the command may see after all.
     pub(crate) keep_env: Vec<String>,
@@ -302,6 +342,7 @@ pub(crate) async fn run(
         services,
         ttl,
         label,
+        agent,
         workdir,
         keep_env,
         isolate,
@@ -309,8 +350,12 @@ pub(crate) async fn run(
     // Before a session exists, so a mistake here leaves nothing behind.
     let program = super::isolate::Program::new(&command, isolate)?;
     let client = BrokerClient::caller(url)?;
-    let label = label.or_else(|| program_name(&command[0]));
-    let mut body = serde_json::json!({ "services": services, "label": label });
+    let program_name = program_name(&command[0]);
+    // On a shared broker the caller has an identity of its own.
+    let agent = agent
+        .or_else(|| AgentName::for_program(program_name.as_deref()?).filter(|_| client.is_local()));
+    let label = label.or(program_name);
+    let mut body = serde_json::json!({ "services": services, "label": label, "agent": agent });
     if let Some(ttl) = ttl {
         body["ttl"] = serde_json::Value::String(ttl);
     }
@@ -382,11 +427,16 @@ async fn supervise(
 
     let mut proc = tokio::process::Command::new(&program.path);
     // Variables that are not UTF-8 cannot be checked, so they are dropped.
-    let current = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-    proc.args(&program.args)
-        .env_clear()
-        .envs(child_env(current, keep_env, &local_base, run_plan));
+    let current: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let env = child_env(current.clone(), keep_env, &local_base, run_plan);
+    if let Some(text) = hidden_note(&hidden_names(&current, &env)) {
+        if !crate::output::json_mode() {
+            note(text);
+        }
+    }
+    proc.args(&program.args).env_clear().envs(env);
     if let Some(wd) = workdir {
         proc.current_dir(wd);
     }
@@ -575,6 +625,26 @@ mod tests {
                 "MODEL_API_KEY"
             ]
         );
+    }
+
+    #[test]
+    fn a_hidden_credential_is_named_but_never_shown() {
+        let current = [
+            ("PATH", "/bin"),
+            ("A_TOKEN", "t0p"),
+            ("B_TOKEN", "t0p"),
+            ("ANTHROPIC_API_KEY", "t0p"),
+            ("KEYDEN_TOKEN", "t0p"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = child_env(current.clone(), &[], "http://127.0.0.1:9/r/n", &[]);
+        let names = hidden_names(&current, &env);
+        assert_eq!(names, ["ANTHROPIC_API_KEY", "A_TOKEN", "B_TOKEN"]);
+        let note = hidden_note(&names).unwrap();
+        assert!(note.contains("ANTHROPIC_API_KEY, A_TOKEN, and 1 more"));
+        assert!(note.contains("--keep-env"));
+        assert!(!note.contains("t0p"));
+        assert_eq!(hidden_note(&[]), None);
     }
 
     #[tokio::test]

@@ -67,6 +67,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             services,
             ttl,
             label,
+            agent,
             workdir,
             keep_env,
             no_isolation,
@@ -74,17 +75,16 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             command,
         } => {
             return if secrets.is_empty() {
-                {
-                    let options = run::Options {
-                        services,
-                        ttl,
-                        label,
-                        workdir,
-                        keep_env,
-                        isolate: !no_isolation,
-                    };
-                    run::run(url, options, command).await
-                }
+                let options = run::Options {
+                    services,
+                    ttl,
+                    label,
+                    agent,
+                    workdir,
+                    keep_env,
+                    isolate: !no_isolation,
+                };
+                run::run(url, options, command).await
             } else {
                 inject::run(url, secrets, workdir, command).await
             };
@@ -94,7 +94,8 @@ async fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             method,
             path,
             body,
-        } => return sessions::check(url, &service, &method, &path, body.as_deref()).await,
+            agent,
+        } => return sessions::check(url, &service, &method, &path, body.as_deref(), agent).await,
         Command::Sessions(cmd) => sessions::run(url, cmd).await?,
         Command::Guide => guide::run()?,
         Command::Watch => watch::run(url).await?,

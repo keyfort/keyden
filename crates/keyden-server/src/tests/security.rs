@@ -15,11 +15,11 @@ pub(super) struct Seen {
 }
 
 pub(super) struct Target {
-    base: String,
-    creds: LocalCredentials,
+    pub(super) base: String,
+    pub(super) creds: LocalCredentials,
     seen: Arc<StdMutex<Vec<Seen>>>,
-    session: String,
-    http: reqwest::Client,
+    pub(super) session: String,
+    pub(super) http: reqwest::Client,
     pub(super) state: Arc<AppState>,
     dir: PathBuf,
 }
@@ -354,7 +354,9 @@ async fn an_approval_covers_the_headers_that_change_a_request() {
         .unwrap();
     let replay = |account| post(account).header("x-keyden-approval-id", &id).send();
     assert_eq!(replay("acct_someone_else").await.unwrap().status(), 403);
-    assert_eq!(replay("acct_mine").await.unwrap().status(), 200);
+    let answered = replay("acct_mine").await.unwrap();
+    assert_eq!(answered.status(), 200);
+    assert_eq!(answered.headers()["x-keyden-approval-id"], id.as_str());
     assert_eq!(
         replay("acct_mine").await.unwrap().status(),
         403,

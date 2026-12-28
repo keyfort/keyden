@@ -27,6 +27,7 @@ use axum::{
     Json,
 };
 use keyden_core::audit::AuditEvent;
+use keyden_core::session::is_or_belongs_to;
 use keyden_core::{
     approvals::{unix_now, Approval, ApprovalError, ApprovalStatus},
     policy::{self, Delivery, EvalContext},
@@ -46,12 +47,15 @@ pub(crate) async fn check_approval_limit(
     ctx: &RequestContext,
 ) -> Result<(), ApiError> {
     let key = format!("apr:{}", ctx.principal.id);
-    match state.rate.lock().await.hit(
-        &key,
-        APPROVALS_PER_DAY,
-        std::time::Duration::from_secs(86_400),
-    ) {
-        Ok(_) => Ok(()),
+    let day = std::time::Duration::from_secs(86_400);
+    let counted = state
+        .quotas
+        .lock()
+        .await
+        .hit(&key, APPROVALS_PER_DAY, day)
+        .map_err(|e| internal(&ctx.request_id, format!("cannot record a quota: {e}")))?;
+    match counted {
+        Ok(()) => Ok(()),
         Err(retry_after) => {
             let mut event = AuditEvent::by(ctx, "rate_limit.exceeded");
             event.set("scope", "approvals_per_day");
@@ -339,7 +343,7 @@ pub async fn get_approval(
         .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
     // Requester or a listed approver may view; everyone else gets 404
     // (don't leak existence).
-    let allowed = approval.requester.id == ctx.principal.id
+    let allowed = is_or_belongs_to(&approval.requester.id, &ctx.principal.id)
         || approval
             .approvers
             .iter()
@@ -426,7 +430,7 @@ pub async fn list_my_approvals(
     let items: Vec<serde_json::Value> = store
         .list(status)
         .into_iter()
-        .filter(|a| a.requester.id == ctx.principal.id)
+        .filter(|a| is_or_belongs_to(&a.requester.id, &ctx.principal.id))
         .map(|a| approval_json(a, &ctx.principal))
         .collect();
     Ok(Json(serde_json::json!({
@@ -585,8 +589,9 @@ pub(crate) async fn decide_approval(
     // stays on this machine.
     let mut for_requester = approval_json(approval, &approval.requester);
     if let Some(bound) = for_requester["bound_request"].as_object_mut() {
-        bound.remove("body");
-        bound.remove("headers");
+        for content in ["body", "headers", "summary"] {
+            bound.remove(content);
+        }
     }
     let mut for_approver = approval_json(approval, &ctx.principal);
     for_approver["grant_token"] = serde_json::json!(approval.grant_token);
