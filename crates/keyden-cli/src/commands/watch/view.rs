@@ -36,7 +36,7 @@ impl Theme {
         match word {
             "active" | "allow" | "approval" | "approved" | "grant" | "ok" => self.fg(Color::Green),
             "deny" | "denied" | "ended" | "Deny" | "quota_exceeded" => self.fg(Color::Red),
-            "paused" | "pending" | "RequireApproval" => self.fg(Color::Yellow),
+            "paused" | "pending" | "require_approval" | "RequireApproval" => self.fg(Color::Yellow),
             _ => self.dim(),
         }
     }

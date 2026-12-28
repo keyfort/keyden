@@ -147,6 +147,16 @@ pub(crate) fn next_steps(steps: &[(&str, &str)]) {
     }
 }
 
+/// Colour for a cell that is a decision or a state, and nothing else.
+fn status(word: &str) -> String {
+    match word {
+        "allow" | "approval" | "grant" | "active" | "ready" => green(word),
+        "deny" | "quota_exceeded" | "error" | "missing" => red(word),
+        "require_approval" | "paused" | "pending" => yellow(word),
+        _ => word.to_string(),
+    }
+}
+
 /// Left-aligned columns. Text from the broker is cleaned so that a
 /// request path or label cannot send control codes to the terminal.
 pub(crate) fn table(headers: &[&str], rows: &[Vec<String>]) {
@@ -171,11 +181,12 @@ pub(crate) fn table(headers: &[&str], rows: &[Vec<String>]) {
             .iter()
             .enumerate()
             .map(|(i, c)| {
+                // Pad first: colour codes have no width.
+                let pad = widths[i].saturating_sub(c.chars().count());
                 if i == last {
                     c.clone()
                 } else {
-                    let pad = widths[i].saturating_sub(c.chars().count());
-                    format!("{c}{}  ", " ".repeat(pad))
+                    format!("{}{}  ", status(c), " ".repeat(pad))
                 }
             })
             .collect::<String>()

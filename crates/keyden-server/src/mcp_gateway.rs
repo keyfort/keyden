@@ -48,9 +48,9 @@ const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServiceConfig {
-    /// Tool schema pinning mode: `"off"` (default, audit digests only),
-    /// `"tofu"` (pin first-seen digest per tool), or `"strict"` (require
-    /// explicit SHA-256 pins in `pinned_tools`).
+    /// Tool schema pinning mode: `"tofu"` (default, pin the first-seen
+    /// digest per tool), `"strict"` (require explicit SHA-256 pins in
+    /// `pinned_tools`), or `"off"`.
     #[serde(default)]
     pub pin_schemas: PinMode,
     /// Optional explicit canonical SHA-256 digests (`"sha256:<64 hex>"`)
@@ -419,6 +419,15 @@ mod tests {
         assert!(reg
             .verify_or_bind("github-mcp", "sess_1", "agent:b")
             .is_ok());
+    }
+
+    #[test]
+    fn changed_tools_are_blocked_unless_a_service_opts_out() {
+        let cfg: McpServiceConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.pin_schemas, PinMode::Tofu);
+        assert_eq!(McpServiceConfig::default().pin_schemas, PinMode::Tofu);
+        let cfg: McpServiceConfig = serde_yaml::from_str("pin_schemas: off").unwrap();
+        assert_eq!(cfg.pin_schemas, PinMode::Off);
     }
 
     #[test]

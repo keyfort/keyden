@@ -6,6 +6,47 @@ Before 1.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+### Security
+- On Linux without bubblewrap, `keyden run` stops instead of starting a command
+  that can read `~/.keyden`. Install bubblewrap, or pass `--no-isolation`
+- An MCP tool whose definition changes is hidden, cannot be called, and is
+  reported, unless the service sets `mcp.pin_schemas: off`. This was off by
+  default. `keyden service reload` accepts the new definition
+- A list from an MCP server that Keyden cannot read is withheld. It was passed
+  to the agent without checks
+- `keyden approve --yes` needs the id of the request, so it cannot approve one
+  that arrived after you looked
+
+### Added
+- `keyden service reload` loads changes made to `services.yaml`
+- An approved call's response names the approval in `X-Keyden-Approval-Id`, as
+  the API documentation says
+- `keyden run` names the credentials it hid from the command
+
+### Changed
+- `keyden audit query` prints a table that says what was called and why it was
+  refused. Plain HTTP requests, and the entry written before each call, need
+  `--all`. This applies to `--json` too
+- `keyden audit query --decision` refuses a value that does not exist
+- `approve`, `deny`, `revoke`, and `principal` say what they acted on
+- `keyden doctor` advises on API keys only, not on every credential in the shell
+- The console's list of approvals shows the start of each request's body
+- Audit entries for refused and held calls name the call, and keep `decision`,
+  `secret_ref`, `matched_rule`, and `policy_file` in the same fields as other
+  calls, not in `extra`. Update an audit export that reads them from there
+
+### Fixed
+- `keyden audit query` finds refused and held calls with `--decision deny`,
+  `--decision require_approval`, and `--secret`. It reported no matches before.
+  Entries written by 0.1.0 are found too
+- An audit search fails when the log cannot be read, and says when it skipped
+  damaged entries. It reported no matches before
+- `keyden check` gives the answer that the call would get. It did not look at
+  allowed hosts, quotas, or the kill switch
+- Metrics and the console count a call to a host that is not allowed as denied,
+  not as allowed
+- The README no longer offers a Homebrew tap that does not exist yet
+
 ## [0.1.0] - 2026-12-27
 
 The first release. Keyden lets an AI agent use an API without holding its key.

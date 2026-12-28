@@ -228,6 +228,32 @@ pub(crate) async fn close_interrupted(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Write down a call that was refused, or that is still waiting for a
+/// person, and what it was.
+pub(crate) async fn record_refusal(
+    call: Call<'_>,
+    action: &Action,
+    decision: &policy::Decision,
+) -> Option<AuditEvent> {
+    let what = [
+        ("service", call.service_name),
+        ("method", &action.method),
+        ("path", &action.path),
+        ("request_hash", &action.request_hash),
+        ("reason", &decision.reason),
+    ];
+    let secret_ref = &call.service.secret_ref;
+    audit_decision(
+        call.state,
+        call.ctx,
+        "secret.proxy.denied",
+        secret_ref,
+        decision,
+        &what,
+    )
+    .await
+}
+
 /// Record a refused call. The receipt is evidence that it was blocked and
 /// never sent.
 pub(crate) async fn refuse(
@@ -236,14 +262,7 @@ pub(crate) async fn refuse(
     decision: &policy::Decision,
     label: &str,
 ) -> ApiError {
-    let sealed = audit_decision(
-        call.state,
-        call.ctx,
-        "secret.proxy.denied",
-        &call.service.secret_ref,
-        decision,
-    )
-    .await;
+    let sealed = record_refusal(call, action, decision).await;
     let receipt = refusal(call, action, decision, label, sealed.as_ref()).await;
     forbidden(&call.ctx.request_id, decision.reason.clone())
         .with_details(json!({ "receipt": receipt }))
@@ -262,7 +281,11 @@ pub(crate) async fn quota_exceeded(
     event.decision = Some("quota_exceeded".into());
     event.matched_rule = decision.matched_rule.clone();
     event.policy_file = decision.policy_file.clone();
-    event.set("action_quota", quota.pattern.clone());
+    event
+        .set("service", call.service_name)
+        .set("method", &action.method)
+        .set("path", &action.path)
+        .set("action_quota", &quota.pattern);
     let sealed = crate::audit::record_audit(call.state, event).await;
     let receipt = refusal(call, action, decision, "quota_exceeded", sealed.as_ref()).await;
     rate_limited(

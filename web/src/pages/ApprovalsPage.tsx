@@ -44,6 +44,18 @@ function RequestPreview({ request }: { request: BoundRequest }) {
   );
 }
 
+const PREVIEW_CHARS = 120;
+
+/** The start of the body on one line, so that two requests to the same path can be told apart. */
+function bodyPreview(request?: BoundRequest): string | null {
+  const body = request?.body;
+  if (!body || body.size === 0) return null;
+  if (body.text === null) return `${body.size} bytes that are not text`;
+  const line = revealHidden(body.text.replace(/\s+/g, " ").trim());
+  if (line.length <= PREVIEW_CHARS && !body.truncated) return line;
+  return `${line.slice(0, PREVIEW_CHARS)}…`;
+}
+
 export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPageProps) {
   const [filter, setFilter] = useState<StatusFilter>("pending");
   const [items, setItems] = useState<ApprovalItem[]>([]);
@@ -199,6 +211,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                   const target = item.bound_request
                     ? revealHidden(`${item.bound_request.method} ${item.bound_request.host}${item.bound_request.path}`)
                     : item.secret_ref;
+                  const preview = bodyPreview(item.bound_request);
                   return (
                     <tr
                       key={item.id}
@@ -224,7 +237,7 @@ export function ApprovalsPage({ client, rbac, onStatsChanged }: ApprovalsPagePro
                       <td className="mono text-primary">{item.requester.id}</td>
                       <td>
                         <div className="cell-primary">{target}</div>
-                        <div className="cell-secondary mono">{item.secret_ref}</div>
+                        <div className="cell-secondary mono">{preview ?? item.secret_ref}</div>
                       </td>
                       <td className="mono tabular text-right">{formatShortTime(item.created_at)}</td>
                     </tr>

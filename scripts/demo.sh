@@ -31,6 +31,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# `keyden run` hides ~/.keyden from the command. That needs bubblewrap on
+# Linux, and this demo has nothing real to hide.
+ISOLATION=""
+if [ "$(uname -s)" = Linux ] && ! bwrap --dev-bind / / /usr/bin/true 2>/dev/null; then
+  ISOLATION="--no-isolation"
+fi
+
 step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 show() { printf '\033[36m$ %s\033[0m\n' "$*"; }
 check() { # check <description> <expected text> <actual text>
@@ -78,20 +85,20 @@ keyden service add payments --upstream "$API" --allow-private --secret-ref stati
 
 step "2. An agent reads data. It has no key, only an address"
 show "keyden run -- curl \$PAYMENTS_BASE_URL/customers"
-OUT=$(keyden run -- sh -c 'env; curl -s "$PAYMENTS_BASE_URL/customers"' 2>/dev/null)
+OUT=$(keyden run $ISOLATION -- sh -c 'env; curl -s "$PAYMENTS_BASE_URL/customers"' 2>/dev/null)
 check "a read is allowed" "Ada" "$OUT"
 case "$OUT" in *"$KEY"*) echo "demo failed: the agent could see the key" >&2; exit 1 ;; esac
 echo "$OUT" | tail -1
 
 step "3. It tries to delete a customer. Policy refuses"
 show "keyden run -- curl -X DELETE \$PAYMENTS_BASE_URL/customers/1"
-OUT=$(keyden run -- sh -c 'curl -s -X DELETE "$PAYMENTS_BASE_URL/customers/1"' 2>/dev/null)
+OUT=$(keyden run $ISOLATION -- sh -c 'curl -s -X DELETE "$PAYMENTS_BASE_URL/customers/1"' 2>/dev/null)
 check "a delete is denied" "PERMISSION_DENIED" "$OUT"
 echo "denied by rule 'payments-deletes'"
 
 step "4. It asks for a refund. The call waits for you"
 show "keyden run -- curl -X POST \$PAYMENTS_BASE_URL/refunds -d '{\"amount\": 4200}'"
-keyden run --label refund-bot -- sh -c \
+keyden run $ISOLATION --label refund-bot -- sh -c \
   'curl -s -D "$0/headers" -X POST "$PAYMENTS_BASE_URL/refunds" -H "content-type: application/json" -d "{\"amount\": 4200, \"customer\": \"Ada\"}"' \
   "$WORK" >"$WORK/refund" 2>/dev/null &
 AGENT=$!
@@ -102,7 +109,8 @@ done
 show "keyden approve"
 if [ "$AUTO" = "--auto" ]; then
   keyden approvals | sed '/^$/,$d'
-  keyden approve --yes
+  # The id is after "id" in the listing.
+  keyden approve --yes "$(keyden approvals | awk '$1 == "id" { print $2; exit }')"
 else
   keyden approve
 fi

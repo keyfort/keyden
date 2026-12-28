@@ -14,6 +14,21 @@ use keyden_core::{
 use keyden_types::{Operation, Principal, RequestContext, SecretRef};
 use std::sync::Arc;
 
+/// Why this caller or secret is switched off, if it is, with the error code.
+pub(crate) async fn inactive(
+    state: &AppState,
+    ctx: &RequestContext,
+    secret_ref: Option<&SecretRef>,
+) -> Option<(&'static str, String)> {
+    if state.disabled.lock().await.contains(&ctx.principal.id) {
+        let reason = format!("principal '{}' is disabled", ctx.principal.id);
+        return Some(("PRINCIPAL_DISABLED", reason));
+    }
+    let name = secret_ref?.as_full();
+    let revoked = state.revocations.lock().unwrap().is_secret_revoked(&name);
+    revoked.then(|| ("SECRET_REVOKED", format!("secret_ref '{name}' is revoked")))
+}
+
 /// Pre-policy gate (API.md §2.6/§3): disabled principals and revoked
 /// secret refs are denied before policy evaluation — revocation beats
 /// every rule including grants. Denies are audited and fire the
@@ -23,46 +38,28 @@ pub(crate) async fn ensure_principal_active(
     ctx: &RequestContext,
     secret_ref: Option<&SecretRef>,
 ) -> Result<(), ApiError> {
-    if state.disabled.lock().await.contains(&ctx.principal.id) {
-        let reason = format!("principal '{}' is disabled", ctx.principal.id);
-        match secret_ref {
-            Some(r) => {
-                let decision = policy::Decision::deny(reason.clone());
-                audit_decision(state, ctx, "access.denied", r, &decision).await;
-            }
-            None => {
-                let mut ev = AuditEvent::by(ctx, "access.denied");
-                ev.decision = Some("deny".into());
-                ev.set("reason", reason.clone());
-                record_audit(state, ev).await;
-            }
-        }
-        return Err(api_error(
-            &ctx.request_id,
-            StatusCode::FORBIDDEN,
-            "PRINCIPAL_DISABLED",
-            reason,
-        ));
-    }
-    if let Some(r) = secret_ref {
-        if state
-            .revocations
-            .lock()
-            .unwrap()
-            .is_secret_revoked(&r.as_full())
-        {
-            let reason = format!("secret_ref '{}' is revoked", r.as_full());
+    let Some((code, reason)) = inactive(state, ctx, secret_ref).await else {
+        return Ok(());
+    };
+    match secret_ref {
+        Some(r) => {
             let decision = policy::Decision::deny(reason.clone());
-            audit_decision(state, ctx, "access.denied", r, &decision).await;
-            return Err(api_error(
-                &ctx.request_id,
-                StatusCode::FORBIDDEN,
-                "SECRET_REVOKED",
-                reason,
-            ));
+            let why = [("reason", reason.as_str())];
+            audit_decision(state, ctx, "access.denied", r, &decision, &why).await;
+        }
+        None => {
+            let mut ev = AuditEvent::by(ctx, "access.denied");
+            ev.decision = Some("deny".into());
+            ev.set("reason", reason.clone());
+            record_audit(state, ev).await;
         }
     }
-    Ok(())
+    Err(api_error(
+        &ctx.request_id,
+        StatusCode::FORBIDDEN,
+        code,
+        reason,
+    ))
 }
 
 /// Short label for metrics/audit: allow|deny|require_approval.
@@ -165,18 +162,18 @@ pub(crate) async fn audit_decision(
     event_type: &str,
     secret_ref: &SecretRef,
     decision: &policy::Decision,
+    details: &[(&str, &str)],
 ) -> Option<keyden_core::audit::AuditEvent> {
     let mut event = AuditEvent::by(ctx, event_type);
-    event.set("secret_ref", secret_ref.as_full_with_version());
-    event.set("decision", format!("{:?}", decision.kind));
-    if let Some(r) = &decision.matched_rule {
-        event.set("matched_rule", r.clone());
-    }
-    if let Some(f) = &decision.policy_file {
-        event.set("policy_file", f.clone());
-    }
+    event.secret_ref = Some(secret_ref.as_full_with_version());
+    event.decision = Some(decision_label(&decision.kind).into());
+    event.matched_rule = decision.matched_rule.clone();
+    event.policy_file = decision.policy_file.clone();
     if let Some(ip) = ctx.source_ip {
         event.set("source_ip", ip.to_string());
+    }
+    for (name, value) in details {
+        event.set(name, *value);
     }
     let sealed = record_audit(state, event).await;
 

@@ -144,7 +144,15 @@ pub(crate) async fn inject(
         }
     }
     if let Some(err) = decision_gate(&decision, &ctx.request_id) {
-        audit_decision(&state, &ctx, "secret.inject.denied", &secret_ref, &decision).await;
+        audit_decision(
+            &state,
+            &ctx,
+            "secret.inject.denied",
+            &secret_ref,
+            &decision,
+            &[],
+        )
+        .await;
         return Err(err);
     }
 
@@ -164,7 +172,7 @@ pub(crate) async fn inject(
     let payload = format_secret_value(&value, format, &secret_ref)
         .map_err(|e| invalid(&ctx.request_id, e))?;
 
-    audit_decision(&state, &ctx, "secret.inject", &secret_ref, &decision).await;
+    audit_decision(&state, &ctx, "secret.inject", &secret_ref, &decision, &[]).await;
     tracing::info!(
         request_id = %ctx.request_id,
         secret = %secret_ref.as_full_with_version(),
@@ -246,7 +254,15 @@ pub(crate) async fn list_secrets(
         .metrics
         .secret_request("list", decision_label(&decision.kind));
     if let Some(err) = decision_gate(&decision, &ctx.request_id) {
-        audit_decision(&state, &ctx, "secret.list.denied", &secret_ref, &decision).await;
+        audit_decision(
+            &state,
+            &ctx,
+            "secret.list.denied",
+            &secret_ref,
+            &decision,
+            &[],
+        )
+        .await;
         return Err(err);
     }
 
@@ -280,7 +296,7 @@ pub(crate) async fn list_secrets(
         None
     };
 
-    audit_decision(&state, &ctx, "secret.list", &secret_ref, &decision).await;
+    audit_decision(&state, &ctx, "secret.list", &secret_ref, &decision, &[]).await;
     let body_json = json!({
         "object": "list",
         "data": page.iter().map(|m| json!({

@@ -212,13 +212,23 @@ fn check_environment(report: &mut Report) {
         })
         .map(|(k, _)| k)
         .collect();
-    if exposed.is_empty() {
+    let (api_keys, others): (Vec<String>, Vec<String>) = exposed
+        .into_iter()
+        .partition(|name| super::run::is_api_key_env(name));
+    if api_keys.is_empty() {
         report.ok("no API keys in this shell's environment");
     } else {
         report.add(
             Level::Warn,
-            format!("this shell holds keys: {}", exposed.join(", ")),
-            "`keyden run` hides them from the agent; add them as services and unset them",
+            format!("this shell holds API keys: {}", api_keys.join(", ")),
+            "`keyden run` hides them from agents. To let agents use one safely, \
+             add it with `keyden service add` and unset it here",
         );
+    }
+    if !others.is_empty() {
+        report.ok(format!(
+            "`keyden run` hides other credentials from agents: {}",
+            others.join(", ")
+        ));
     }
 }

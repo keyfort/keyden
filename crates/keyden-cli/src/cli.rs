@@ -353,6 +353,8 @@ pub(crate) enum ServiceCmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Load changes made to services.yaml, and accept changed MCP tools
+    Reload,
     /// Replace a service's key
     SetKey {
         /// Service name
@@ -403,8 +405,8 @@ pub(crate) enum PolicyCmd {
     List,
     /// Print a policy file
     Show {
-        /// File name, such as service-stripe.yaml
-        file: String,
+        /// File name, such as service-stripe.yaml. Without one, lists them
+        file: Option<String>,
     },
     /// Edit a policy in $EDITOR and activate it once it is valid
     Edit {
@@ -596,7 +598,10 @@ pub(crate) enum AuditCmd {
         /// Log file [default: ~/.keyden/state/audit.jsonl]
         path: Option<PathBuf>,
     },
-    /// Query the broker's audit log
+    /// Query the broker's audit log, newest first
+    #[command(
+        after_help = "Examples:\n  keyden audit query --decision deny --since 1h\n  keyden audit query --secret stripe --outcome unknown\n  keyden audit query --all --json\n\nPlain HTTP requests and the entry written before each call is sent are left out,\nbecause another entry says how the call ended. --all shows them."
+    )]
     Query {
         /// Only events at/after this time: RFC3339 or duration
         /// like 30m, 1h, 7d
@@ -608,9 +613,13 @@ pub(crate) enum AuditCmd {
         /// Principal id filter
         #[arg(long)]
         principal: Option<String>,
-        /// Decision filter: allow|deny|require_approval
-        #[arg(long)]
+        /// What was decided. `approval` finds calls that a person approved,
+        /// `require_approval` calls that were held for one
+        #[arg(long, value_parser = ["allow", "approval", "grant", "deny", "require_approval", "quota_exceeded", "error"])]
         decision: Option<String>,
+        /// Show every entry
+        #[arg(long)]
+        all: bool,
         /// How a call ended: answered, not_sent, or unknown. `open` lists
         /// calls that have not ended yet
         #[arg(long, value_parser = ["answered", "not_sent", "unknown", "open"])]

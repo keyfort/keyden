@@ -15,6 +15,17 @@ pub(crate) async fn run(url: Option<&str>, cmd: ServiceCmd) -> anyhow::Result<()
             delete_key,
             yes,
         } => remove(url, &name, delete_key, yes).await,
+        ServiceCmd::Reload => {
+            let resp = BrokerClient::operator(url)?
+                .post("/admin/v1/services/reload", json!({}))
+                .await?;
+            if output::json_mode() {
+                return output::print_json(&resp);
+            }
+            let count = resp["services"].as_array().map_or(0, Vec::len);
+            done(format!("Loaded {count} service(s)"));
+            Ok(())
+        }
         ServiceCmd::SetKey { name, key_stdin } => set_key(url, &name, key_stdin).await,
     }
 }

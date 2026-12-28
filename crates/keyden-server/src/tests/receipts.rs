@@ -228,3 +228,98 @@ fn header_bytes_and_their_description_do_not_collide() {
     };
     assert_ne!(hash(b"\xe9"), hash(b"0xe9"));
 }
+
+#[tokio::test]
+async fn refused_and_held_calls_are_found_by_decision_and_secret() {
+    let rules = [
+        rule("reads", "allow", "GET 127.0.0.1/*", ""),
+        rule("writes", "require_approval", "POST 127.0.0.1/*", ""),
+        rule("deletes", "deny", "DELETE 127.0.0.1/*", ""),
+    ]
+    .concat();
+    let t = Target::start(&rules, BEARER, true).await;
+    for (method, status) in [("GET", 200), ("POST", 403), ("DELETE", 403)] {
+        let resp = t
+            .agent(method, "/a")
+            .header("prefer", "wait=1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{method}");
+    }
+
+    for (decision, matched) in [("deny", "deletes"), ("require_approval", "writes")] {
+        let found = t.query(&format!("decision={decision}")).await;
+        assert_eq!(found.len(), 1, "{decision}: {found:?}");
+        assert_eq!(found[0]["event"], "secret.proxy.denied");
+        assert_eq!(found[0]["decision"], decision);
+        assert_eq!(found[0]["matched_rule"], matched);
+        assert_eq!(found[0]["secret_ref"], "static/api");
+        // The entry says what was refused, not only that something was.
+        assert_eq!(found[0]["extra"]["service"], "api");
+        assert_eq!(found[0]["extra"]["path"], "/a");
+    }
+    let refused = t
+        .query("event=secret.proxy.denied&secret_ref=static/api")
+        .await;
+    assert_eq!(refused.len(), 2);
+    let allowed = t.query("decision=allow").await;
+    assert!(allowed.iter().all(|e| e["matched_rule"] == "reads"));
+    assert!(!allowed.is_empty());
+}
+
+#[tokio::test]
+async fn a_check_gives_the_answer_that_the_call_would_get() {
+    let rules =
+        rule("reads", "allow", "GET 127.0.0.1/*", "") + "egress: {allow: [\"example.com\"]}\n";
+    let t = Target::start(&rules, BEARER, true).await;
+    let resp = t
+        .http
+        .post(format!("{}/v1/check", t.base))
+        .header("x-keyden-token", &t.session)
+        .json(&json!({ "service": "api", "method": "GET", "path": "/a" }))
+        .send()
+        .await
+        .unwrap();
+    let check: Value = resp.json().await.unwrap();
+    assert_eq!(check["decision"], "deny", "{check}");
+    assert!(check["reason"].as_str().unwrap().contains("egress"));
+
+    assert_eq!(t.agent("GET", "/a").send().await.unwrap().status(), 403);
+    // Only the call counts, and it counts as refused.
+    let metrics = t.state.metrics.render(0);
+    assert!(metrics.contains("keyden_secret_requests_total{decision=\"deny\",op=\"proxy\"} 1"));
+    assert!(!metrics.contains("keyden_secret_requests_total{decision=\"allow\""));
+}
+
+#[tokio::test]
+async fn plain_requests_can_be_left_out_of_a_query() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    assert_eq!(t.agent("GET", "/a").send().await.unwrap().status(), 200);
+    assert!(!t.query("event=http.request").await.is_empty());
+    let rest = t.query("exclude_event=http.request").await;
+    assert!(!rest.is_empty());
+    assert!(rest.iter().all(|e| e["event"] != "http.request"));
+}
+
+#[tokio::test]
+async fn a_search_says_when_it_could_not_look() {
+    let t = Target::start(&allow_all(), BEARER, true).await;
+    let log = t.state.config.audit_log.clone();
+    let search = || async {
+        t.operator("GET", "/admin/v1/audit?decision=deny")
+            .send()
+            .await
+            .unwrap()
+    };
+    let mut text = std::fs::read(&log).unwrap();
+    text.extend_from_slice(b"damaged \xff\n");
+    std::fs::write(&log, text).unwrap();
+    let body: Value = search().await.json().await.unwrap();
+    assert_eq!(body["unreadable_entries"], 1);
+
+    // A directory in its place cannot be read, whoever runs the test.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert_eq!(search().await.status(), 500);
+}

@@ -1,9 +1,9 @@
 //! Live approvals bound to one exact request.
 
-use crate::access::audit_decision;
 use crate::error::{api_error, internal, ApiError};
 use crate::services::call::{Action, Approved, Call};
 use crate::services::gateway::ApprovalRuleMeta;
+use crate::services::receipts::record_refusal;
 use crate::services::registry::{APPROVAL_ID_HEADER, DEFAULT_WAIT_SECS, MAX_WAIT_SECS, WAIT_POLL};
 use axum::http::{HeaderMap, StatusCode};
 use keyden_core::{
@@ -143,7 +143,7 @@ pub(crate) async fn request_approval(
             .map(|a| a.id.clone())
     };
     if let Some(id) = existing_id {
-        return wait_for_decision(call, &id, request_hash, decision).await;
+        return wait_for_decision(call, action, &id, decision).await;
     }
     // Only a new request counts: retrying one costs approvers nothing.
     crate::approvals_api::check_approval_limit(state, ctx).await?;
@@ -174,7 +174,9 @@ pub(crate) async fn request_approval(
     ev.approval_id = Some(approval_id.clone());
     ev.set("approval_binding", "exact_request");
     ev.set("request_hash", request_hash.to_string());
-    ev.set("service", service_name.to_string());
+    ev.set("service", service_name)
+        .set("method", &action.method)
+        .set("path", &action.path);
     crate::audit::record_audit(state, ev).await;
 
     crate::notify::emit(
@@ -198,7 +200,7 @@ pub(crate) async fn request_approval(
     )
     .await;
 
-    wait_for_decision(call, &approval_id, request_hash, decision).await
+    wait_for_decision(call, action, &approval_id, decision).await
 }
 
 enum Progress {
@@ -232,11 +234,12 @@ async fn progress(
 /// disabled, or the wait is over.
 async fn wait_for_decision(
     call: Call<'_>,
+    action: &Action,
     approval_id: &str,
-    request_hash: &str,
     decision: &policy::Decision,
 ) -> Result<Approved, ApiError> {
     let state = call.state;
+    let request_hash = action.request_hash.as_str();
     let wait_secs = parse_prefer_wait(call.headers)
         .or(call.service.approval_wait_secs)
         .unwrap_or(DEFAULT_WAIT_SECS)
@@ -263,7 +266,7 @@ async fn wait_for_decision(
                 Progress::Pending => None,
             };
             if let Some((code, what)) = refused {
-                record_denial(call, decision).await;
+                record_refusal(call, action, decision).await;
                 let message = format!("approval '{approval_id}' {what}");
                 return Err(
                     api_error(&call.ctx.request_id, StatusCode::FORBIDDEN, code, message)
@@ -285,7 +288,7 @@ async fn wait_for_decision(
         }
     }
 
-    record_denial(call, decision).await;
+    record_refusal(call, action, decision).await;
     Err(api_error(
         &call.ctx.request_id,
         StatusCode::FORBIDDEN,
@@ -301,18 +304,6 @@ async fn wait_for_decision(
         "retry_header": APPROVAL_ID_HEADER,
         "poll_url": format!("/v1/approvals/{approval_id}"),
     })))
-}
-
-async fn record_denial(call: Call<'_>, decision: &policy::Decision) {
-    let secret_ref = &call.service.secret_ref;
-    audit_decision(
-        call.state,
-        call.ctx,
-        "secret.proxy.denied",
-        secret_ref,
-        decision,
-    )
-    .await;
 }
 
 /// Parse RFC 7240 `Prefer: wait=N` (supports multiple tokens/headers).

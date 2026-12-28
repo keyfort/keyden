@@ -10,7 +10,9 @@ use crate::mcp_gateway::{
     MAX_DISCOVERY_RESP_BYTES, MCP_SESSION_ID_HEADER,
 };
 use crate::services::call::{Action, Call, McpContent, Permit};
-use crate::services::gateway::{authorize, read_bounded_response, respond, UpstreamExchange};
+use crate::services::gateway::{
+    authorize, read_bounded_response, respond, with_approval, UpstreamExchange,
+};
 use crate::services::receipts::{perform, refuse};
 use axum::{body::Body, response::Response};
 use keyden_core::mcp::{self, ListKind, McpError, McpErrorCode, McpMethodKind, McpRequest};
@@ -192,6 +194,9 @@ async fn lifecycle(
 
     extra.push(("mcp_items_kept", report.kept.to_string()));
     extra.push(("mcp_items_filtered", report.filtered_policy.to_string()));
+    if report.withheld {
+        extra.push(("mcp_list_withheld", "true".into()));
+    }
     if report.filtered_drift > 0 {
         extra.push(("mcp_items_drift_blocked", report.filtered_drift.to_string()));
     }
@@ -217,6 +222,7 @@ async fn invoke(call: Call<'_>, request: &McpRequest) -> Result<Response, Refusa
     let action = Action::new(call, target, ("MCP", &path), payload, Some(content));
 
     let permit = authorize(call, &action).await.map_err(Refusal::Denied)?;
+    let approval = permit.approval_header();
     let (exchange, record) = perform(call, &action, permit)
         .await
         .map_err(Refusal::Failed)?;
@@ -233,7 +239,7 @@ async fn invoke(call: Call<'_>, request: &McpRequest) -> Result<Response, Refusa
         extra.push(("tool_schema_sha256", digest));
     }
     let receipt = record.answered(call, &action, &exchange, &extra).await;
-    Ok(exchange.stream(receipt))
+    Ok(with_approval(exchange.stream(receipt), approval))
 }
 
 /// The known digest of the tool's definition. An approval covers it, so a

@@ -152,7 +152,8 @@ KEYDEN_OIDC_ISSUERS='[{"issuer":"https://oidc.eks.us-east-1.amazonaws.com/id/EXA
 ```
 
 - The token's `iss` must exactly match a configured issuer; `aud` must
-  contain one of its `audiences` (empty list accepts any — dev only).
+  contain one of its `audiences`. The broker does not start with an issuer
+  that lists none.
   JWKS documents are cached per `jwks_url` for 1h.
 - K8s ServiceAccount tokens (`sub = "system:serviceaccount:<ns>:<sa>"`)
   map to principal `k8s:<ns>/<sa>` — identical shape to SPIFFE-derived
@@ -231,7 +232,7 @@ Prefer: wait=30                     # hold for up to N seconds (default and max 
 
 The approval covers the method, host, path, query, body, and every header that can change what the request does, such as `Stripe-Account`. Tracing, caching, and client-identification headers and `Idempotency-Key` are left out, so an SDK can retry.
 
-The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. On success the response carries `X-Keyden-Approval-Id`; the bound grant is single-use. `412` = approval denied/expired; `429` = wait cap or queue full.
+The gateway parks the request, fires `approval.requested` (webhook + Slack card), and resumes on quorum. An approved call's response carries `X-Keyden-Approval-Id`, and the approval works once. `412` = approval denied/expired; `429` = wait cap or queue full.
 
 **Receipts**: `X-Keyden-Receipt` is a compact JWS that says who called, what exactly was sent, which rule and which people allowed it, and what became of it. It holds hashes, never values. [RFC-0006](docs/rfc/0006-approvals-and-receipts.md) defines it, with test vectors.
 
@@ -266,7 +267,7 @@ ANY    /r/{host}/{path...}
 
 `POST /v1/sessions` requires `Idempotency-Key`. Body: `{ "services": ["stripe"], "ttl": "1h", "label": "claude" }`. Empty `services` snapshots every registered alias. Response includes the token once and a `run_plan` of base-URL env vars and `keyden-managed` placeholders. The token is secret material and is not cached; replaying the same key returns `409`. Labels are at most 64 characters and reject control or invisible characters.
 
-`GET /v1/sessions` lists sessions started by the caller (`limit`, `starting_after`, `status=live|active|paused|ended|expired|all`). `PATCH` accepts `{ "label": "..." }` and/or `{ "ttl": "15m" }` / `{ "expires_at": <unix> }`. Lifetime cannot pass 8h from create. Pause makes the token fail closed with `SESSION_PAUSED` until resume. A session may lose a service; it cannot gain one. Operators use the matching `/admin/v1/sessions` routes (`sessions:read` / `sessions:write`). `/r/{host}/...` is the address form of `/p/{service}`: Keyden maps the vendor host to the registered alias and runs the same firewall. `POST /v1/check` dry-runs policy for one service call and never fetches the secret. GraphQL bodies on a `graphql` path are classified as `/graphql/query` or `/graphql/mutation` for `access.actions`. `GET /admin/v1/audit` accepts `session_id`.
+`GET /v1/sessions` lists sessions started by the caller (`limit`, `starting_after`, `status=live|active|paused|ended|expired|all`). `PATCH` accepts `{ "label": "..." }` and/or `{ "ttl": "15m" }` / `{ "expires_at": <unix> }`. Lifetime cannot pass 8h from create. Pause makes the token fail closed with `SESSION_PAUSED` until resume. A session may lose a service; it cannot gain one. Operators use the matching `/admin/v1/sessions` routes (`sessions:read` / `sessions:write`). `/r/{host}/...` is the address form of `/p/{service}`: Keyden maps the vendor host to the registered alias and runs the same firewall. `POST /v1/check` gives the answer that one service call would get now, including the kill switch, allowed hosts, and quotas. It never fetches the secret and counts against no limit. GraphQL bodies on a `graphql` path are classified as `/graphql/query` or `/graphql/mutation` for `access.actions`. `GET /admin/v1/audit` accepts `session_id`, and `exclude_event` with event names to leave out, separated by commas.
 
 ### 2.3b Admin: services & Slack
 
@@ -298,8 +299,6 @@ DELETE /v1/console/session          # sign out
 ```
 
 Slack approval cards post to `KEYDEN_SLACK_CHANNEL` on `approval.requested`; `Approve`/`Deny` buttons hit `/slack/interactions` (HMAC-verified, 5-min replay window). Configure via `KEYDEN_SLACK_SIGNING_SECRET`, `KEYDEN_SLACK_BOT_TOKEN`, `KEYDEN_SLACK_USER_MAP`.
-
-### 2.4 GetMetadata
 
 ### 2.5 Approvals
 
@@ -499,7 +498,7 @@ Emergency access when normal authN/policy is broken (IdP outage, broker bug). Sp
 ## 11. What the API Deliberately Does NOT Have
 
 - ❌ No endpoint returns a secret value in a list or bulk operation
-- ❌ No endpoint accepts a secret value for storage (v1 is read-only against backends; writing comes Phase 1.5)
+- ❌ No admin endpoint returns a secret value. The service endpoints (§2.3b) accept one and write it to the configured backend
 - ❌ No "get all secrets for environment" — forces least-privilege thinking
 - ❌ No admin endpoint that bypasses policy — break-glass (§10) is separate, dual-approved, time-boxed, and hyper-audited
 - ❌ No polling-only approval flow as the *only* option — webhooks exist, but `GET /v1/approvals/{id}` remains for simple clients
