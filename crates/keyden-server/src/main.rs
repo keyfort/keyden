@@ -188,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
 
     let serve = async {
         if config.tls_enabled() {
-            let mtls = MtlsListener::bind(listener, load_tls(&config)?).await;
+            let mtls = MtlsListener::new(listener, load_tls(&config)?);
             tracing::info!("TLS enabled: client certificates are accepted as identity");
             axum::serve(
                 mtls,

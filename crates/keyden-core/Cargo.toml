@@ -24,7 +24,6 @@ ed25519-dalek.workspace = true
 base64.workspace = true
 rand.workspace = true
 uuid.workspace = true
-rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 ipnet.workspace = true
 async-trait.workspace = true
@@ -35,7 +34,6 @@ tokio.workspace = true
 uuid.workspace = true
 keyden-pki = { path = "../keyden-pki", version = "0.1.0" }
 rcgen.workspace = true
-rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 ipnet.workspace = true
 rsa = "0.10"

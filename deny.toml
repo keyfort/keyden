@@ -6,11 +6,6 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-# rustls-pemfile: unmaintained but stable PEM parser; no maintained drop-in
-#   (rustls-pki-types pem feature) covers all our key types yet.
-ignore = [
-    "RUSTSEC-2025-0134",
-]
 
 [licenses]
 allow = [

@@ -72,6 +72,9 @@ pub(crate) fn is_credential_env(name: &str) -> bool {
         "STRIPE_SECRET_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
+        // Not a key, but whoever can reach it can sign in with every key
+        // that it holds.
+        "SSH_AUTH_SOCK",
     ];
     if EXACT.iter().any(|k| *k == upper) {
         return true;

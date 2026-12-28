@@ -14,6 +14,16 @@ Before 1.0, a minor version can contain breaking changes.
   default. `keyden service reload` accepts the new definition
 - A list from an MCP server that Keyden cannot read is withheld. It was passed
   to the agent without checks
+- A client that opens a TLS connection and stays silent no longer keeps others
+  out. Handshakes run beside each other and have 10 seconds
+- `keyden run` hides `SSH_AUTH_SOCK`, which lets a command sign in with your SSH
+  keys. Pass `--keep-env SSH_AUTH_SOCK` for an agent that pushes over SSH
+- The starter policy for Slack lists the methods that read. A method that writes
+  waits for approval whatever the HTTP method, and everything else is refused
+- The keychain no longer goes through `zbus` (RUSTSEC-2026-0724). Stored keys
+  stay where they are
+- The Helm chart sets a seccomp profile, mounts no Kubernetes token, and can
+  create a NetworkPolicy
 - `keyden approve --yes` needs the id of the request, so it cannot approve one
   that arrived after you looked
 

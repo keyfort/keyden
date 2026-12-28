@@ -72,9 +72,19 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
   fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+
+# Who may reach the broker. Off by default, because it needs a network plugin
+# that enforces NetworkPolicy and the labels of your own workloads.
+networkPolicy:
+  enabled: false
+  # Peers that may connect, such as:
+  #  - podSelector: { matchLabels: { keyden-client: "true" } }
+  from: []

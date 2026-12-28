@@ -37,7 +37,7 @@ async fn certificates_identify_callers_and_their_absence_grants_nothing() {
     let app = build_router(Arc::new(state));
     tokio::spawn(async move {
         axum::serve(
-            MtlsListener::bind(listener, tls).await,
+            MtlsListener::new(listener, tls),
             app.into_make_service_with_connect_info::<MtlsConnectInfo>(),
         )
         .await
@@ -56,6 +56,12 @@ async fn certificates_identify_callers_and_their_absence_grants_nothing() {
         b.build().unwrap()
     };
     let url = |path: &str| format!("https://localhost:{port}{path}");
+
+    // Clients that connect and say nothing do not hold up the others.
+    let mut silent = Vec::new();
+    for _ in 0..8 {
+        silent.push(tokio::net::TcpStream::connect(("127.0.0.1", port)).await);
+    }
 
     let anonymous = client(None);
     for (path, status) in [("/healthz", 200), ("/v1/whoami", 401), ("/metrics", 200)] {

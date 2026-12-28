@@ -21,7 +21,6 @@ rpassword = "7"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 serde_json.workspace = true
 anyhow.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true
 time.workspace = true

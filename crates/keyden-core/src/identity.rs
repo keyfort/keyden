@@ -194,10 +194,12 @@ mod tests {
                 ],
             )
             .unwrap();
-        let ders: Vec<_> = rustls_pemfile::certs(&mut leaf.cert_pem.as_bytes())
-            .collect::<Result<_, _>>()
+        let der =
+            <rustls_pki_types::CertificateDer as rustls_pki_types::pem::PemObject>::from_pem_slice(
+                leaf.cert_pem.as_bytes(),
+            )
             .unwrap();
-        let p = principal_from_cert_der(&ders[0]).unwrap();
+        let p = principal_from_cert_der(&der).unwrap();
         assert_eq!(p.id, "spiffe://keyden.dev/ns/ml/sa/trainer");
         assert_eq!(p.principal_type, PrincipalType::Workload);
         assert_eq!(
