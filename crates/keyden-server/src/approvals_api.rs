@@ -27,6 +27,7 @@ use axum::{
     Json,
 };
 use keyden_core::audit::AuditEvent;
+use keyden_core::session::is_or_belongs_to;
 use keyden_core::{
     approvals::{unix_now, Approval, ApprovalError, ApprovalStatus},
     policy::{self, Delivery, EvalContext},
@@ -342,7 +343,7 @@ pub async fn get_approval(
         .ok_or_else(|| not_found(&ctx.request_id, "approval not found"))?;
     // Requester or a listed approver may view; everyone else gets 404
     // (don't leak existence).
-    let allowed = approval.requester.id == ctx.principal.id
+    let allowed = is_or_belongs_to(&approval.requester.id, &ctx.principal.id)
         || approval
             .approvers
             .iter()
@@ -429,7 +430,7 @@ pub async fn list_my_approvals(
     let items: Vec<serde_json::Value> = store
         .list(status)
         .into_iter()
-        .filter(|a| a.requester.id == ctx.principal.id)
+        .filter(|a| is_or_belongs_to(&a.requester.id, &ctx.principal.id))
         .map(|a| approval_json(a, &ctx.principal))
         .collect();
     Ok(Json(serde_json::json!({

@@ -20,7 +20,7 @@ pub(crate) async fn inactive(
     ctx: &RequestContext,
     secret_ref: Option<&SecretRef>,
 ) -> Option<(&'static str, String)> {
-    if state.disabled.lock().await.contains(&ctx.principal.id) {
+    if state.disabled.lock().await.covers(&ctx.principal.id) {
         let reason = format!("principal '{}' is disabled", ctx.principal.id);
         return Some(("PRINCIPAL_DISABLED", reason));
     }

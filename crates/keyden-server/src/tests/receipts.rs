@@ -323,3 +323,69 @@ async fn a_search_says_when_it_could_not_look() {
     std::fs::create_dir(&log).unwrap();
     assert_eq!(search().await.status(), 500);
 }
+
+#[tokio::test]
+async fn each_agent_has_its_own_identity() {
+    // Only the agent named `claude` may read.
+    let rules = rule("reads", "allow", "GET 127.0.0.1/*", "").replace(
+        "{type: agent}",
+        "{type: agent, attributes: {agent: [\"claude\"]}}",
+    );
+    let t = &Target::start(&rules, BEARER, true).await;
+    let start = &|credential: String, agent: &str| {
+        t.http
+            .post(format!("{}/v1/sessions", t.base))
+            .bearer_auth(credential)
+            .header("idempotency-key", uuid::Uuid::now_v7().to_string())
+            .json(&json!({ "agent": agent }))
+            .send()
+    };
+    let agent = &|| t.creds.agent.expose_str().unwrap().to_string();
+    let session = |agent_name: &'static str| async move {
+        let body: Value = start(agent(), agent_name)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["token"].as_str().unwrap().to_string()
+    };
+    let (claude, codex) = (session("claude").await, session("codex").await);
+    let get = |token: String| async move {
+        let url = format!("{}/p/api/a", t.base);
+        let call = t.http.get(url).header("x-keyden-token", token);
+        call.send().await.unwrap().status()
+    };
+    assert_eq!(get(claude.clone()).await, 200);
+    assert_eq!(get(codex.clone()).await, 403);
+    assert_eq!(
+        t.query("principal_id=agent:local%23codex&decision=deny")
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(
+        t.query("principal_id=agent:local&decision=deny")
+            .await
+            .len(),
+        1
+    );
+
+    // Stopping one agent leaves the others alone. Stopping who started them
+    // stops all.
+    let set = |id: &'static str, verb: &'static str| {
+        t.operator("POST", &format!("/admin/v1/principals/{id}/{verb}"))
+            .json(&json!({}))
+            .send()
+    };
+    set("agent:local%23codex", "disable").await.unwrap();
+    assert_eq!(get(claude.clone()).await, 200);
+    set("agent:local", "disable").await.unwrap();
+    assert_eq!(get(claude.clone()).await, 403);
+    set("agent:local", "enable").await.unwrap();
+    assert_eq!(get(claude).await, 200);
+
+    assert_eq!(start(agent(), "a#b").await.unwrap().status(), 422);
+    let operator = t.creds.operator.expose_str().unwrap().to_string();
+    assert_eq!(start(operator, "claude").await.unwrap().status(), 400);
+}

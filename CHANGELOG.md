@@ -30,6 +30,11 @@ Before 1.0, a minor version can contain breaking changes.
   that arrived after you looked
 
 ### Added
+- Each agent has an identity of its own, such as `agent:local#claude`, from the
+  command's name or `keyden run --agent NAME`. Rules can match it with the
+  attribute `agent`, and `keyden principal disable` can stop one agent.
+  Disabling `agent:local` still stops all of them, and a search for it finds
+  all of them
 - `keyden service reload` loads changes made to `services.yaml`
 - An approved call's response names the approval in `X-Keyden-Approval-Id`, as
   the API documentation says

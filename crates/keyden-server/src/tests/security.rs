@@ -16,7 +16,7 @@ pub(super) struct Seen {
 
 pub(super) struct Target {
     pub(super) base: String,
-    creds: LocalCredentials,
+    pub(super) creds: LocalCredentials,
     seen: Arc<StdMutex<Vec<Seen>>>,
     pub(super) session: String,
     pub(super) http: reqwest::Client,

@@ -1,6 +1,7 @@
 //! Command-line definitions.
 
 use clap::{Args, Parser, Subcommand, ValueHint};
+use keyden_core::session::AgentName;
 use std::path::PathBuf;
 
 /// Grouped by what a person is trying to do. A test keeps this in step
@@ -139,6 +140,10 @@ pub(crate) enum Command {
         /// Name for this session in the console and audit log
         #[arg(long)]
         label: Option<String>,
+        /// Which agent this is, for policies, approvals, and the kill switch
+        /// [default: the command's name]
+        #[arg(long, value_name = "NAME", value_parser = agent_name)]
+        agent: Option<AgentName>,
         /// Directory to run in
         #[arg(long, value_hint = ValueHint::DirPath)]
         workdir: Option<PathBuf>,
@@ -172,6 +177,9 @@ pub(crate) enum Command {
         /// JSON body, for policies that look at it
         #[arg(long)]
         body: Option<String>,
+        /// Answer for this agent, as in `keyden run --agent`
+        #[arg(long, value_name = "NAME", value_parser = agent_name)]
+        agent: Option<AgentName>,
     },
     /// List, pause, and end agent sessions
     #[command(subcommand)]
@@ -260,6 +268,10 @@ pub(crate) enum Command {
     /// Print a shell completion script
     #[command(after_help = "Example:\n  keyden completions zsh > ~/.zfunc/_keyden")]
     Completions { shell: clap_complete::Shell },
+}
+
+fn agent_name(name: &str) -> Result<AgentName, String> {
+    name.to_string().try_into()
 }
 
 #[derive(Args)]

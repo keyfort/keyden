@@ -52,11 +52,97 @@ pub enum SessionError {
     Validation(String),
 }
 
+/// Separates a starter from the agent it named: `agent:local#claude`. SPIFFE
+/// ids cannot contain it, so a named agent is never mistaken for a workload.
+const AGENT_SEPARATOR: char = '#';
+/// The attribute that policies match for a named agent.
+pub const AGENT_ATTRIBUTE: &str = "agent";
+const MAX_AGENT_NAME: usize = 32;
+
+/// What a person calls one of their agents, such as `claude`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AgentName(String);
+
+impl AgentName {
+    /// The name for a program, if one can be made from it.
+    #[must_use]
+    pub fn for_program(program: &str) -> Option<Self> {
+        let name: String = program
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if is_name_char(c) { c } else { '-' })
+            .take(MAX_AGENT_NAME)
+            .collect();
+        name.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_string()
+            .try_into()
+            .ok()
+    }
+
+    /// The identity of this agent when `starter` runs it.
+    #[must_use]
+    pub fn started_by(&self, starter: &Principal) -> Principal {
+        let mut agent = starter.clone();
+        agent.id = format!("{}{AGENT_SEPARATOR}{}", starter.id, self.0);
+        agent
+            .attributes
+            .insert(AGENT_ATTRIBUTE.into(), self.0.clone());
+        agent
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')
+}
+
+impl TryFrom<String> for AgentName {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        let valid = (1..=MAX_AGENT_NAME).contains(&name.len())
+            && name.chars().all(is_name_char)
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        if valid {
+            Ok(Self(name))
+        } else {
+            Err(format!(
+                "an agent name has up to {MAX_AGENT_NAME} lowercase letters, digits, '-', '_', or '.', \
+                 and starts with a letter or digit"
+            ))
+        }
+    }
+}
+
+impl From<AgentName> for String {
+    fn from(name: AgentName) -> Self {
+        name.0
+    }
+}
+
+/// Whether `id` is `caller`, or an agent that `caller` started.
+#[must_use]
+pub fn is_or_belongs_to(id: &str, caller: &str) -> bool {
+    id == caller
+        || id
+            .split_once(AGENT_SEPARATOR)
+            .is_some_and(|(starter, _)| starter == caller)
+}
+
 /// Public session record. Never contains the raw token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    /// Who started the session, and may manage it.
     pub principal: Principal,
+    /// Which of the starter's agents runs in it.
+    #[serde(default)]
+    pub agent: Option<AgentName>,
     pub services: Vec<String>,
     pub label: Option<String>,
     pub created_at: u64,
@@ -71,6 +157,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// Who calls made in this session come from.
+    #[must_use]
+    pub fn caller(&self) -> Principal {
+        match &self.agent {
+            Some(agent) => agent.started_by(&self.principal),
+            None => self.principal.clone(),
+        }
+    }
+
     /// True when the session has not ended and has not expired.
     #[must_use]
     pub fn is_open(&self, now: u64) -> bool {
@@ -176,6 +271,7 @@ impl SessionStore {
     pub fn create(
         &mut self,
         principal: Principal,
+        agent: Option<AgentName>,
         services: Vec<String>,
         ttl_secs: u64,
         label: Option<String>,
@@ -203,6 +299,7 @@ impl SessionStore {
         let session = Session {
             id: id.clone(),
             principal,
+            agent,
             services,
             label,
             created_at: now,
@@ -546,7 +643,13 @@ mod tests {
     fn create_lookup_and_end() {
         let mut store = SessionStore::new();
         let created = store
-            .create(principal(), vec!["stripe".into()], 60, Some("run".into()))
+            .create(
+                principal(),
+                None,
+                vec!["stripe".into()],
+                60,
+                Some("run".into()),
+            )
             .unwrap();
         assert!(created.token_str().starts_with(TOKEN_PREFIX));
         let got = store.lookup_token(created.token_str()).unwrap();
@@ -572,6 +675,7 @@ mod tests {
         let created = store
             .create(
                 principal(),
+                None,
                 vec!["stripe".into(), "github".into()],
                 60,
                 Some("run".into()),
@@ -594,6 +698,7 @@ mod tests {
         let created = store
             .create(
                 principal(),
+                None,
                 vec!["stripe".into(), "github".into()],
                 120,
                 Some("run".into()),
@@ -622,6 +727,7 @@ mod tests {
         assert!(store
             .create(
                 principal(),
+                None,
                 vec!["stripe".into()],
                 60,
                 Some("bad\u{200B}name".into())
@@ -630,6 +736,7 @@ mod tests {
         assert!(store
             .create(
                 principal(),
+                None,
                 vec!["stripe".into()],
                 60,
                 Some("a".repeat(MAX_LABEL_CHARS + 1))
@@ -642,7 +749,7 @@ mod tests {
     fn debug_redacts_raw_token() {
         let mut store = SessionStore::new();
         let created = store
-            .create(principal(), vec!["stripe".into()], 60, None)
+            .create(principal(), None, vec!["stripe".into()], 60, None)
             .unwrap();
         let rendered = format!("{created:?}");
         assert!(!rendered.contains(created.token_str()));
@@ -655,7 +762,7 @@ mod tests {
     fn stored_hash_is_peppered_hmac_not_raw_sha256() {
         let mut store = SessionStore::new();
         let created = store
-            .create(principal(), vec!["stripe".into()], 60, None)
+            .create(principal(), None, vec!["stripe".into()], 60, None)
             .unwrap();
         let stored = store.stored_hash(&created.session.id).unwrap();
         let unsalted = hex::encode(Sha256::digest(created.token_str().as_bytes()));
@@ -682,7 +789,7 @@ mod tests {
     fn get_drops_expired_sessions() {
         let mut store = SessionStore::new();
         let created = store
-            .create(principal(), vec!["stripe".into()], 1, None)
+            .create(principal(), None, vec!["stripe".into()], 1, None)
             .unwrap();
         store
             .by_id
@@ -696,9 +803,15 @@ mod tests {
     #[test]
     fn rejects_empty_services_and_overlong_ttl() {
         let mut store = SessionStore::new();
-        assert!(store.create(principal(), vec![], 60, None).is_err());
+        assert!(store.create(principal(), None, vec![], 60, None).is_err());
         assert!(store
-            .create(principal(), vec!["stripe".into()], MAX_TTL_SECS + 1, None)
+            .create(
+                principal(),
+                None,
+                vec!["stripe".into()],
+                MAX_TTL_SECS + 1,
+                None
+            )
             .is_err());
     }
 
@@ -710,5 +823,34 @@ mod tests {
         assert!(!looks_like_jwt("keyden-managed"));
         assert!(is_session_token("kd_sess_abc"));
         assert!(!is_session_token("kd_sess_"));
+    }
+
+    #[test]
+    fn a_named_agent_is_its_own_caller_and_belongs_to_its_starter() {
+        let agent = AgentName::for_program("Claude Code").unwrap();
+        assert_eq!(agent.as_str(), "claude-code");
+        let mut store = SessionStore::new();
+        let created = store
+            .create(principal(), Some(agent), vec!["stripe".into()], 60, None)
+            .unwrap();
+        let starter = principal().id;
+        let caller = created.session.caller();
+        assert_eq!(caller.id, format!("{starter}#claude-code"));
+        assert_eq!(caller.attributes[AGENT_ATTRIBUTE], "claude-code");
+        assert_eq!(created.session.principal.id, starter);
+
+        assert!(is_or_belongs_to(&caller.id, &starter));
+        assert!(is_or_belongs_to(&starter, &starter));
+        assert!(!is_or_belongs_to(&starter, &caller.id));
+        assert!(!is_or_belongs_to(&format!("{starter}x"), &starter));
+    }
+
+    #[test]
+    fn agent_names_cannot_forge_an_identity() {
+        for bad in ["", "a#b", "A", "a b", "-a", "a/b", "é", &"a".repeat(33)] {
+            assert!(AgentName::try_from(bad.to_string()).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<AgentName>("\"a#b\"").is_err());
+        assert_eq!(AgentName::for_program("..."), None);
     }
 }

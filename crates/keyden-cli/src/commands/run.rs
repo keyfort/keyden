@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
+use keyden_core::session::AgentName;
 use keyden_types::SecretValue;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -325,6 +326,7 @@ pub(crate) struct Options {
     pub(crate) services: Vec<String>,
     pub(crate) ttl: Option<String>,
     pub(crate) label: Option<String>,
+    pub(crate) agent: Option<AgentName>,
     pub(crate) workdir: Option<PathBuf>,
     /// Credential variables the command may see after all.
     pub(crate) keep_env: Vec<String>,
@@ -340,6 +342,7 @@ pub(crate) async fn run(
         services,
         ttl,
         label,
+        agent,
         workdir,
         keep_env,
         isolate,
@@ -347,8 +350,12 @@ pub(crate) async fn run(
     // Before a session exists, so a mistake here leaves nothing behind.
     let program = super::isolate::Program::new(&command, isolate)?;
     let client = BrokerClient::caller(url)?;
-    let label = label.or_else(|| program_name(&command[0]));
-    let mut body = serde_json::json!({ "services": services, "label": label });
+    let program_name = program_name(&command[0]);
+    // On a shared broker the caller has an identity of its own.
+    let agent = agent
+        .or_else(|| AgentName::for_program(program_name.as_deref()?).filter(|_| client.is_local()));
+    let label = label.or(program_name);
+    let mut body = serde_json::json!({ "services": services, "label": label, "agent": agent });
     if let Some(ttl) = ttl {
         body["ttl"] = serde_json::Value::String(ttl);
     }

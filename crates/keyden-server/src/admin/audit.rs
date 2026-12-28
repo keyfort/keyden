@@ -9,6 +9,7 @@ use axum::Json;
 use keyden_core::audit::{AuditEvent, OUTCOME};
 use keyden_core::audit_log;
 use keyden_core::policy;
+use keyden_core::session::is_or_belongs_to;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -86,9 +87,11 @@ pub async fn list_audit(
                     .exclude_event
                     .as_deref()
                     .is_some_and(|names| names.split(',').any(|n| n == ev.event))
-                && q.principal_id
-                    .as_deref()
-                    .is_none_or(|p| ev.principal_id.as_deref() == Some(p))
+                && q.principal_id.as_deref().is_none_or(|p| {
+                    ev.principal_id
+                        .as_deref()
+                        .is_some_and(|id| is_or_belongs_to(id, p))
+                })
                 && q.session_id
                     .as_deref()
                     .is_none_or(|sid| ev.extra.get("session_id").map(String::as_str) == Some(sid))

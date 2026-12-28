@@ -1,6 +1,7 @@
 //! The `/p/{service}` data path: authorize, inject, dispatch, stream.
 
 use crate::access::decision_with_grant;
+use crate::authn::CallerAuth;
 use crate::error::{
     api_error, backend_failed, conflict, forbidden, internal, invalid, not_found, ApiError,
 };
@@ -29,6 +30,7 @@ use axum::{
 };
 use keyden_connectors::ConnectorError;
 use keyden_core::payload::Payload;
+use keyden_core::session::AgentName;
 use keyden_core::{
     policy::{self, Delivery, EvalContext},
     token::GrantScope,
@@ -131,16 +133,24 @@ pub struct CheckRequest {
     pub path: String,
     #[serde(default)]
     pub body: Option<serde_json::Value>,
+    /// Answer for this agent. A session answers for its own.
+    #[serde(default)]
+    pub agent: Option<AgentName>,
 }
 
 /// `POST /v1/check` — dry-run policy for one `/p` call. Does not fetch
 /// or inject a secret.
 pub async fn check(
     State(state): State<Arc<AppState>>,
-    Extension(ctx): Extension<RequestContext>,
+    Extension(mut ctx): Extension<RequestContext>,
+    Extension(caller): Extension<CallerAuth>,
     Extension(session): Extension<Option<crate::sessions_api::SessionScope>>,
     Json(body): Json<CheckRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::sessions_api::allow_agent_name(&ctx.request_id, caller, body.agent.as_ref())?;
+    if let Some(agent) = &body.agent {
+        ctx.principal = agent.started_by(&ctx.principal);
+    }
     if let Some(scope) = session.as_ref() {
         if !scope.allows(&body.service) {
             return Err(forbidden(

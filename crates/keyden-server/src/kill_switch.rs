@@ -27,6 +27,13 @@ impl DisabledStore {
         self.ids.contains(id)
     }
 
+    /// Whether a caller is stopped, itself or through whoever started it.
+    pub(crate) fn covers(&self, id: &str) -> bool {
+        self.ids
+            .iter()
+            .any(|stopped| keyden_core::session::is_or_belongs_to(id, stopped))
+    }
+
     pub(crate) fn list(&self) -> Vec<String> {
         self.ids.iter().cloned().collect()
     }

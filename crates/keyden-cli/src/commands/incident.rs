@@ -181,7 +181,7 @@ pub(crate) async fn principal(url: Option<&str>, cmd: PrincipalCmd) -> anyhow::R
         PrincipalCmd::Disable { id } => {
             let resp = client
                 .post(
-                    &format!("/admin/v1/principals/{id}/disable"),
+                    &format!("/admin/v1/principals/{}/disable", urlencode(&id)),
                     serde_json::json!({}),
                 )
                 .await?;
@@ -200,7 +200,7 @@ pub(crate) async fn principal(url: Option<&str>, cmd: PrincipalCmd) -> anyhow::R
         PrincipalCmd::Enable { id } => {
             let resp = client
                 .post(
-                    &format!("/admin/v1/principals/{id}/enable"),
+                    &format!("/admin/v1/principals/{}/enable", urlencode(&id)),
                     serde_json::json!({}),
                 )
                 .await?;

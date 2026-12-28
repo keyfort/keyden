@@ -110,6 +110,27 @@ such as an attribute that the caller does not have, does not match.
 | `when.time` | A daily window in UTC, as `HH:MM-HH:MM`. `22:00-06:00` runs past midnight |
 | `when.body` | Tests on fields of the body. See below |
 
+### Rules for one agent
+
+`keyden run` gives each agent an identity of its own, such as
+`agent:local#claude`. The name is the command's, or the one you pass with
+`--agent`. Policies see it as the attribute `agent`:
+
+```yaml
+- name: claude-reads-customers
+  effect: allow
+  when:
+    principal: { type: agent, attributes: { agent: ["claude"] } }
+  access:
+    secrets: ["keychain/stripe"]
+    operations: ["read"]
+    delivery: ["proxy"]
+    actions: ["GET api.stripe.com/v1/customers/*"]
+```
+
+Only the person at this machine can name an agent. On a shared broker, callers
+have an identity from their certificate or token instead.
+
 ### What it covers
 
 | Field | Meaning |
