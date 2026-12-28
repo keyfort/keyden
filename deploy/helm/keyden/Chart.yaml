@@ -3,8 +3,8 @@ name: keyden
 description: Keyden — credential broker for AI agents and workloads
   (least-privilege secret access, approval workflows, audit)
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
 keywords:
   - secrets
   - credentials

@@ -12,9 +12,9 @@ name = "keyden-server"
 path = "src/main.rs"
 
 [dependencies]
-keyden-types = { path = "../keyden-types", version = "0.1.0" }
-keyden-core = { path = "../keyden-core", version = "0.1.0" }
-keyden-connectors = { path = "../keyden-connectors", version = "0.1.0" }
+keyden-types = { path = "../keyden-types", version = "0.2.0" }
+keyden-core = { path = "../keyden-core", version = "0.2.0" }
+keyden-connectors = { path = "../keyden-connectors", version = "0.2.0" }
 axum.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -39,7 +39,7 @@ rust-embed = "8"
 mime_guess = "2"
 
 [dev-dependencies]
-keyden-pki = { path = "../keyden-pki", version = "0.1.0" }
+keyden-pki = { path = "../keyden-pki", version = "0.2.0" }
 
 [features]
 # A plain `cargo build` has the same backends as a release.

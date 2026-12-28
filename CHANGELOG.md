@@ -6,6 +6,26 @@ Before 1.0, a minor version can contain breaking changes.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+`gh` and `git` work unmodified, approvals say in plain words what a request
+does, and several gaps found while testing 0.1.0 are closed. Everyone on 0.1.0
+should upgrade.
+
+### Upgrading from 0.1.0
+- After you install it, run `keyden stop` and then `keyden start`. Until then
+  the broker from 0.1.0 keeps running, without these fixes
+- Your services, keys, policies, waiting approvals, and audit log carry over
+- Then run `keyden doctor`. If you added GitHub or Slack, it says how to
+  replace the starter policy that 0.1.0 wrote
+- A request that was approved but had not run needs a new approval, because each
+  agent now has a name of its own
+- On Linux, install bubblewrap first. `keyden run` needs it, or
+  `--no-isolation`
+- MCP tools are pinned by default. After a server changes a tool, accept it with
+  `keyden service reload`
+- Scripts that run `keyden approve --yes` must pass the request's id
+
 ### Security
 - On Linux without bubblewrap, `keyden run` stops instead of starting a command
   that can read `~/.keyden`. Install bubblewrap, or pass `--no-isolation`
@@ -78,6 +98,15 @@ Before 1.0, a minor version can contain breaking changes.
   not, and it said that they did
 - The README no longer offers a Homebrew tap that does not exist yet
 
+### Known limits
+- `keyden run` is a guard rail, not a sandbox
+- Tools with a fixed address, other than `gh` and `git`, do not go through
+  Keyden yet
+- The Mac binaries are not notarized by Apple. macOS can refuse one that was
+  downloaded with a browser. `install.sh` is not affected
+- Emergency access does not work with the starter policies
+- The SDKs are not on npm or crates.io yet
+
 ## [0.1.0] - 2026-12-27
 
 The first release. Keyden lets an AI agent use an API without holding its key.
@@ -127,5 +156,6 @@ for it, adds the key, and signs a receipt.
 - Emergency access does not work with the starter policies
 - The SDKs are not on npm or crates.io yet
 
-[Unreleased]: https://github.com/keyfort/keyden/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/keyfort/keyden/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/keyfort/keyden/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/keyfort/keyden/releases/tag/v0.1.0
