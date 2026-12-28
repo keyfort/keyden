@@ -17,7 +17,7 @@ keyden-core = { path = "../keyden-core", version = "0.2.0" }
 keyden-pki = { path = "../keyden-pki", version = "0.2.0" }
 clap.workspace = true
 clap_complete = "4"
-rpassword = "7"
+rpassword = "8"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 serde_json.workspace = true
 anyhow.workspace = true
