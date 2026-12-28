@@ -50,8 +50,8 @@ Before 1.0, a minor version can contain breaking changes.
 
 ### Changed
 - The starter policy for GitHub lets agents read through GraphQL, as `gh` does.
-  A setup from 0.1.0 keeps its old policy until you remove the service and add it
-  again
+  `keyden doctor` says when a service still has a policy from 0.1.0 that has been
+  corrected since, and how to replace it. This matters for GitHub and Slack
 - Starter policies give an approved request 15 minutes to run, up from 5
 - `keyden audit query` prints a table that says what was called and why it was
   refused. Plain HTTP requests, and the entry written before each call, need

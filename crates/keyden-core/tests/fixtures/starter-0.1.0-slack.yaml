@@ -1,0 +1,46 @@
+# Starter policy for slack, written by Keyden. Edit it to fit.
+# Agents may read. Each write waits for you to approve that exact
+# request. Deletes are refused.
+policyVersion: 1
+name: service-slack
+rules:
+  - name: slack-reads
+    effect: allow
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/slack"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "GET slack.com/api/*"
+        - "HEAD slack.com/api/*"
+  - name: slack-writes
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/slack"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "POST slack.com/api/*"
+        - "PUT slack.com/api/*"
+        - "PATCH slack.com/api/*"
+      approvers: ["role:operator"]
+      min_approvals: 1
+      ttl: 5m
+      approval_binding: exact_request
+  - name: slack-deletes
+    effect: deny
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/slack"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "DELETE slack.com/api/*"

@@ -42,16 +42,70 @@ pub fn file_name(service: &str) -> String {
     format!("service-{service}.yaml")
 }
 
-/// Render the starter policy for one service. `path_prefix` is the
-/// upstream's own path, empty for most APIs.
-#[must_use]
-pub fn render(
-    service: &str,
-    host: &str,
-    path_prefix: &str,
-    secret_ref: &SecretRef,
-    kind: StarterKind,
-) -> String {
+/// How long an approved request may take to arrive.
+const APPROVAL_TTL: &str = "15m";
+
+/// What a starter policy is written for.
+#[derive(Debug, Clone, Copy)]
+pub struct Starter<'a> {
+    pub service: &'a str,
+    pub host: &'a str,
+    /// The upstream's own path, empty for most APIs.
+    pub path_prefix: &'a str,
+    pub secret_ref: &'a SecretRef,
+    pub kind: StarterKind,
+}
+
+/// What became of a starter policy since Keyden wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// As this version writes it.
+    Current,
+    /// As 0.1.0 wrote it, with rules that have since been corrected.
+    Outdated,
+    /// Someone changed it, so it is theirs.
+    Edited,
+}
+
+impl Starter<'_> {
+    #[must_use]
+    pub fn render(self) -> String {
+        render(self, APPROVAL_TTL)
+    }
+
+    /// 0.1.0 treated an API with a list of its own like any REST API.
+    fn render_0_1_0(self, ttl: &str) -> String {
+        let kind = match self.kind {
+            StarterKind::Listed { .. } => StarterKind::Rest,
+            other => other,
+        };
+        render(Self { kind, ..self }, ttl)
+    }
+
+    #[must_use]
+    pub fn recognize(self, text: &str) -> Written {
+        let current = self.render();
+        // A shorter time alone is no reason to replace a policy.
+        if text == current
+            || (text == self.render_0_1_0("5m") && self.render_0_1_0(APPROVAL_TTL) == current)
+        {
+            Written::Current
+        } else if text == self.render_0_1_0("5m") {
+            Written::Outdated
+        } else {
+            Written::Edited
+        }
+    }
+}
+
+fn render(starter: Starter<'_>, ttl: &str) -> String {
+    let Starter {
+        service,
+        host,
+        path_prefix,
+        secret_ref,
+        kind,
+    } = starter;
     let base = format!("{host}{}", path_prefix.trim_end_matches('/'));
     let secret = secret_ref.as_full();
     let rule = |name: &str, effect: &str, actions: &[String], extra: &str| {
@@ -104,7 +158,7 @@ pub fn render(
                         "require_approval",
                         &writes,
                         &format!(
-                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: 15m\n      approval_binding: exact_request\n"
+                            "      approvers: [\"role:{OPERATOR_ROLE}\"]\n      min_approvals: 1\n      ttl: {ttl}\n      approval_binding: exact_request\n"
                         ),
                     ),
                     deny,
@@ -134,7 +188,14 @@ mod tests {
 
     fn decide(kind: StarterKind, ptype: PrincipalType, action: &str) -> DecisionKind {
         let secret = SecretRef::parse("keychain/stripe").unwrap();
-        let yaml = render("stripe", "api.stripe.com", "", &secret, kind);
+        let yaml = Starter {
+            service: "stripe",
+            host: "api.stripe.com",
+            path_prefix: "",
+            secret_ref: &secret,
+            kind,
+        }
+        .render();
         let file: policy::PolicyFile = serde_yaml::from_str(&yaml).unwrap();
         let files = [file];
         assert_eq!(policy::lint(&files), Vec::<String>::new());
@@ -246,5 +307,48 @@ mod tests {
             ),
             DecisionKind::Deny
         );
+    }
+
+    /// The fixtures were written by the published 0.1.0.
+    #[test]
+    fn policies_from_0_1_0_are_recognized() {
+        let slack = include_str!("../tests/fixtures/starter-0.1.0-slack.yaml");
+        let mock = include_str!("../tests/fixtures/starter-0.1.0-mock.yaml");
+        let listed = StarterKind::Listed {
+            reads: &["GET conversations.list"],
+            writes: &["* chat.*"],
+            deletes: &["* chat.delete"],
+        };
+        for (service, host, path_prefix, kind, text, expected) in [
+            (
+                "slack",
+                "slack.com",
+                "/api",
+                listed,
+                slack,
+                Written::Outdated,
+            ),
+            (
+                "mock",
+                "127.0.0.1",
+                "",
+                StarterKind::Rest,
+                mock,
+                Written::Current,
+            ),
+        ] {
+            let secret = SecretRef::parse(&format!("static/{service}")).unwrap();
+            let starter = Starter {
+                service,
+                host,
+                path_prefix,
+                secret_ref: &secret,
+                kind,
+            };
+            assert_eq!(starter.recognize(text), expected, "{service}");
+            assert_eq!(starter.recognize(&starter.render()), Written::Current);
+            let edited = text.replace("allow", "deny");
+            assert_eq!(starter.recognize(&edited), Written::Edited);
+        }
     }
 }

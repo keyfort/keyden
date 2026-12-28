@@ -4,7 +4,7 @@ use crate::egress::EgressPolicy;
 use crate::services::credential::{valid_inject_header_name, valid_inject_header_value};
 use crate::services::gateway::host_without_port;
 use keyden_core::policy;
-use keyden_core::starter_policy::StarterKind;
+use keyden_core::starter_policy::{Starter, StarterKind};
 use keyden_types::SecretRef;
 use serde::Deserialize;
 use serde_json::json;
@@ -227,18 +227,18 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    /// Starter policy text for this service.
-    pub(crate) fn starter_policy(&self, name: &str) -> String {
-        keyden_core::starter_policy::render(
-            name,
-            &self.host,
-            &self.path_prefix,
-            &self.secret_ref,
-            match self.protocol {
+    /// Starter policy for this service.
+    pub(crate) fn starter_policy<'a>(&'a self, name: &'a str) -> Starter<'a> {
+        Starter {
+            service: name,
+            host: &self.host,
+            path_prefix: &self.path_prefix,
+            secret_ref: &self.secret_ref,
+            kind: match self.protocol {
                 ServiceProtocol::Git => StarterKind::GIT,
                 _ => crate::app_catalog::starter_for_host(&self.host),
             },
-        )
+        }
     }
 
     /// Backend secret ref holding this service's credential material.
