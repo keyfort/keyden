@@ -181,6 +181,21 @@ async fn check_broker(url: Option<&str>, report: &mut Report) {
     for s in &services {
         let name = s["name"].as_str().unwrap_or("?");
         let at = s["secret_ref"].as_str().unwrap_or("?");
+        if s["starter_policy_outdated"] == true {
+            let oauth = if s["credential_type"] == "oauth" {
+                " --oauth"
+            } else {
+                ""
+            };
+            report.add(
+                Level::Warn,
+                format!("{name} has the policy that an earlier version wrote, which has since been corrected"),
+                format!(
+                    "run `keyden service remove {name}`, then \
+                     `keyden service add {name}{oauth} --secret-ref {at}`. The key stays where it is"
+                ),
+            );
+        }
         match s["secret"].as_str() {
             Some("found") => report.ok(format!("{name} has its key")),
             Some("connect") => report.add(

@@ -6,7 +6,8 @@ use crate::services::registry::{Service, ServiceRegistry};
 use crate::state::AppState;
 use axum::{http::HeaderMap, Json};
 use keyden_connectors::{Connector, ConnectorError};
-use keyden_core::{home, rbac::AdminPermission, starter_policy};
+use keyden_core::starter_policy::{self, Written};
+use keyden_core::{home, rbac::AdminPermission};
 use keyden_types::{RequestContext, SecretRef, SecretValue};
 use serde::Deserialize;
 use serde_json::json;
@@ -52,6 +53,7 @@ pub async fn admin_list_services(
                 .and_then(|n| state.services.read().unwrap().service(n));
             if let Some(service) = service {
                 row["secret"] = secret_status(&state, &ctx, &service).await.into();
+                row["starter_policy_outdated"] = has_outdated_policy(&state, &service, row).into();
             }
         }
     }
@@ -60,6 +62,19 @@ pub async fn admin_list_services(
         "data": data,
         "has_more": false,
     })))
+}
+
+/// Whether a service still has the policy that an earlier version wrote for
+/// it, and this version would write other rules.
+fn has_outdated_policy(state: &AppState, service: &Service, row: &serde_json::Value) -> bool {
+    let name = row["name"].as_str().unwrap_or_default();
+    std::fs::read_to_string(
+        state
+            .config
+            .policy_dir
+            .join(starter_policy::file_name(name)),
+    )
+    .is_ok_and(|text| service.starter_policy(name).recognize(&text) == Written::Outdated)
 }
 
 /// `POST /admin/v1/services/reload` — re-read `KEYDEN_SERVICES_FILE`
@@ -596,7 +611,7 @@ pub async fn admin_create_service(
             ));
         }
         let file = starter_policy::file_name(&name);
-        let content = service.starter_policy(&name);
+        let content = service.starter_policy(&name).render();
         // An existing file holds someone's edits, so it wins.
         let kept = state.config.policy_dir.join(&file).exists();
         Some((file, content, kept))
@@ -737,7 +752,7 @@ pub async fn admin_remove_service(
     let file = starter_policy::file_name(&name);
     let policy_status = match std::fs::read_to_string(state.config.policy_dir.join(&file)) {
         Err(_) => "none",
-        Ok(text) if text == service.starter_policy(&name) => {
+        Ok(text) if service.starter_policy(&name).recognize(&text) != Written::Edited => {
             match crate::policy_files::remove(&state, &file) {
                 Ok(()) => "removed",
                 Err(_) => "kept",

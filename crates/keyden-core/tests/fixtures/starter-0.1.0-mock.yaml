@@ -1,0 +1,46 @@
+# Starter policy for mock, written by Keyden. Edit it to fit.
+# Agents may read. Each write waits for you to approve that exact
+# request. Deletes are refused.
+policyVersion: 1
+name: service-mock
+rules:
+  - name: mock-reads
+    effect: allow
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/mock"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "GET 127.0.0.1/*"
+        - "HEAD 127.0.0.1/*"
+  - name: mock-writes
+    effect: require_approval
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/mock"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "POST 127.0.0.1/*"
+        - "PUT 127.0.0.1/*"
+        - "PATCH 127.0.0.1/*"
+      approvers: ["role:operator"]
+      min_approvals: 1
+      ttl: 5m
+      approval_binding: exact_request
+  - name: mock-deletes
+    effect: deny
+    when:
+      principal:
+        type: agent
+    access:
+      secrets: ["static/mock"]
+      operations: ["read"]
+      delivery: ["proxy"]
+      actions:
+        - "DELETE 127.0.0.1/*"
